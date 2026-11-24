@@ -1,3 +1,4 @@
+mod etw_monitor;
 mod win_monitor;
 
 use anyhow::{Context, Result, bail};
@@ -7,8 +8,10 @@ use kinedex_protocol::{
     encode_hex, read_frame, write_frame,
 };
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 use tokio::io::BufReader;
 use tokio::net::TcpStream;
 use tokio::process::Command;
@@ -187,6 +190,15 @@ async fn execute_staged_sample(
     };
 
     let mut proc_tracker = ProcessTreeTracker::new(root_pid, root_guid.to_string());
+    let tracked_pids = Arc::new(Mutex::new(if root_pid != 0 {
+        HashSet::from([root_pid])
+    } else {
+        HashSet::new()
+    }));
+    let session_name = format!("KineDex-ETW-{root_pid}");
+    let _etw_session: Option<etw_monitor::EtwSessionHandle> =
+        etw_monitor::start_etw_monitor(&session_name, Arc::clone(&tracked_pids), ev_tx.clone());
+
     let mut start_ev = TelemetryEvent::new_now(
         EventKind::ProcessStart,
         sample_path.display().to_string(),
@@ -204,21 +216,21 @@ async fn execute_staged_sample(
         tokio::select! {
             status = child.wait() => {
                 // Capture final flush of process/file/registry writes after exit.
-                flush_monitors(&mut proc_tracker, &mut dir_tracker, &mut reg_tracker, &ev_tx).await;
+                flush_monitors(&mut proc_tracker, &mut dir_tracker, &mut reg_tracker, &tracked_pids, &ev_tx).await;
                 break match status {
                     Ok(s) => (s.code(), false, None),
                     Err(e) => (None, false, Some(e.to_string())),
                 };
             }
             _ = poll_tick.tick() => {
-                flush_monitors(&mut proc_tracker, &mut dir_tracker, &mut reg_tracker, &ev_tx).await;
+                flush_monitors(&mut proc_tracker, &mut dir_tracker, &mut reg_tracker, &tracked_pids, &ev_tx).await;
             }
             _ = &mut timeout => {
                 if let Some(j) = &job {
                     j.terminate_tree();
                 }
                 let _ = child.kill().await;
-                flush_monitors(&mut proc_tracker, &mut dir_tracker, &mut reg_tracker, &ev_tx).await;
+                flush_monitors(&mut proc_tracker, &mut dir_tracker, &mut reg_tracker, &tracked_pids, &ev_tx).await;
                 break (None, true, None);
             }
             frame = read_frame(reader) => {
@@ -238,10 +250,16 @@ async fn flush_monitors(
     proc_tracker: &mut ProcessTreeTracker,
     dir_tracker: &mut DirectoryWriteTracker,
     reg_tracker: &mut RegistryRunTracker,
+    tracked_pids: &Arc<Mutex<HashSet<u32>>>,
     ev_tx: &mpsc::Sender<TelemetryEvent>,
 ) {
     let procs = snapshot_processes();
     for ev in proc_tracker.ingest_snapshot(&procs) {
+        if let Some(pid) = ev.pid
+            && let Ok(mut set) = tracked_pids.lock()
+        {
+            set.insert(pid);
+        }
         let _ = ev_tx.send(ev).await;
     }
     for ev in dir_tracker.poll_changes() {

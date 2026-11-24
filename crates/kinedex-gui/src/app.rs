@@ -7,7 +7,10 @@ use kinedex_analyzer::{
     AnalysisReport, PeMetadata, Severity, StaticIndicators, extract_static_indicators,
     inspect_pe_bytes,
 };
-use kinedex_ecosystem::{VespDexCaptureV1, find_vespdex_binary};
+use kinedex_ecosystem::{
+    EcosystemTools, VespDexCaptureV1, discover_ecosystem_tools, parse_asphdex_static_summary,
+    parse_banshee_summary,
+};
 use kinedex_network::NetworkMode;
 use kinedex_orchestrator::{
     AnalysisOutcome, AnalysisRequest, AnalysisStage, CancellationHandle, Orchestrator,
@@ -96,7 +99,9 @@ pub struct KineDexApp {
     pub timeout_secs: u64,
     pub network_isolated: bool,
     pub run_vespdex: bool,
-    pub vespdex_available: bool,
+    pub run_banshee: bool,
+    pub run_asphdex_static: bool,
+    pub ecosystem: EcosystemTools,
     pub output_dir: PathBuf,
 
     pub running: bool,
@@ -115,7 +120,7 @@ pub struct KineDexApp {
 
     cancel_handle: Option<CancellationHandle>,
     rx: Option<broadcast::Receiver<OrchestratorEvent>>,
-    hypervisor_rx: Option<tokio::sync::oneshot::Receiver<Vec<VmHealth>>>,
+    hypervisor_rx: Option<tokio::sync::oneshot::Receiver<(Vec<VmHealth>, EcosystemTools)>>,
     pub hypervisors: Vec<VmHealth>,
     pub history: Vec<HistoryEntry>,
 }
@@ -132,10 +137,12 @@ impl KineDexApp {
         let ctx_clone = ctx.clone();
         runtime.spawn(async move {
             let probed = probe_hypervisors().await;
-            let _ = hv_tx.send(probed);
+            let tools = tokio::task::spawn_blocking(discover_ecosystem_tools)
+                .await
+                .unwrap_or_default();
+            let _ = hv_tx.send((probed, tools));
             ctx_clone.request_repaint();
         });
-        let vespdex_available = find_vespdex_binary().is_some();
         let output_dir = default_output_dir();
         let history = scan_run_history(&output_dir);
         Self {
@@ -160,8 +167,10 @@ impl KineDexApp {
             snapshot_name: "clean-base".to_string(),
             timeout_secs: 30,
             network_isolated: true,
-            run_vespdex: vespdex_available,
-            vespdex_available,
+            run_vespdex: true,
+            run_banshee: true,
+            run_asphdex_static: true,
+            ecosystem: EcosystemTools::default(),
             output_dir,
             running: false,
             started_at: None,
@@ -288,7 +297,9 @@ impl KineDexApp {
                 capture_screenshots: false,
             },
             output_dir: self.output_dir.clone(),
-            run_vespdex: self.run_vespdex,
+            run_vespdex: self.run_vespdex && self.ecosystem.vespdex.is_some(),
+            run_banshee: self.run_banshee && self.ecosystem.banshee.is_some(),
+            run_asphdex_static: self.run_asphdex_static && self.ecosystem.asphdex_cli.is_some(),
         };
 
         let ctx_clone = ctx.clone();
@@ -360,6 +371,14 @@ impl KineDexApp {
         self.static_pe = report.static_pe.clone();
         self.sample_path = Some(run_dir.to_path_buf());
         let beh_path = run_dir.join("behavior.json");
+        let banshee_path = run_dir.join("banshee-iocs.json");
+        let banshee_summary = std::fs::read_to_string(&banshee_path)
+            .ok()
+            .and_then(|s| parse_banshee_summary(&s).ok());
+        let asph_path = run_dir.join("asphdex-static.json");
+        let asphdex_summary = std::fs::read_to_string(&asph_path)
+            .ok()
+            .and_then(|s| parse_asphdex_static_summary(&s).ok());
         self.outcome = Some(AnalysisOutcome {
             case_id: report.case_id.clone(),
             sample_sha256: report.sample_sha256.clone(),
@@ -369,6 +388,14 @@ impl KineDexApp {
             html_report_path: run_dir.join("report.html"),
             report_json_path: report_path,
             vespdex_behavior_path: beh_path.is_file().then_some(beh_path),
+            banshee_iocs_path: banshee_path.is_file().then_some(banshee_path),
+            banshee_summary,
+            asphdex_static_path: asph_path.is_file().then_some(asph_path),
+            asphdex_summary,
+            pcap_path: run_dir
+                .join("network.pcap")
+                .is_file()
+                .then(|| run_dir.join("network.pcap")),
             capture,
             report,
             timed_out: false,
@@ -435,8 +462,9 @@ impl KineDexApp {
     fn poll_events(&mut self, ctx: &egui::Context) {
         if let Some(hv_rx) = &mut self.hypervisor_rx {
             match hv_rx.try_recv() {
-                Ok(probed) => {
+                Ok((probed, tools)) => {
                     self.hypervisors = probed;
+                    self.ecosystem = tools;
                     self.hypervisor_rx = None;
                 }
                 Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
@@ -666,22 +694,24 @@ impl eframe::App for KineDexApp {
                             .color(pal.muted),
                     );
                     ui.add_space(4.0);
-                    let v_text = if self.vespdex_available {
-                        t(lang, "VespDex: HAZIR", "VespDex: READY")
-                    } else {
-                        t(lang, "VespDex: PATH'te yok", "VespDex: Not on PATH")
-                    };
-                    let v_color = if self.vespdex_available {
-                        pal.accent
-                    } else {
-                        pal.muted
-                    };
-                    ui.label(
-                        egui::RichText::new(v_text)
-                            .monospace()
-                            .size(11.0)
-                            .color(v_color),
-                    );
+                    for (name, ready) in [
+                        ("VespDex", self.ecosystem.vespdex.is_some()),
+                        ("Banshee", self.ecosystem.banshee.is_some()),
+                        ("AsphDex", self.ecosystem.asphdex_cli.is_some()),
+                    ] {
+                        let status = if ready {
+                            t(lang, "HAZIR", "READY")
+                        } else {
+                            t(lang, "Yok", "Missing")
+                        };
+                        let col = if ready { pal.accent } else { pal.muted };
+                        ui.label(
+                            egui::RichText::new(format!("{name}: {status}"))
+                                .monospace()
+                                .size(11.0)
+                                .color(col),
+                        );
+                    }
                     if let Some(agent) = &self.agent_info {
                         ui.label(
                             egui::RichText::new(format!("VM: {agent}"))

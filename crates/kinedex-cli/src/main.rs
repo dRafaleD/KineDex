@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
-use kinedex_ecosystem::{VespDexCaptureV1, find_vespdex_binary, validate_vespdex_capture};
+use kinedex_ecosystem::{VespDexCaptureV1, discover_ecosystem_tools, validate_vespdex_capture};
 use kinedex_network::NetworkMode;
 use kinedex_orchestrator::{AnalysisRequest, Orchestrator, OrchestratorEvent};
 use kinedex_protocol::ExecutionPolicy;
@@ -67,6 +67,9 @@ enum Commands {
         /// Automatically invoke VespDex (if installed) to generate behavior.json
         #[arg(long)]
         vespdex: bool,
+        /// Run full Dex Suite correlation (VespDex + Banshee + AsphDex static)
+        #[arg(long)]
+        suite: bool,
     },
     /// Probe hypervisors and sibling Dex ecosystem tools (AsphDex, VespDex, Banshee)
     Doctor,
@@ -115,6 +118,7 @@ async fn main() -> Result<()> {
             listen,
             no_network,
             vespdex,
+            suite,
         } => {
             let req = AnalysisRequest {
                 sample_path: sample,
@@ -138,7 +142,9 @@ async fn main() -> Result<()> {
                     capture_screenshots: false,
                 },
                 output_dir: out,
-                run_vespdex: vespdex,
+                run_vespdex: vespdex || suite,
+                run_banshee: suite,
+                run_asphdex_static: suite,
             };
 
             let (tx, mut rx) = broadcast::channel(128);
@@ -204,11 +210,33 @@ async fn main() -> Result<()> {
                 }
             }
             if let Some(beh) = &outcome.vespdex_behavior_path {
-                println!("\nVespDex AsphDex Raporu: {}", beh.display());
+                println!("\nVespDex AsphDex Raporu : {}", beh.display());
             } else {
                 println!(
                     "\nVespDex ile analiz etmek için:\n  vespdex \"{}\" --output behavior.json",
                     outcome.capture_path.display()
+                );
+            }
+            if let Some(bsum) = &outcome.banshee_summary {
+                println!(
+                    "Banshee Ağ IOC'leri    : {} gözlem ({})",
+                    bsum.iocs.len(),
+                    outcome
+                        .banshee_iocs_path
+                        .as_ref()
+                        .map_or_else(String::new, |p| p.display().to_string())
+                );
+            }
+            if let Some(asum) = &outcome.asphdex_summary {
+                println!(
+                    "AsphDex Statik Özeti   : skor={:?} verdict={:?} yara={} ({})",
+                    asum.score,
+                    asum.verdict,
+                    asum.yara_hits.len(),
+                    outcome
+                        .asphdex_static_path
+                        .as_ref()
+                        .map_or_else(String::new, |p| p.display().to_string())
                 );
             }
         }
@@ -223,17 +251,28 @@ async fn main() -> Result<()> {
                 );
             }
             println!("\n=== Dex Ekosistemi (Kardeş Araçlar) ===");
-            for (name, rel) in [
-                ("AsphDex (MalScannerDesktop)", "../MalScannerDesktop"),
-                ("VespDex", "../VespDex"),
-                ("Banshee", "../Banshee"),
-            ] {
-                let exists = std::path::Path::new(rel).exists();
-                let mark = if exists { "BULUNDU" } else { "YOK" };
-                println!("[{mark:7}] {name} ({rel})");
+            let tools = discover_ecosystem_tools();
+            if let Some(vbin) = &tools.vespdex {
+                println!("[HAZIR  ] VespDex CLI        : {}", vbin.display());
+            } else {
+                println!("[YOK    ] VespDex CLI");
             }
-            if let Some(vbin) = find_vespdex_binary() {
-                println!("[HAZIR  ] VespDex CLI binary: {}", vbin.display());
+            if let Some(bbin) = &tools.banshee {
+                println!("[HAZIR  ] Banshee behavior   : {}", bbin.display());
+            } else {
+                println!("[YOK    ] Banshee behavior alt komutu bulunamadı");
+            }
+            for stale in &tools.banshee_stale_candidates {
+                println!("[ESKİ   ] Banshee (behavior yok): {}", stale.display());
+            }
+            if let (Some(node), Some(asph)) = (&tools.node_bin, &tools.asphdex_cli) {
+                println!(
+                    "[HAZIR  ] AsphDex CLI        : {} {}",
+                    node.display(),
+                    asph.display()
+                );
+            } else {
+                println!("[YOK    ] AsphDex CLI (Node + bin/asphdex.js)");
             }
         }
         Commands::Validate { capture_file } => {

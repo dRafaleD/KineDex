@@ -2,7 +2,8 @@ use kinedex_analyzer::{
     AnalysisReport, PeMetadata, analyze_telemetry, inspect_pe_bytes, render_html_report,
 };
 use kinedex_ecosystem::{
-    VespDexCaptureV1, build_vespdex_capture, generate_vespdex_behavior_report, sanitize_case_id,
+    AsphDexStaticSummary, BansheeSummary, VespDexCaptureV1, build_vespdex_capture,
+    generate_vespdex_behavior_report, run_asphdex_static, run_banshee_behavior, sanitize_case_id,
     serialize_vespdex_capture,
 };
 use kinedex_network::{NetworkMode, SinkholeConfig, start_sinkhole};
@@ -88,6 +89,10 @@ pub struct AnalysisRequest {
     pub output_dir: PathBuf,
     #[serde(default)]
     pub run_vespdex: bool,
+    #[serde(default)]
+    pub run_banshee: bool,
+    #[serde(default)]
+    pub run_asphdex_static: bool,
 }
 
 impl AnalysisRequest {
@@ -107,6 +112,8 @@ impl AnalysisRequest {
             },
             output_dir,
             run_vespdex: false,
+            run_banshee: false,
+            run_asphdex_static: false,
         }
     }
 }
@@ -122,6 +129,16 @@ pub struct AnalysisOutcome {
     pub html_report_path: PathBuf,
     pub report_json_path: PathBuf,
     pub vespdex_behavior_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub banshee_iocs_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub banshee_summary: Option<BansheeSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asphdex_static_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asphdex_summary: Option<AsphDexStaticSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pcap_path: Option<PathBuf>,
     pub capture: VespDexCaptureV1,
     pub report: AnalysisReport,
     pub timed_out: bool,
@@ -356,11 +373,35 @@ impl Orchestrator {
             .await
             .map_err(OrchestratorError::Output)?;
 
-        let vespdex_behavior_path = if req.run_vespdex {
+        let vespdex_behavior_path = if req.run_vespdex || req.run_banshee {
             let behavior_out = run_dir.join("behavior.json");
             generate_vespdex_behavior_report(&capture_path, &behavior_out).ok()
         } else {
             None
+        };
+
+        let (banshee_iocs_path, banshee_summary) = if req.run_banshee {
+            if let Some(beh) = &vespdex_behavior_path {
+                let ioc_out = run_dir.join("banshee-iocs.json");
+                match run_banshee_behavior(beh, &ioc_out) {
+                    Ok(summary) => (Some(ioc_out), Some(summary)),
+                    Err(_) => (None, None),
+                }
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
+
+        let (asphdex_static_path, asphdex_summary) = if req.run_asphdex_static {
+            let asph_out = run_dir.join("asphdex-static.json");
+            match run_asphdex_static(&req.sample_path, &asph_out) {
+                Ok(summary) => (Some(asph_out), Some(summary)),
+                Err(_) => (None, None),
+            }
+        } else {
+            (None, None)
         };
 
         let outcome = AnalysisOutcome {
@@ -372,6 +413,11 @@ impl Orchestrator {
             html_report_path,
             report_json_path,
             vespdex_behavior_path,
+            banshee_iocs_path,
+            banshee_summary,
+            asphdex_static_path,
+            asphdex_summary,
+            pcap_path: None,
             capture,
             report,
             timed_out,

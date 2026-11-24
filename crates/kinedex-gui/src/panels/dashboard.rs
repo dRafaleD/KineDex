@@ -107,4 +107,33 @@ pub fn render(app: &mut KineDexApp, ui: &mut egui::Ui) {
             ));
         }
     });
+
+    if outcome.asphdex_summary.is_some() || outcome.banshee_summary.is_some() {
+        ui.add_space(10.0);
+        card_frame(pal).show(ui, |ui| {
+            ui.strong(t(
+                lang,
+                "Dex Ekosistemi Korelasyonu (AsphDex & Banshee)",
+                "Dex Ecosystem Correlation (AsphDex & Banshee)",
+            ));
+            ui.add_space(4.0);
+            if let Some(asph) = &outcome.asphdex_summary {
+                let hash_match = asph.sha256.eq_ignore_ascii_case(&outcome.sample_sha256);
+                ui.monospace(format!(
+                    "AsphDex : sha256_match={} | score={:?} | verdict={:?} | yara_hits={}",
+                    hash_match,
+                    asph.score,
+                    asph.verdict,
+                    asph.yara_hits.len()
+                ));
+            }
+            if let Some(ban) = &outcome.banshee_summary {
+                ui.monospace(format!(
+                    "Banshee : event_count={} | network_iocs={}",
+                    ban.event_count,
+                    ban.iocs.len()
+                ));
+            }
+        });
+    }
 }

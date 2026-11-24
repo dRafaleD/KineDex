@@ -58,6 +58,13 @@ pub struct VespDexCaptureEvent {
     pub parent_process_guid: Option<String>,
 }
 
+/// VespDex v1 inclusive capture window bounds (RFC 3339).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaptureWindow {
+    pub start: String,
+    pub end: String,
+}
+
 /// VespDex v1 input capture document (`capture.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -66,6 +73,8 @@ pub struct VespDexCaptureV1 {
     pub case_id: String,
     pub sample_sha256: String,
     pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_window: Option<CaptureWindow>,
     pub events: Vec<VespDexCaptureEvent>,
 }
 
@@ -175,11 +184,20 @@ pub fn build_vespdex_capture(
         .map(|(_, ev)| ev)
         .collect();
 
+    let capture_window = match (events_vec.first(), events_vec.last()) {
+        (Some(first), Some(last)) => Some(CaptureWindow {
+            start: first.timestamp.clone(),
+            end: last.timestamp.clone(),
+        }),
+        _ => None,
+    };
+
     let doc = VespDexCaptureV1 {
         schema_version: 1,
         case_id: safe_case,
         sample_sha256: safe_sha,
         source: sanitize_detail(source),
+        capture_window,
         events: events_vec,
     };
 
@@ -312,6 +330,315 @@ pub fn generate_vespdex_behavior_report(
     Ok(behavior_out.to_path_buf())
 }
 
+/// Launch the sibling VespDex desktop GUI with a generated `capture.json` file.
+pub fn launch_vespdex_gui(capture_path: &Path) -> Result<(), std::io::Error> {
+    let bin = find_vespdex_binary().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::NotFound, "vespdex binary not found")
+    })?;
+    Command::new(bin).arg("--gui").arg(capture_path).spawn()?;
+    Ok(())
+}
+
+/// Discovered sibling Dex suite executables and CLI entrypoints.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EcosystemTools {
+    pub vespdex: Option<PathBuf>,
+    pub banshee: Option<PathBuf>,
+    pub banshee_stale_candidates: Vec<PathBuf>,
+    pub node_bin: Option<PathBuf>,
+    pub asphdex_cli: Option<PathBuf>,
+}
+
+/// Network observable extracted by `banshee behavior`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BansheeIoc {
+    pub value: String,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub first_line: Option<usize>,
+}
+
+/// Parsed summary returned from `banshee behavior <behavior.json>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BansheeSummary {
+    pub sample_sha256: String,
+    pub event_count: usize,
+    pub iocs: Vec<BansheeIoc>,
+}
+
+/// Parsed static analysis summary returned from `asphdex analyze --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AsphDexStaticSummary {
+    pub sha256: String,
+    pub score: Option<u64>,
+    pub verdict: Option<String>,
+    pub yara_hits: Vec<String>,
+}
+
+fn find_on_path(exe_name: &str) -> Option<PathBuf> {
+    let path_env = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_env) {
+        let p = dir.join(exe_name);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn collect_relative_candidates(rel_paths: &[&str]) -> Vec<PathBuf> {
+    let mut candidates: Vec<PathBuf> = rel_paths.iter().map(PathBuf::from).collect();
+    if let Ok(curr) = std::env::current_exe() {
+        let mut dir = curr.parent();
+        for _ in 0..5 {
+            if let Some(d) = dir {
+                for rel in rel_paths {
+                    let trimmed = rel.trim_start_matches("../");
+                    candidates.push(d.join(trimmed));
+                }
+                dir = d.parent();
+            } else {
+                break;
+            }
+        }
+    }
+    candidates
+}
+
+fn supports_banshee_behavior(bin: &Path) -> bool {
+    Command::new(bin)
+        .args(["behavior", "--help"])
+        .output()
+        .is_ok_and(|out| out.status.success())
+}
+
+/// Locate a `banshee` binary supporting the `behavior` subcommand, plus any stale builds found.
+pub fn find_banshee_binary_with_stale() -> (Option<PathBuf>, Vec<PathBuf>) {
+    let exe_name = if cfg!(windows) {
+        "banshee.exe"
+    } else {
+        "banshee"
+    };
+    let rels = [
+        format!("../Banshee/target/release/{exe_name}"),
+        format!("../Banshee/target/debug/{exe_name}"),
+        exe_name.to_string(),
+    ];
+    let rel_refs: Vec<&str> = rels.iter().map(String::as_str).collect();
+    let mut candidates = collect_relative_candidates(&rel_refs);
+    if let Some(p) = find_on_path(exe_name) {
+        candidates.push(p);
+    }
+
+    let mut stale = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for cand in candidates {
+        if !cand.is_file() || !seen.insert(cand.clone()) {
+            continue;
+        }
+        if supports_banshee_behavior(&cand) {
+            return (Some(cand), stale);
+        }
+        stale.push(cand);
+    }
+    (None, stale)
+}
+
+pub fn find_banshee_binary() -> Option<PathBuf> {
+    find_banshee_binary_with_stale().0
+}
+
+pub fn find_asphdex_cli() -> Option<(PathBuf, PathBuf)> {
+    let node_name = if cfg!(windows) { "node.exe" } else { "node" };
+    let node_bin = find_on_path(node_name)?;
+    let candidates = collect_relative_candidates(&["../MalScannerDesktop/bin/asphdex.js"]);
+    let asphdex_js = candidates.into_iter().find(|p| p.is_file())?;
+    Some((node_bin, asphdex_js))
+}
+
+/// Probe all sibling Dex suite tools (VespDex, Banshee, AsphDex).
+pub fn discover_ecosystem_tools() -> EcosystemTools {
+    let vespdex = find_vespdex_binary();
+    let (banshee, banshee_stale_candidates) = find_banshee_binary_with_stale();
+    let (node_bin, asphdex_cli) = match find_asphdex_cli() {
+        Some((n, a)) => (Some(n), Some(a)),
+        None => (None, None),
+    };
+    EcosystemTools {
+        vespdex,
+        banshee,
+        banshee_stale_candidates,
+        node_bin,
+        asphdex_cli,
+    }
+}
+
+pub fn parse_banshee_summary(json_str: &str) -> Result<BansheeSummary, EcosystemError> {
+    let val: serde_json::Value = serde_json::from_str(json_str)?;
+    let sample_sha256 = val
+        .get("sample_sha256")
+        .or_else(|| val.get("sampleSha256"))
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let event_count = val
+        .get("event_count")
+        .or_else(|| val.get("eventCount"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as usize;
+    let raw_iocs = val
+        .get("observables")
+        .and_then(|o| o.get("iocs"))
+        .and_then(|arr| arr.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    let mut iocs = Vec::with_capacity(raw_iocs.len());
+    for item in raw_iocs {
+        if let Some(value) = item.get("value").and_then(|v| v.as_str()) {
+            iocs.push(BansheeIoc {
+                value: value.to_string(),
+                kind: item
+                    .get("kind")
+                    .or_else(|| item.get("ioc_type"))
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string),
+                first_line: item
+                    .get("first_line")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as usize),
+            });
+        }
+    }
+
+    Ok(BansheeSummary {
+        sample_sha256,
+        event_count,
+        iocs,
+    })
+}
+
+/// Invoke `banshee behavior <behavior_path> -o <out_path> --force` and parse network observables.
+pub fn run_banshee_behavior(
+    behavior_path: &Path,
+    out_path: &Path,
+) -> Result<BansheeSummary, std::io::Error> {
+    let bin = find_banshee_binary().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "banshee binary with `behavior` subcommand not found",
+        )
+    })?;
+    let output = Command::new(bin)
+        .arg("behavior")
+        .arg(behavior_path)
+        .arg("-o")
+        .arg(out_path)
+        .arg("--force")
+        .output()?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(std::io::Error::other(format!("banshee failed: {stderr}")));
+    }
+    let json_raw = std::fs::read_to_string(out_path)?;
+    parse_banshee_summary(&json_raw).map_err(std::io::Error::other)
+}
+
+pub fn parse_asphdex_static_summary(
+    json_str: &str,
+) -> Result<AsphDexStaticSummary, EcosystemError> {
+    let val: serde_json::Value = serde_json::from_str(json_str)?;
+    let sha256 = val
+        .get("hashes")
+        .and_then(|h| h.get("sha256"))
+        .and_then(|s| s.as_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let score = val
+        .get("analysis")
+        .and_then(|a| a.get("threatScore"))
+        .or_else(|| {
+            val.get("executiveSummary")
+                .and_then(|e| e.get("threatScore"))
+        })
+        .or_else(|| val.get("score"))
+        .or_else(|| val.get("threatScore"))
+        .or_else(|| val.get("riskScore"))
+        .and_then(|v| v.as_u64());
+    let verdict = val
+        .get("analysis")
+        .and_then(|a| a.get("threatLevel"))
+        .or_else(|| val.get("executiveSummary").and_then(|e| e.get("verdict")))
+        .or_else(|| val.get("verdict"))
+        .or_else(|| val.get("riskLevel"))
+        .or_else(|| val.get("classification"))
+        .and_then(|v| v.as_str())
+        .map(ToString::to_string);
+
+    let yara_hits = val
+        .get("yaraResults")
+        .or_else(|| val.get("yaraMatches"))
+        .or_else(|| val.get("yara"))
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    item.as_str()
+                        .map(ToString::to_string)
+                        .or_else(|| {
+                            item.get("rule")
+                                .and_then(|r| r.as_str())
+                                .map(ToString::to_string)
+                        })
+                        .or_else(|| {
+                            item.get("name")
+                                .and_then(|r| r.as_str())
+                                .map(ToString::to_string)
+                        })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Ok(AsphDexStaticSummary {
+        sha256,
+        score,
+        verdict,
+        yara_hits,
+    })
+}
+
+/// Run AsphDex static CLI (`node asphdex.js analyze --json --engine js --privacy <sample>`) and save output.
+pub fn run_asphdex_static(
+    sample_path: &Path,
+    out_path: &Path,
+) -> Result<AsphDexStaticSummary, std::io::Error> {
+    let (node_bin, asphdex_js) = find_asphdex_cli().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "AsphDex CLI or Node.js not found",
+        )
+    })?;
+    let output = Command::new(node_bin)
+        .arg(asphdex_js)
+        .args(["analyze", "--json", "--engine", "js", "--privacy"])
+        .arg(sample_path)
+        .output()?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(std::io::Error::other(format!(
+            "asphdex CLI failed: {stderr}"
+        )));
+    }
+    let json_raw = String::from_utf8_lossy(&output.stdout).to_string();
+    std::fs::write(out_path, &json_raw)?;
+    parse_asphdex_static_summary(&json_raw).map_err(std::io::Error::other)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -355,6 +682,25 @@ mod tests {
             doc.events[0].process_guid.as_deref(),
             Some("aabbccdd-1111-2222-3333-444455556666")
         );
+        let win = doc.capture_window.as_ref().unwrap();
+        assert_eq!(win.start, "2026-11-24T10:00:01Z");
+        assert_eq!(win.end, "2026-11-24T10:00:05Z");
+    }
+
+    #[test]
+    fn parses_banshee_and_asphdex_summaries() {
+        let b_json = r#"{"sample_sha256":"abc","event_count":3,"observables":{"iocs":[{"value":"192.0.2.1","kind":"ip","first_line":3}]}}"#;
+        let b = parse_banshee_summary(b_json).unwrap();
+        assert_eq!(b.event_count, 3);
+        assert_eq!(b.iocs.len(), 1);
+        assert_eq!(b.iocs[0].value, "192.0.2.1");
+
+        let a_json = r#"{"hashes":{"sha256":"DEAD"},"analysis":{"threatScore":42,"threatLevel":"medium"},"yaraResults":[{"rule":"Suspicious_Rule"}]}"#;
+        let a = parse_asphdex_static_summary(a_json).unwrap();
+        assert_eq!(a.sha256, "dead");
+        assert_eq!(a.score, Some(42));
+        assert_eq!(a.verdict.as_deref(), Some("medium"));
+        assert_eq!(a.yara_hits, vec!["Suspicious_Rule".to_string()]);
     }
 
     #[test]

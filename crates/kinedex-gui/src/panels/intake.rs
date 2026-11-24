@@ -156,7 +156,7 @@ pub fn render(app: &mut KineDexApp, ui: &mut egui::Ui, ctx: &egui::Context, hove
                 ),
             );
             ui.add_enabled(
-                app.vespdex_available,
+                app.ecosystem.vespdex.is_some(),
                 egui::Checkbox::new(
                     &mut app.run_vespdex,
                     t(
@@ -164,6 +164,20 @@ pub fn render(app: &mut KineDexApp, ui: &mut egui::Ui, ctx: &egui::Context, hove
                         "Otomatik VespDex behavior.json üret",
                         "Auto-generate VespDex behavior.json",
                     ),
+                ),
+            );
+            ui.add_enabled(
+                app.ecosystem.banshee.is_some(),
+                egui::Checkbox::new(
+                    &mut app.run_banshee,
+                    t(lang, "Banshee ile ağ IOC çıkar", "Extract network IOCs with Banshee"),
+                ),
+            );
+            ui.add_enabled(
+                app.ecosystem.asphdex_cli.is_some(),
+                egui::Checkbox::new(
+                    &mut app.run_asphdex_static,
+                    t(lang, "AsphDex statik korelasyon çalıştır", "Run AsphDex static correlation"),
                 ),
             );
         });

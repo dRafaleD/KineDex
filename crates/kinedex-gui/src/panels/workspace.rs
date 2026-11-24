@@ -2,13 +2,16 @@ use crate::app::{KineDexApp, open_with_os, scan_run_history};
 use crate::i18n::t;
 use crate::widgets::{card_frame, pill_badge};
 use eframe::egui;
+use kinedex_ecosystem::{
+    generate_vespdex_behavior_report, launch_vespdex_gui, run_asphdex_static, run_banshee_behavior,
+};
 use kinedex_vm::VmBackendKind;
 use std::path::PathBuf;
 
-pub fn render_reports(app: &KineDexApp, ui: &mut egui::Ui) {
+pub fn render_reports(app: &mut KineDexApp, ui: &mut egui::Ui) {
     let pal = app.palette;
     let lang = app.lang;
-    let Some(outcome) = &app.outcome else {
+    let Some(outcome) = app.outcome.clone() else {
         card_frame(pal).show(ui, |ui| {
             ui.label(
                 egui::RichText::new(t(
@@ -47,8 +50,17 @@ pub fn render_reports(app: &KineDexApp, ui: &mut egui::Ui) {
                 format!("AsphDex / VespDex behavior.json: {}", beh.display()),
             );
         }
+        if let Some(ban) = &outcome.banshee_iocs_path {
+            ui.colored_label(pal.info, format!("Banshee IOCs: {}", ban.display()));
+        }
+        if let Some(asph) = &outcome.asphdex_static_path {
+            ui.colored_label(
+                pal.accent_soft,
+                format!("AsphDex Static: {}", asph.display()),
+            );
+        }
         ui.add_space(10.0);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui
                 .button(t(lang, "HTML Raporu Aç", "Open HTML Report"))
                 .clicked()
@@ -62,8 +74,133 @@ pub fn render_reports(app: &KineDexApp, ui: &mut egui::Ui) {
             {
                 open_with_os(dir);
             }
+            if ui
+                .add_enabled(
+                    app.ecosystem.vespdex.is_some(),
+                    egui::Button::new(t(lang, "VespDex GUI'de Aç ↗", "Open in VespDex GUI ↗")),
+                )
+                .clicked()
+                && let Err(err) = launch_vespdex_gui(&outcome.capture_path)
+            {
+                app.last_error = Some(err.to_string());
+            }
+            if ui
+                .add_enabled(
+                    app.ecosystem.banshee.is_some() && app.ecosystem.vespdex.is_some(),
+                    egui::Button::new(t(lang, "Banshee IOC Çıkar ↗", "Extract Banshee IOCs ↗")),
+                )
+                .clicked()
+            {
+                let run_dir = outcome
+                    .capture_path
+                    .parent()
+                    .unwrap_or(&app.output_dir)
+                    .to_path_buf();
+                let beh_path = outcome
+                    .vespdex_behavior_path
+                    .clone()
+                    .unwrap_or_else(|| run_dir.join("behavior.json"));
+                let beh_ready = if beh_path.is_file() {
+                    Ok(beh_path)
+                } else {
+                    generate_vespdex_behavior_report(&outcome.capture_path, &beh_path)
+                };
+                match beh_ready {
+                    Ok(beh) => {
+                        let ioc_out = run_dir.join("banshee-iocs.json");
+                        match run_banshee_behavior(&beh, &ioc_out) {
+                            Ok(sum) => {
+                                if let Some(out_mut) = &mut app.outcome {
+                                    out_mut.vespdex_behavior_path = Some(beh);
+                                    out_mut.banshee_iocs_path = Some(ioc_out);
+                                    out_mut.banshee_summary = Some(sum);
+                                }
+                                app.status_toast = Some(
+                                    t(
+                                        lang,
+                                        "Banshee IOC çıkarımı tamamlandı.",
+                                        "Banshee IOC extraction finished.",
+                                    )
+                                    .to_string(),
+                                );
+                            }
+                            Err(err) => app.last_error = Some(err.to_string()),
+                        }
+                    }
+                    Err(err) => app.last_error = Some(err.to_string()),
+                }
+            }
+            let has_real_sample = app.sample_path.as_ref().is_some_and(|p| p.is_file());
+            if ui
+                .add_enabled(
+                    app.ecosystem.asphdex_cli.is_some() && has_real_sample,
+                    egui::Button::new(t(lang, "AsphDex Statik Tara ↗", "Run AsphDex Static ↗")),
+                )
+                .clicked()
+                && let Some(sample) = &app.sample_path
+            {
+                let run_dir = outcome
+                    .capture_path
+                    .parent()
+                    .unwrap_or(&app.output_dir)
+                    .to_path_buf();
+                let out_path = run_dir.join("asphdex-static.json");
+                match run_asphdex_static(sample, &out_path) {
+                    Ok(sum) => {
+                        if let Some(out_mut) = &mut app.outcome {
+                            out_mut.asphdex_static_path = Some(out_path);
+                            out_mut.asphdex_summary = Some(sum);
+                        }
+                        app.status_toast = Some(
+                            t(
+                                lang,
+                                "AsphDex statik korelasyonu tamamlandı.",
+                                "AsphDex static correlation finished.",
+                            )
+                            .to_string(),
+                        );
+                    }
+                    Err(err) => app.last_error = Some(err.to_string()),
+                }
+            }
         });
     });
+
+    if let Some(ban) = &outcome.banshee_summary {
+        ui.add_space(8.0);
+        card_frame(pal).show(ui, |ui| {
+            ui.strong(format!("Banshee Ağ Göstergeleri ({})", ban.iocs.len()));
+            ui.add_space(4.0);
+            if ban.iocs.is_empty() {
+                ui.label(egui::RichText::new("  IOC bulunamadı.").color(pal.muted));
+            } else {
+                for ioc in &ban.iocs {
+                    ui.monospace(format!(
+                        "  • {} ({}, line={:?})",
+                        ioc.value,
+                        ioc.kind.as_deref().unwrap_or("observable"),
+                        ioc.first_line
+                    ));
+                }
+            }
+        });
+    }
+
+    if let Some(asph) = &outcome.asphdex_summary {
+        ui.add_space(8.0);
+        card_frame(pal).show(ui, |ui| {
+            ui.strong("AsphDex Statik Analiz Korelasyonu");
+            ui.add_space(4.0);
+            ui.monospace(format!("SHA-256 : {}", asph.sha256));
+            ui.monospace(format!(
+                "Skor    : {:?} | Verdict: {:?}",
+                asph.score, asph.verdict
+            ));
+            if !asph.yara_hits.is_empty() {
+                ui.monospace(format!("YARA    : {}", asph.yara_hits.join(", ")));
+            }
+        });
+    }
 
     ui.add_space(8.0);
     card_frame(pal).show(ui, |ui| {
@@ -212,13 +349,35 @@ pub fn render_settings(app: &mut KineDexApp, ui: &mut egui::Ui) {
             ),
         );
         ui.add_enabled(
-            app.vespdex_available,
+            app.ecosystem.vespdex.is_some(),
             egui::Checkbox::new(
                 &mut app.run_vespdex,
                 t(
                     lang,
                     "Otomatik VespDex behavior.json üret",
                     "Auto-generate VespDex behavior.json",
+                ),
+            ),
+        );
+        ui.add_enabled(
+            app.ecosystem.banshee.is_some(),
+            egui::Checkbox::new(
+                &mut app.run_banshee,
+                t(
+                    lang,
+                    "Banshee ile ağ IOC çıkar",
+                    "Extract network IOCs with Banshee",
+                ),
+            ),
+        );
+        ui.add_enabled(
+            app.ecosystem.asphdex_cli.is_some(),
+            egui::Checkbox::new(
+                &mut app.run_asphdex_static,
+                t(
+                    lang,
+                    "AsphDex statik korelasyon çalıştır",
+                    "Run AsphDex static correlation",
                 ),
             ),
         );

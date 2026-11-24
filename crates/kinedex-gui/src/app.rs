@@ -132,6 +132,11 @@ pub struct KineDexApp {
     pub compare_run_a: Option<usize>,
     pub compare_run_b: Option<usize>,
     pub screenshot_textures: Vec<(PathBuf, egui::TextureHandle)>,
+    pub lightbox_screenshot_idx: Option<usize>,
+    pub findings_severity_filter: Option<Severity>,
+    pub findings_tactic_filter: Option<String>,
+    pub history_search: String,
+    pub history_verdict_filter: u8,
 }
 
 impl KineDexApp {
@@ -206,6 +211,11 @@ impl KineDexApp {
             compare_run_a: None,
             compare_run_b: None,
             screenshot_textures: Vec::new(),
+            lightbox_screenshot_idx: None,
+            findings_severity_filter: None,
+            findings_tactic_filter: None,
+            history_search: String::new(),
+            history_verdict_filter: 0,
         }
     }
 
@@ -481,6 +491,9 @@ impl KineDexApp {
         screenshots.sort();
 
         self.screenshot_textures.clear();
+        self.lightbox_screenshot_idx = None;
+        self.findings_severity_filter = None;
+        self.findings_tactic_filter = None;
         self.outcome = Some(AnalysisOutcome {
             case_id: report.case_id.clone(),
             sample_sha256: report.sample_sha256.clone(),
@@ -926,6 +939,9 @@ impl eframe::App for KineDexApp {
 
         if self.show_guide {
             panels::workspace::render_guide_modal(self, ctx);
+        }
+        if self.active_panel == NavPanel::Reports && self.lightbox_screenshot_idx.is_some() {
+            panels::workspace::render_screenshot_lightbox(self, ctx);
         }
     }
 }

@@ -218,7 +218,7 @@ pub fn render_reports(app: &mut KineDexApp, ui: &mut egui::Ui) {
             ));
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
-                for (path, tex) in &app.screenshot_textures {
+                for (idx, (path, tex)) in app.screenshot_textures.iter().enumerate() {
                     ui.vertical(|ui| {
                         let resp = ui.add(
                             egui::Image::new(tex)
@@ -226,7 +226,7 @@ pub fn render_reports(app: &mut KineDexApp, ui: &mut egui::Ui) {
                                 .sense(egui::Sense::click()),
                         );
                         if resp.clicked() {
-                            open_with_os(path);
+                            app.lightbox_screenshot_idx = Some(idx);
                         }
                         let name = path
                             .file_name()
@@ -289,6 +289,32 @@ pub fn render_history(app: &mut KineDexApp, ui: &mut egui::Ui) {
             t(lang, "Klasör", "Folder"),
             app.output_dir.display()
         ));
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(t(lang, "Ara:", "Search:"));
+            ui.add(
+                egui::TextEdit::singleline(&mut app.history_search)
+                    .desired_width(180.0)
+                    .hint_text("case / sha / verdict"),
+            );
+            if !app.history_search.is_empty() && ui.small_button("×").clicked() {
+                app.history_search.clear();
+            }
+            ui.separator();
+            for (code, tr_lbl, en_lbl) in [
+                (0u8, "Tümü", "All"),
+                (1u8, "Yüksek (≥70)", "High (≥70)"),
+                (2u8, "Orta (35-69)", "Medium (35-69)"),
+                (3u8, "Temiz (<35)", "Clean (<35)"),
+            ] {
+                if ui
+                    .selectable_label(app.history_verdict_filter == code, t(lang, tr_lbl, en_lbl))
+                    .clicked()
+                {
+                    app.history_verdict_filter = code;
+                }
+            }
+        });
     });
     ui.add_space(6.0);
 
@@ -441,7 +467,30 @@ pub fn render_history(app: &mut KineDexApp, ui: &mut egui::Ui) {
         ui.add_space(6.0);
     }
 
+    let query = app.history_search.trim().to_ascii_lowercase();
+    let mut shown = 0usize;
     for (idx, (case_id, risk, verdict, ev_count, dir)) in entries.into_iter().enumerate() {
+        let verdict_ok = match app.history_verdict_filter {
+            1 => risk >= 70,
+            2 => (35..70).contains(&risk),
+            3 => risk < 35,
+            _ => true,
+        };
+        if !verdict_ok {
+            continue;
+        }
+        if !query.is_empty()
+            && !case_id.to_ascii_lowercase().contains(&query)
+            && !verdict.to_ascii_lowercase().contains(&query)
+            && !dir
+                .display()
+                .to_string()
+                .to_ascii_lowercase()
+                .contains(&query)
+        {
+            continue;
+        }
+        shown += 1;
         card_frame(pal).show(ui, |ui| {
             ui.horizontal(|ui| {
                 let score_col = if risk >= 70 {
@@ -479,6 +528,18 @@ pub fn render_history(app: &mut KineDexApp, ui: &mut egui::Ui) {
             });
         });
         ui.add_space(4.0);
+    }
+    if shown == 0 {
+        card_frame(pal).show(ui, |ui| {
+            ui.label(
+                egui::RichText::new(t(
+                    lang,
+                    "Filtreyle eşleşen geçmiş kaydı yok.",
+                    "No archived runs match the filter.",
+                ))
+                .color(pal.muted),
+            );
+        });
     }
 }
 
@@ -692,4 +753,67 @@ pub fn render_guide_modal(app: &mut KineDexApp, ctx: &egui::Context) {
                 app.show_guide = false;
             }
         });
+}
+
+pub fn render_screenshot_lightbox(app: &mut KineDexApp, ctx: &egui::Context) {
+    let lang = app.lang;
+    let total = app.screenshot_textures.len();
+    let Some(mut idx) = app.lightbox_screenshot_idx else {
+        return;
+    };
+    if total == 0 || idx >= total || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        app.lightbox_screenshot_idx = None;
+        return;
+    }
+
+    let (path, tex) = app.screenshot_textures[idx].clone();
+    let tex_size = tex.size_vec2();
+    let scale = (880.0 / tex_size.x.max(1.0)).min(500.0 / tex_size.y.max(1.0));
+    let display_size = tex_size * scale.clamp(0.1, 4.0);
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("frame.bmp");
+
+    let mut close = false;
+    egui::Window::new(t(
+        lang,
+        "VM Ekran Görüntüsü Önizleme",
+        "VM Screenshot Preview",
+    ))
+    .collapsible(false)
+    .resizable(true)
+    .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+    .show(ctx, |ui| {
+        ui.horizontal(|ui| {
+            ui.monospace(format!("{fname}  ({} / {total})", idx + 1));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button(t(lang, "Kapat", "Close")).clicked() {
+                    close = true;
+                }
+                if ui.button(t(lang, "OS ile Aç ↗", "Open via OS ↗")).clicked() {
+                    open_with_os(&path);
+                }
+                if ui
+                    .add_enabled(
+                        idx + 1 < total,
+                        egui::Button::new(t(lang, "Sonraki ▶", "Next ▶")),
+                    )
+                    .clicked()
+                {
+                    idx += 1;
+                }
+                if ui
+                    .add_enabled(idx > 0, egui::Button::new(t(lang, "◀ Önceki", "◀ Prev")))
+                    .clicked()
+                {
+                    idx = idx.saturating_sub(1);
+                }
+            });
+        });
+        ui.add_space(6.0);
+        ui.add(egui::Image::new(&tex).fit_to_exact_size(display_size));
+    });
+
+    app.lightbox_screenshot_idx = if close { None } else { Some(idx) };
 }

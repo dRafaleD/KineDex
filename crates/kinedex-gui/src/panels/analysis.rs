@@ -3,14 +3,50 @@ use crate::i18n::t;
 use crate::widgets::{card_frame, pill_badge};
 use eframe::egui;
 use kinedex_analyzer::{
-    defang_indicator, format_pe_timestamp, render_defanged_iocs, render_markdown_summary,
-    render_stix_bundle,
+    Severity, defang_indicator, format_pe_timestamp, render_defanged_iocs, render_markdown_summary,
+    render_sigma_rule, render_stix_bundle, render_yara_rule,
 };
+use std::collections::BTreeMap;
 
-pub fn render_findings(app: &KineDexApp, ui: &mut egui::Ui) {
+fn mitre_tactic(tech: &str) -> &'static str {
+    let code = tech.split_whitespace().next().unwrap_or(tech);
+    if code.starts_with("T1059")
+        || code.starts_with("T1106")
+        || code.starts_with("T1047")
+        || code.starts_with("T1218")
+    {
+        "Execution"
+    } else if code.starts_with("T1547")
+        || code.starts_with("T1546")
+        || code.starts_with("T1543")
+        || code.starts_with("T1053")
+    {
+        "Persistence"
+    } else if code.starts_with("T1027")
+        || code.starts_with("T1562")
+        || code.starts_with("T1070")
+        || code.starts_with("T1564")
+    {
+        "Defense Evasion"
+    } else if code.starts_with("T1003") || code.starts_with("T1033") || code.starts_with("T1087") {
+        "Creds & Discovery"
+    } else if code.starts_with("T1071")
+        || code.starts_with("T1105")
+        || code.starts_with("T1197")
+        || code.starts_with("T1021")
+    {
+        "C2 & Lateral"
+    } else if code.starts_with("T1490") || code.starts_with("T1565") {
+        "Impact"
+    } else {
+        "Other"
+    }
+}
+
+pub fn render_findings(app: &mut KineDexApp, ui: &mut egui::Ui) {
     let pal = app.palette;
     let lang = app.lang;
-    let Some(outcome) = &app.outcome else {
+    let Some(findings) = app.outcome.as_ref().map(|o| o.report.findings.clone()) else {
         card_frame(pal).show(ui, |ui| {
             ui.label(
                 egui::RichText::new(t(
@@ -24,7 +60,7 @@ pub fn render_findings(app: &KineDexApp, ui: &mut egui::Ui) {
         return;
     };
 
-    if outcome.report.findings.is_empty() {
+    if findings.is_empty() {
         card_frame(pal).show(ui, |ui| {
             ui.label(
                 egui::RichText::new(t(
@@ -38,9 +74,98 @@ pub fn render_findings(app: &KineDexApp, ui: &mut egui::Ui) {
         return;
     }
 
-    for f in &outcome.report.findings {
+    let mut tactic_stats: BTreeMap<&'static str, (usize, Severity)> = BTreeMap::new();
+    for f in &findings {
+        let tac = mitre_tactic(&f.mitre_technique);
+        let entry = tactic_stats.entry(tac).or_insert((0, f.severity));
+        entry.0 += 1;
+        if f.severity > entry.1 {
+            entry.1 = f.severity;
+        }
+    }
+
+    card_frame(pal).show(ui, |ui| {
+        ui.strong(t(
+            lang,
+            "MITRE ATT&CK Taktik Matrisi & Filtreler",
+            "MITRE ATT&CK Tactic Matrix & Filters",
+        ));
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            for (tac, (count, max_sev)) in &tactic_stats {
+                let selected = app.findings_tactic_filter.as_deref() == Some(*tac);
+                let col = severity_color(*max_sev, pal);
+                let label = format!("{tac} ({count})");
+                if ui
+                    .selectable_label(selected, egui::RichText::new(label).monospace().color(col))
+                    .clicked()
+                {
+                    app.findings_tactic_filter = if selected {
+                        None
+                    } else {
+                        Some((*tac).to_string())
+                    };
+                }
+            }
+        });
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(t(lang, "Şiddet:", "Severity:"));
+            if ui
+                .selectable_label(
+                    app.findings_severity_filter.is_none(),
+                    t(lang, "TÜMÜ", "ALL"),
+                )
+                .clicked()
+            {
+                app.findings_severity_filter = None;
+            }
+            for (sev, lbl) in [
+                (Severity::Critical, "CRITICAL"),
+                (Severity::High, "HIGH"),
+                (Severity::Medium, "MEDIUM"),
+                (Severity::Low, "LOW"),
+            ] {
+                let sel = app.findings_severity_filter == Some(sev);
+                if ui
+                    .selectable_label(
+                        sel,
+                        egui::RichText::new(lbl)
+                            .monospace()
+                            .color(severity_color(sev, pal)),
+                    )
+                    .clicked()
+                {
+                    app.findings_severity_filter = if sel { None } else { Some(sev) };
+                }
+            }
+            if (app.findings_severity_filter.is_some() || app.findings_tactic_filter.is_some())
+                && ui
+                    .small_button(t(lang, "Filtreyi Temizle", "Clear Filter"))
+                    .clicked()
+            {
+                app.findings_severity_filter = None;
+                app.findings_tactic_filter = None;
+            }
+        });
+    });
+    ui.add_space(6.0);
+
+    let mut shown = 0usize;
+    for f in &findings {
+        if let Some(sev_filter) = app.findings_severity_filter
+            && f.severity != sev_filter
+        {
+            continue;
+        }
+        if let Some(tac_filter) = &app.findings_tactic_filter
+            && mitre_tactic(&f.mitre_technique) != tac_filter.as_str()
+        {
+            continue;
+        }
+        shown += 1;
         card_frame(pal).show(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let sev_col = severity_color(f.severity, pal);
                 pill_badge(
                     ui,
@@ -63,6 +188,18 @@ pub fn render_findings(app: &KineDexApp, ui: &mut egui::Ui) {
             }
         });
         ui.add_space(6.0);
+    }
+    if shown == 0 {
+        card_frame(pal).show(ui, |ui| {
+            ui.label(
+                egui::RichText::new(t(
+                    lang,
+                    "Seçili filtreyle eşleşen bulgu yok.",
+                    "No findings match the active filter.",
+                ))
+                .color(pal.muted),
+            );
+        });
     }
 }
 
@@ -134,6 +271,46 @@ pub fn render_iocs(app: &mut KineDexApp, ui: &mut egui::Ui) {
                         lang,
                         "Markdown analiz özeti panoya kopyalandı.",
                         "Markdown analysis summary copied to clipboard.",
+                    )
+                    .to_string(),
+                );
+            }
+            if ui
+                .button(t(lang, "YARA Kuralı Kaydet", "Save YARA Rule"))
+                .clicked()
+                && let Some(path) = rfd::FileDialog::new().set_file_name("rule.yar").save_file()
+            {
+                match std::fs::write(&path, render_yara_rule(&report)) {
+                    Ok(()) => {
+                        app.status_toast = Some(format!(
+                            "{}: {}",
+                            t(lang, "YARA kuralı kaydedildi", "YARA rule saved"),
+                            path.display()
+                        ));
+                    }
+                    Err(err) => {
+                        app.last_error = Some(format!("YARA error: {err}"));
+                    }
+                }
+            }
+            if ui.button(t(lang, "YARA Kopyala", "Copy YARA")).clicked() {
+                ui.ctx().copy_text(render_yara_rule(&report));
+                app.status_toast = Some(
+                    t(
+                        lang,
+                        "YARA kuralı panoya kopyalandı.",
+                        "YARA rule copied to clipboard.",
+                    )
+                    .to_string(),
+                );
+            }
+            if ui.button(t(lang, "Sigma Kopyala", "Copy Sigma")).clicked() {
+                ui.ctx().copy_text(render_sigma_rule(&report));
+                app.status_toast = Some(
+                    t(
+                        lang,
+                        "Sigma YAML kuralı panoya kopyalandı.",
+                        "Sigma YAML rule copied to clipboard.",
                     )
                     .to_string(),
                 );
@@ -256,6 +433,26 @@ pub fn render_pe_and_strings(app: &mut KineDexApp, ui: &mut egui::Ui) {
             if let Some(pdb) = &pe.pdb_path {
                 ui.monospace(format!("PDB Path  : {pdb}"));
             }
+            if let Some(imph) = &pe.import_hash {
+                ui.monospace(format!("ImpHash   : {imph}"));
+            }
+            if pe.is_pe {
+                ui.monospace(format!(
+                    "AuthCode  : {} | Exports: {}",
+                    if pe.has_authenticode {
+                        t(lang, "İmzalı", "Signed")
+                    } else {
+                        t(lang, "İmzasız", "Unsigned")
+                    },
+                    pe.exports.len()
+                ));
+                if pe.overlay_bytes > 0 {
+                    ui.monospace(format!(
+                        "Overlay   : {} B (entropy={:.2})",
+                        pe.overlay_bytes, pe.overlay_entropy
+                    ));
+                }
+            }
             if pe.high_entropy_packed_hint {
                 ui.colored_label(
                     pal.warn,
@@ -267,6 +464,29 @@ pub fn render_pe_and_strings(app: &mut KineDexApp, ui: &mut egui::Ui) {
                 );
             }
         });
+        if !pe.exports.is_empty() {
+            ui.add_space(8.0);
+            card_frame(pal).show(ui, |ui| {
+                let dll_lbl = pe.export_dll_name.as_deref().unwrap_or("module");
+                ui.strong(format!(
+                    "{} — {} ({})",
+                    t(
+                        lang,
+                        "PE Dışa Aktarma Tablosu (EAT)",
+                        "PE Export Table (EAT)"
+                    ),
+                    dll_lbl,
+                    pe.exports.len()
+                ));
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("pe_eat_scroll")
+                    .max_height(140.0)
+                    .show(ui, |ui| {
+                        ui.monospace(pe.exports.join(", "));
+                    });
+            });
+        }
         if !pe.imports.is_empty() {
             ui.add_space(8.0);
             card_frame(pal).show(ui, |ui| {

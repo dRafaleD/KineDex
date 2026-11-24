@@ -18,6 +18,13 @@ pub struct PeSectionInfo {
     pub writable: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeImportDll {
+    pub dll: String,
+    pub functions: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PeMetadata {
@@ -28,6 +35,12 @@ pub struct PeMetadata {
     pub file_entropy: f64,
     pub high_entropy_packed_hint: bool,
     pub sections: Vec<PeSectionInfo>,
+    #[serde(default)]
+    pub compile_timestamp: Option<u32>,
+    #[serde(default)]
+    pub pdb_path: Option<String>,
+    #[serde(default)]
+    pub imports: Vec<PeImportDll>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -372,7 +385,23 @@ pub fn shannon_entropy(bytes: &[u8]) -> f64 {
     entropy
 }
 
-/// Pure safe bounds-checked Windows PE header/section inspector (never executes bytes).
+/// Format COFF PE `TimeDateStamp` into a human-readable UTC string with raw hex.
+pub fn format_pe_timestamp(ts: u32) -> String {
+    if let Ok(dt) = time::OffsetDateTime::from_unix_timestamp(ts as i64)
+        && let Ok(formatted) = dt.format(&time::format_description::well_known::Rfc3339)
+    {
+        return format!("{formatted} (0x{ts:08x})");
+    }
+    format!("0x{ts:08x}")
+}
+
+struct RawSectionSpan {
+    virtual_address: u32,
+    raw_size: u32,
+    raw_ptr: u32,
+}
+
+/// Pure safe bounds-checked Windows PE header/section/IAT inspector (never executes bytes).
 pub fn inspect_pe_bytes(bytes: &[u8]) -> PeMetadata {
     let file_entropy = shannon_entropy(bytes);
     let non_pe = PeMetadata {
@@ -383,6 +412,9 @@ pub fn inspect_pe_bytes(bytes: &[u8]) -> PeMetadata {
         file_entropy,
         high_entropy_packed_hint: file_entropy >= 7.2,
         sections: Vec::new(),
+        compile_timestamp: None,
+        pdb_path: None,
+        imports: Vec::new(),
     };
 
     if bytes.len() < 64 || &bytes[0..2] != b"MZ" {
@@ -402,6 +434,7 @@ pub fn inspect_pe_bytes(bytes: &[u8]) -> PeMetadata {
     let coff_off = pe_off + 4;
     let machine = read_u16_le(bytes, coff_off).unwrap_or(0);
     let num_sections = read_u16_le(bytes, coff_off + 2).unwrap_or(0) as usize;
+    let compile_timestamp = read_u32_le(bytes, coff_off + 4).filter(|&ts| ts != 0);
     let opt_size = read_u16_le(bytes, coff_off + 16).unwrap_or(0) as usize;
     let characteristics = read_u16_le(bytes, coff_off + 18).unwrap_or(0);
 
@@ -414,7 +447,9 @@ pub fn inspect_pe_bytes(bytes: &[u8]) -> PeMetadata {
     let is_dll = (characteristics & 0x2000) != 0;
 
     let opt_off = coff_off + 20;
-    let subsystem_offset = match read_u16_le(bytes, opt_off) {
+    let opt_magic = read_u16_le(bytes, opt_off);
+    let is_pe32_plus = opt_magic == Some(0x20b);
+    let subsystem_offset = match opt_magic {
         Some(0x10b) | Some(0x20b) => Some(opt_off + 68),
         _ => None,
     };
@@ -428,6 +463,16 @@ pub fn inspect_pe_bytes(bytes: &[u8]) -> PeMetadata {
         other => format!("Subsystem({other})"),
     };
 
+    let dd_layout = match opt_magic {
+        Some(0x10b) => Some((opt_off + 96, read_u32_le(bytes, opt_off + 92).unwrap_or(0))),
+        Some(0x20b) => Some((
+            opt_off + 112,
+            read_u32_le(bytes, opt_off + 108).unwrap_or(0),
+        )),
+        _ => None,
+    };
+    let size_of_headers = read_u32_le(bytes, opt_off + 60).unwrap_or(0);
+
     let Some(sec_table_off) = opt_off.checked_add(opt_size) else {
         return non_pe;
     };
@@ -435,6 +480,7 @@ pub fn inspect_pe_bytes(bytes: &[u8]) -> PeMetadata {
     // Cap section iteration to avoid malformed header amplification.
     let capped_sections = num_sections.min(96);
     let mut sections = Vec::with_capacity(capped_sections);
+    let mut spans = Vec::with_capacity(capped_sections);
     for i in 0..capped_sections {
         let Some(off) = sec_table_off.checked_add(i * 40) else {
             break;
@@ -447,17 +493,26 @@ pub fn inspect_pe_bytes(bytes: &[u8]) -> PeMetadata {
             .trim_end_matches('\0')
             .to_string();
         let virtual_size = read_u32_le(bytes, off + 8).unwrap_or(0);
+        let virtual_address = read_u32_le(bytes, off + 12).unwrap_or(0);
         let raw_size = read_u32_le(bytes, off + 16).unwrap_or(0);
-        let raw_ptr = read_u32_le(bytes, off + 20).unwrap_or(0) as usize;
+        let raw_ptr = read_u32_le(bytes, off + 20).unwrap_or(0);
         let sec_chars = read_u32_le(bytes, off + 36).unwrap_or(0);
 
-        let sec_entropy = if raw_size > 0 && raw_ptr < bytes.len() {
-            let end = raw_ptr.saturating_add(raw_size as usize).min(bytes.len());
-            shannon_entropy(&bytes[raw_ptr..end])
+        let raw_ptr_usize = raw_ptr as usize;
+        let sec_entropy = if raw_size > 0 && raw_ptr_usize < bytes.len() {
+            let end = raw_ptr_usize
+                .saturating_add(raw_size as usize)
+                .min(bytes.len());
+            shannon_entropy(&bytes[raw_ptr_usize..end])
         } else {
             0.0
         };
 
+        spans.push(RawSectionSpan {
+            virtual_address,
+            raw_size,
+            raw_ptr,
+        });
         sections.push(PeSectionInfo {
             name,
             virtual_size,
@@ -467,6 +522,34 @@ pub fn inspect_pe_bytes(bytes: &[u8]) -> PeMetadata {
             writable: (sec_chars & 0x8000_0000) != 0,
         });
     }
+
+    let header_limit = if size_of_headers > 0 {
+        size_of_headers
+    } else {
+        spans
+            .iter()
+            .filter(|s| s.virtual_address > 0)
+            .map(|s| s.virtual_address)
+            .min()
+            .unwrap_or(bytes.len() as u32)
+    };
+
+    let opt_end = sec_table_off.min(bytes.len());
+    let imports = if let Some((dd_base, num_dd)) = dd_layout
+        && num_dd >= 2
+        && dd_base + 16 <= opt_end
+    {
+        match read_u32_le(bytes, dd_base + 8) {
+            Some(import_rva) if import_rva != 0 => {
+                parse_imports(bytes, &spans, header_limit, import_rva, is_pe32_plus)
+            }
+            _ => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
+
+    let pdb_path = parse_pdb_path(bytes, &spans, header_limit, dd_layout, opt_end);
 
     let rwx_or_high_entropy =
         file_entropy >= 7.2 || sections.iter().any(|s| s.executable && s.entropy >= 7.2);
@@ -479,7 +562,183 @@ pub fn inspect_pe_bytes(bytes: &[u8]) -> PeMetadata {
         file_entropy,
         high_entropy_packed_hint: rwx_or_high_entropy,
         sections,
+        compile_timestamp,
+        pdb_path,
+        imports,
     }
+}
+
+fn rva_to_offset(
+    spans: &[RawSectionSpan],
+    header_limit: u32,
+    rva: u32,
+    file_len: usize,
+) -> Option<usize> {
+    for span in spans {
+        if rva >= span.virtual_address {
+            let delta = rva - span.virtual_address;
+            if delta < span.raw_size {
+                let off = span.raw_ptr.checked_add(delta)? as usize;
+                if off < file_len {
+                    return Some(off);
+                }
+            }
+        }
+    }
+    if rva < header_limit && (rva as usize) < file_len {
+        return Some(rva as usize);
+    }
+    None
+}
+
+fn read_cstr_bounded(bytes: &[u8], offset: usize, max_len: usize) -> Option<String> {
+    if offset >= bytes.len() {
+        return None;
+    }
+    let slice = &bytes[offset..bytes.len().min(offset + max_len)];
+    let mut end = 0usize;
+    while end < slice.len() {
+        let b = slice[end];
+        if b == 0 {
+            break;
+        }
+        if !(0x20..=0x7e).contains(&b) {
+            return None;
+        }
+        end += 1;
+    }
+    if end == 0 {
+        return None;
+    }
+    std::str::from_utf8(&slice[..end]).ok().map(str::to_string)
+}
+
+fn parse_imports(
+    bytes: &[u8],
+    spans: &[RawSectionSpan],
+    header_limit: u32,
+    import_rva: u32,
+    is_pe32_plus: bool,
+) -> Vec<PeImportDll> {
+    let Some(base_off) = rva_to_offset(spans, header_limit, import_rva, bytes.len()) else {
+        return Vec::new();
+    };
+    let mut dlls = Vec::new();
+    let mut total_funcs = 0usize;
+
+    for idx in 0..64usize {
+        if total_funcs >= 512 {
+            break;
+        }
+        let Some(desc_off) = base_off.checked_add(idx * 20) else {
+            break;
+        };
+        if desc_off + 20 > bytes.len() {
+            break;
+        }
+        let orig_first_thunk = read_u32_le(bytes, desc_off).unwrap_or(0);
+        let name_rva = read_u32_le(bytes, desc_off + 12).unwrap_or(0);
+        let first_thunk = read_u32_le(bytes, desc_off + 16).unwrap_or(0);
+        if orig_first_thunk == 0 && name_rva == 0 && first_thunk == 0 {
+            break;
+        }
+
+        let Some(name_off) = rva_to_offset(spans, header_limit, name_rva, bytes.len()) else {
+            continue;
+        };
+        let Some(dll) = read_cstr_bounded(bytes, name_off, 128) else {
+            continue;
+        };
+
+        let mut functions = Vec::new();
+        let thunk_rva = if orig_first_thunk != 0 {
+            orig_first_thunk
+        } else {
+            first_thunk
+        };
+        if thunk_rva != 0
+            && let Some(thunk_base) = rva_to_offset(spans, header_limit, thunk_rva, bytes.len())
+        {
+            let stride = if is_pe32_plus { 8 } else { 4 };
+            for t_idx in 0..128usize {
+                if total_funcs >= 512 {
+                    break;
+                }
+                let Some(t_off) = thunk_base.checked_add(t_idx * stride) else {
+                    break;
+                };
+                let val = if is_pe32_plus {
+                    read_u64_le(bytes, t_off)
+                } else {
+                    read_u32_le(bytes, t_off).map(u64::from)
+                };
+                let Some(thunk_val) = val else {
+                    break;
+                };
+                if thunk_val == 0 {
+                    break;
+                }
+                let is_ordinal = if is_pe32_plus {
+                    (thunk_val & (1u64 << 63)) != 0
+                } else {
+                    (thunk_val & 0x8000_0000) != 0
+                };
+                if is_ordinal {
+                    functions.push(format!("Ordinal#{}", thunk_val & 0xffff));
+                    total_funcs += 1;
+                } else {
+                    let hint_name_rva = (thunk_val & 0x7fff_ffff) as u32;
+                    if let Some(hn_off) =
+                        rva_to_offset(spans, header_limit, hint_name_rva, bytes.len())
+                        && let Some(fn_name) = read_cstr_bounded(bytes, hn_off + 2, 128)
+                    {
+                        functions.push(fn_name);
+                        total_funcs += 1;
+                    }
+                }
+            }
+        }
+        dlls.push(PeImportDll { dll, functions });
+    }
+    dlls
+}
+
+fn parse_pdb_path(
+    bytes: &[u8],
+    spans: &[RawSectionSpan],
+    header_limit: u32,
+    dd_layout: Option<(usize, u32)>,
+    opt_end: usize,
+) -> Option<String> {
+    if let Some((dd_base, num_dd)) = dd_layout
+        && num_dd >= 7
+        && dd_base + 56 <= opt_end
+    {
+        let debug_rva = read_u32_le(bytes, dd_base + 48).unwrap_or(0);
+        let debug_size = read_u32_le(bytes, dd_base + 52).unwrap_or(0);
+        if debug_rva != 0
+            && debug_size >= 28
+            && let Some(dbg_base) = rva_to_offset(spans, header_limit, debug_rva, bytes.len())
+        {
+            let entries = ((debug_size as usize) / 28).min(8);
+            for i in 0..entries {
+                let off = dbg_base + i * 28;
+                if off + 28 > bytes.len() {
+                    break;
+                }
+                let dbg_type = read_u32_le(bytes, off + 12).unwrap_or(0);
+                let ptr_raw = read_u32_le(bytes, off + 24).unwrap_or(0) as usize;
+                if dbg_type == 2
+                    && ptr_raw + 25 <= bytes.len()
+                    && &bytes[ptr_raw..ptr_raw + 4] == b"RSDS"
+                    && let Some(pdb) = read_cstr_bounded(bytes, ptr_raw + 24, 260)
+                {
+                    return Some(pdb);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn read_u16_le(bytes: &[u8], offset: usize) -> Option<u16> {
@@ -490,6 +749,11 @@ fn read_u16_le(bytes: &[u8], offset: usize) -> Option<u16> {
 fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
     let slice: [u8; 4] = bytes.get(offset..offset + 4)?.try_into().ok()?;
     Some(u32::from_le_bytes(slice))
+}
+
+fn read_u64_le(bytes: &[u8], offset: usize) -> Option<u64> {
+    let slice: [u8; 8] = bytes.get(offset..offset + 8)?.try_into().ok()?;
+    Some(u64::from_le_bytes(slice))
 }
 
 /// Evaluate static PE traits + dynamic telemetry events into behavioral findings, IOCs, and risk score.
@@ -712,16 +976,61 @@ pub fn render_html_report(report: &AnalysisReport, events: &[TelemetryEvent]) ->
     }
 
     let pe_summary = match &report.static_pe {
-        Some(pe) if pe.is_pe => format!(
-            "PE {} | {} | Entropy: {:.2} | Sections: {}",
-            escape_html(&pe.arch),
-            escape_html(&pe.subsystem),
-            pe.file_entropy,
-            pe.sections.len()
-        ),
+        Some(pe) if pe.is_pe => {
+            let total_fns: usize = pe.imports.iter().map(|d| d.functions.len()).sum();
+            let mut base = format!(
+                "PE {} | {} | Entropy: {:.2} | Sections: {} | IAT: {} DLL ({} fn)",
+                escape_html(&pe.arch),
+                escape_html(&pe.subsystem),
+                pe.file_entropy,
+                pe.sections.len(),
+                pe.imports.len(),
+                total_fns
+            );
+            if let Some(ts) = pe.compile_timestamp {
+                base.push_str(&format!(
+                    "<br><strong>Derleme Zamanı:</strong> <code>{}</code>",
+                    escape_html(&format_pe_timestamp(ts))
+                ));
+            }
+            if let Some(pdb) = &pe.pdb_path {
+                base.push_str(&format!(
+                    "<br><strong>PDB Yolu:</strong> <code>{}</code>",
+                    escape_html(pdb)
+                ));
+            }
+            base
+        }
         Some(pe) => format!("Non-PE | Entropy: {:.2}", pe.file_entropy),
         None => "N/A".to_string(),
     };
+
+    let mut iat_section = String::new();
+    if let Some(pe) = &report.static_pe
+        && !pe.imports.is_empty()
+    {
+        let mut items = String::new();
+        for imp in &pe.imports {
+            let preview = if imp.functions.len() > 16 {
+                format!(
+                    "{}, ... (+{})",
+                    imp.functions[..16].join(", "),
+                    imp.functions.len() - 16
+                )
+            } else {
+                imp.functions.join(", ")
+            };
+            items.push_str(&format!(
+                "<li><strong>{}</strong> ({}) — <code>{}</code></li>",
+                escape_html(&imp.dll),
+                imp.functions.len(),
+                escape_html(&preview)
+            ));
+        }
+        iat_section = format!(
+            "<h2>PE İçe Aktarma Tablosu (IAT)</h2><div class='card'><ul>{items}</ul></div>"
+        );
+    }
 
     // SVG semicircle arc length = PI * 80 = 251.3
     let dash = ((report.risk_score.min(100) as f64) / 100.0) * 251.3;
@@ -744,6 +1053,7 @@ pub fn render_html_report(report: &AnalysisReport, events: &[TelemetryEvent]) ->
   .tag {{ background:#0d1611; border:1px solid var(--line); color:var(--info); padding:2px 8px; border-radius:2px; font-family:monospace; font-size:11px; }}
   .muted {{ color:var(--muted); }}
   .btn {{ margin-left:auto; background:#0d1611; color:var(--green); border:1px solid #2e6b40; padding:4px 10px; border-radius:2px; cursor:pointer; font-family:monospace; font-size:11px; }}
+  .filter-row .btn {{ margin-left:0; }}
   .btn.active, .btn:hover {{ background:#1b3324; }}
   table {{ width:100%; border-collapse:collapse; margin-top:8px; }}
   th, td {{ border-bottom:1px solid var(--line); padding:8px; text-align:left; font-size:12.5px; }}
@@ -773,12 +1083,13 @@ pub fn render_html_report(report: &AnalysisReport, events: &[TelemetryEvent]) ->
   </div>
   <h2>Bulgular ve MITRE ATT&amp;CK ({finding_count})</h2>
   {findings_html}
+  {iat_section}
   <h2>Process Ağacı</h2>
   <div class="card"><ul>{proc_items}</ul></div>
   <h2>IOC Özeti</h2>
   {ioc_sections}
   <h2>Telemetri Zaman Çizelgesi ({total_events})</h2>
-  <div class="row" style="margin-bottom:8px">
+  <div class="row filter-row" style="margin-bottom:8px">
     <button class="btn active" onclick="filterKind('all', this)">Tümü</button>
     <button class="btn" onclick="filterKind('process-start', this)">process-start</button>
     <button class="btn" onclick="filterKind('file-write', this)">file-write</button>
@@ -818,6 +1129,7 @@ function copyText(btn) {{
         verdict = escape_html(&report.verdict),
         finding_count = report.findings.len(),
         findings_html = findings_html,
+        iat_section = iat_section,
         proc_items = proc_items,
         ioc_sections = ioc_sections,
         total_events = events.len(),
@@ -957,5 +1269,65 @@ mod tests {
             "CRT APIs and toolchain URLs should not trigger KDX-STAT-003/004: {:?}",
             report.findings
         );
+    }
+
+    #[test]
+    fn parses_pe64_iat_timestamp_pdb_and_survives_malformed_rvas() {
+        let mut pe = vec![0u8; 0x800];
+        pe[0] = b'M';
+        pe[1] = b'Z';
+        pe[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
+        pe[0x86..0x88].copy_from_slice(&1u16.to_le_bytes()); // 1 section
+        pe[0x88..0x8c].copy_from_slice(&0x6743_1234u32.to_le_bytes()); // TimeDateStamp
+        pe[0x94..0x96].copy_from_slice(&0xf0u16.to_le_bytes()); // OptionalHeader size
+        pe[0x98..0x9a].copy_from_slice(&0x020bu16.to_le_bytes()); // PE32+
+        pe[0x98 + 60..0x98 + 64].copy_from_slice(&0x400u32.to_le_bytes()); // SizeOfHeaders
+        pe[0x98 + 108..0x98 + 112].copy_from_slice(&16u32.to_le_bytes()); // NumberOfRvaAndSizes
+        // Import Table RVA = 0x2000
+        pe[0x98 + 112 + 8..0x98 + 112 + 12].copy_from_slice(&0x2000u32.to_le_bytes());
+        // Debug Directory RVA = 0x2100, Size = 28
+        pe[0x98 + 112 + 48..0x98 + 112 + 52].copy_from_slice(&0x2100u32.to_le_bytes());
+        pe[0x98 + 112 + 52..0x98 + 112 + 56].copy_from_slice(&28u32.to_le_bytes());
+
+        let sec_off = 0x98 + 0xf0;
+        pe[sec_off..sec_off + 6].copy_from_slice(b".rdata");
+        pe[sec_off + 8..sec_off + 12].copy_from_slice(&0x400u32.to_le_bytes()); // VirtualSize
+        pe[sec_off + 12..sec_off + 16].copy_from_slice(&0x2000u32.to_le_bytes()); // VirtualAddress
+        pe[sec_off + 16..sec_off + 20].copy_from_slice(&0x400u32.to_le_bytes()); // RawSize
+        pe[sec_off + 20..sec_off + 24].copy_from_slice(&0x400u32.to_le_bytes()); // PointerToRawData
+
+        // Import Descriptor at file offset 0x400 (RVA 0x2000)
+        pe[0x400..0x404].copy_from_slice(&0x2030u32.to_le_bytes()); // OriginalFirstThunk
+        pe[0x40c..0x410].copy_from_slice(&0x2050u32.to_le_bytes()); // Name RVA
+        pe[0x410..0x414].copy_from_slice(&0x2030u32.to_le_bytes()); // FirstThunk
+        pe[0x430..0x438].copy_from_slice(&0x2060u64.to_le_bytes()); // Thunk entry -> Hint/Name
+        pe[0x450..0x45d].copy_from_slice(b"KERNEL32.dll\0");
+        pe[0x462..0x471].copy_from_slice(b"VirtualAllocEx\0");
+
+        // Debug Directory at file offset 0x500 (RVA 0x2100)
+        pe[0x50c..0x510].copy_from_slice(&2u32.to_le_bytes()); // IMAGE_DEBUG_TYPE_CODEVIEW
+        pe[0x510..0x514].copy_from_slice(&64u32.to_le_bytes());
+        pe[0x518..0x51c].copy_from_slice(&0x540u32.to_le_bytes());
+        pe[0x540..0x544].copy_from_slice(b"RSDS");
+        let pdb = b"C:\\build\\sample.pdb\0";
+        pe[0x558..0x558 + pdb.len()].copy_from_slice(pdb);
+
+        let meta = inspect_pe_bytes(&pe);
+        assert!(meta.is_pe);
+        assert_eq!(meta.compile_timestamp, Some(0x6743_1234));
+        assert_eq!(meta.pdb_path.as_deref(), Some("C:\\build\\sample.pdb"));
+        assert_eq!(meta.imports.len(), 1);
+        assert_eq!(meta.imports[0].dll, "KERNEL32.dll");
+        assert_eq!(
+            meta.imports[0].functions,
+            vec!["VirtualAllocEx".to_string()]
+        );
+
+        // Out-of-bounds Import RVA must never panic
+        pe[0x98 + 112 + 8..0x98 + 112 + 12].copy_from_slice(&0xffff_ff00u32.to_le_bytes());
+        let bad = inspect_pe_bytes(&pe);
+        assert!(bad.imports.is_empty());
     }
 }

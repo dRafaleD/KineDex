@@ -2,6 +2,7 @@ use crate::app::{KineDexApp, severity_color};
 use crate::i18n::t;
 use crate::widgets::{card_frame, pill_badge};
 use eframe::egui;
+use kinedex_analyzer::format_pe_timestamp;
 
 pub fn render_findings(app: &KineDexApp, ui: &mut egui::Ui) {
     let pal = app.palette;
@@ -158,6 +159,12 @@ pub fn render_pe_and_strings(app: &mut KineDexApp, ui: &mut egui::Ui) {
             ui.monospace(format!("DLL       : {}", pe.is_dll));
             ui.monospace(format!("Subsystem : {}", pe.subsystem));
             ui.monospace(format!("Entropy   : {:.3}", pe.file_entropy));
+            if let Some(ts) = pe.compile_timestamp {
+                ui.monospace(format!("Compile TS: {}", format_pe_timestamp(ts)));
+            }
+            if let Some(pdb) = &pe.pdb_path {
+                ui.monospace(format!("PDB Path  : {pdb}"));
+            }
             if pe.high_entropy_packed_hint {
                 ui.colored_label(
                     pal.warn,
@@ -169,6 +176,45 @@ pub fn render_pe_and_strings(app: &mut KineDexApp, ui: &mut egui::Ui) {
                 );
             }
         });
+        if !pe.imports.is_empty() {
+            ui.add_space(8.0);
+            card_frame(pal).show(ui, |ui| {
+                let total_fns: usize = pe.imports.iter().map(|d| d.functions.len()).sum();
+                ui.strong(format!(
+                    "{} ({} DLL / {} fn)",
+                    t(
+                        lang,
+                        "PE İçe Aktarma Tablosu (IAT)",
+                        "PE Import Table (IAT)"
+                    ),
+                    pe.imports.len(),
+                    total_fns
+                ));
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("pe_iat_scroll")
+                    .max_height(180.0)
+                    .show(ui, |ui| {
+                        for imp in &pe.imports {
+                            let preview = if imp.functions.len() > 24 {
+                                format!(
+                                    "{}, ... (+{})",
+                                    imp.functions[..24].join(", "),
+                                    imp.functions.len() - 24
+                                )
+                            } else {
+                                imp.functions.join(", ")
+                            };
+                            ui.monospace(format!(
+                                "• {} ({}): {}",
+                                imp.dll,
+                                imp.functions.len(),
+                                preview
+                            ));
+                        }
+                    });
+            });
+        }
         if !pe.sections.is_empty() {
             ui.add_space(8.0);
             card_frame(pal).show(ui, |ui| {

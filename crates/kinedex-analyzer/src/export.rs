@@ -90,6 +90,13 @@ pub fn render_defanged_iocs(report: &AnalysisReport) -> String {
             corr.combined_score, corr.combined_verdict, corr.asphdex_score, corr.banshee_ioc_count
         );
     }
+    if let Some(imph) = report
+        .static_pe
+        .as_ref()
+        .and_then(|p| p.import_hash.as_deref())
+    {
+        let _ = writeln!(out, "Import Hash: {imph}");
+    }
 
     let push_section = |buf: &mut String, heading: &str, items: &[String], defang_all: bool| {
         let _ = writeln!(buf, "\n[{heading} ({})]", items.len());
@@ -142,13 +149,19 @@ pub fn render_markdown_summary(report: &AnalysisReport) -> String {
         let total_fns: usize = pe.imports.iter().map(|d| d.functions.len()).sum();
         let _ = writeln!(
             out,
-            "- **Statik PE:** is_pe=`{}`, arch=`{}`, entropy=`{:.2}`, imports=`{} DLL / {} fn`",
+            "- **Statik PE:** is_pe=`{}`, arch=`{}`, entropy=`{:.2}`, imports=`{} DLL / {} fn`, exports=`{}`, authenticode=`{}`, overlay=`{} B`",
             pe.is_pe,
             pe.arch,
             pe.file_entropy,
             pe.imports.len(),
-            total_fns
+            total_fns,
+            pe.exports.len(),
+            pe.has_authenticode,
+            pe.overlay_bytes
         );
+        if let Some(imph) = &pe.import_hash {
+            let _ = writeln!(out, "- **Import Hash:** `{imph}`");
+        }
     }
 
     let _ = writeln!(
@@ -398,6 +411,259 @@ fn deterministic_stix_id(prefix: &str, seed: &str) -> String {
     )
 }
 
+/// Generate a starter YARA detection rule (`rule.yar`) from static & dynamic analysis artifacts.
+pub fn render_yara_rule(report: &AnalysisReport) -> String {
+    let ident = sanitize_yara_ident(&report.case_id);
+    let mut mitre_ids = BTreeSet::new();
+    for f in &report.findings {
+        if let Some(id) = f.mitre_technique.split_whitespace().next()
+            && !id.is_empty()
+        {
+            mitre_ids.insert(id.to_string());
+        }
+    }
+    let mitre_csv = mitre_ids.into_iter().collect::<Vec<_>>().join(", ");
+
+    let mut candidate_strings: BTreeSet<String> = BTreeSet::new();
+    let mut push_clean = |raw: &str| {
+        if candidate_strings.len() >= 16 {
+            return;
+        }
+        let base = raw.split(" [sha256=").next().unwrap_or(raw).trim();
+        let clean: String = base
+            .chars()
+            .filter(|c| c.is_ascii() && !c.is_ascii_control())
+            .collect();
+        let trimmed = clean.trim();
+        if trimmed.len() >= 4 && trimmed.len() <= 120 {
+            candidate_strings.insert(trimmed.to_string());
+        }
+    };
+
+    for d in &report.iocs.domains {
+        push_clean(d);
+    }
+    for ep in &report.iocs.network_endpoints {
+        push_clean(ep);
+    }
+    for file in &report.iocs.dropped_files {
+        let base = file.split(" [sha256=").next().unwrap_or(file).trim();
+        let fname = std::path::Path::new(base)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(base);
+        push_clean(fname);
+    }
+    for reg in &report.iocs.registry_keys {
+        let key_part = reg.split(" = ").next().unwrap_or(reg);
+        push_clean(key_part);
+    }
+    for f in &report.findings {
+        for ev in &f.evidence {
+            push_clean(ev);
+        }
+    }
+
+    let mut out = String::new();
+    let _ = writeln!(out, "rule {ident} {{");
+    let _ = writeln!(out, "    meta:");
+    let _ = writeln!(
+        out,
+        "        description = \"Auto-generated YARA rule from KineDex sandbox run\""
+    );
+    let _ = writeln!(out, "        author = \"KineDex Auto-Generator\"");
+    let _ = writeln!(
+        out,
+        "        case_id = \"{}\"",
+        escape_yara_string(&report.case_id)
+    );
+    let _ = writeln!(
+        out,
+        "        sha256 = \"{}\"",
+        escape_yara_string(&report.sample_sha256)
+    );
+    let _ = writeln!(out, "        risk_score = {}", report.risk_score);
+    let _ = writeln!(
+        out,
+        "        verdict = \"{}\"",
+        escape_yara_string(&report.verdict)
+    );
+    if let Some(imph) = report
+        .static_pe
+        .as_ref()
+        .and_then(|p| p.import_hash.as_deref())
+    {
+        let _ = writeln!(out, "        imphash = \"{}\"", escape_yara_string(imph));
+    }
+    if !mitre_csv.is_empty() {
+        let _ = writeln!(
+            out,
+            "        mitre = \"{}\"",
+            escape_yara_string(&mitre_csv)
+        );
+    }
+
+    let strings_vec: Vec<String> = candidate_strings.into_iter().collect();
+    if !strings_vec.is_empty() {
+        let _ = writeln!(out, "\n    strings:");
+        for (idx, val) in strings_vec.iter().enumerate() {
+            let _ = writeln!(
+                out,
+                "        $s{} = \"{}\" ascii wide nocase",
+                idx + 1,
+                escape_yara_string(val)
+            );
+        }
+    }
+
+    let is_pe = report.static_pe.as_ref().is_some_and(|p| p.is_pe);
+    let condition = if strings_vec.is_empty() {
+        if is_pe {
+            "uint16(0) == 0x5A4D and filesize > 0".to_string()
+        } else {
+            "filesize > 0".to_string()
+        }
+    } else {
+        let threshold = strings_vec.len().clamp(1, 2);
+        if is_pe {
+            format!("uint16(0) == 0x5A4D and filesize < 25MB and {threshold} of them")
+        } else {
+            format!("filesize < 25MB and {threshold} of them")
+        }
+    };
+    let _ = writeln!(out, "\n    condition:\n        {condition}");
+    let _ = writeln!(out, "}}");
+    out
+}
+
+/// Generate a Sigma YAML detection rule (`sigma-rule.yml`) from behavioral & network telemetry.
+pub fn render_sigma_rule(report: &AnalysisReport) -> String {
+    let sigma_id_prefixed = deterministic_stix_id("sigma", &report.case_id);
+    let sigma_uuid = sigma_id_prefixed
+        .strip_prefix("sigma--")
+        .unwrap_or(&sigma_id_prefixed);
+    let level = match report.risk_score {
+        80..=100 => "critical",
+        60..=79 => "high",
+        30..=59 => "medium",
+        _ => "low",
+    };
+
+    let mut tags = BTreeSet::new();
+    for f in &report.findings {
+        if let Some(id) = f.mitre_technique.split_whitespace().next()
+            && id.starts_with('T')
+        {
+            tags.insert(format!("attack.{}", id.to_ascii_lowercase()));
+        }
+    }
+
+    let cmds: Vec<String> = report
+        .iocs
+        .commands
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .take(8)
+        .collect();
+    let domains: Vec<String> = report
+        .iocs
+        .domains
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .take(8)
+        .collect();
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "title: {}",
+        escape_yaml_single(&format!(
+            "KineDex Behavioral Detection - {}",
+            report.case_id
+        ))
+    );
+    let _ = writeln!(out, "id: {sigma_uuid}");
+    let _ = writeln!(out, "status: experimental");
+    let _ = writeln!(
+        out,
+        "description: {}",
+        escape_yaml_single(&format!(
+            "Auto-generated Sigma rule from KineDex sandbox run (sha256={}, risk={}/100)",
+            report.sample_sha256, report.risk_score
+        ))
+    );
+    let _ = writeln!(out, "author: KineDex Auto-Generator");
+    let _ = writeln!(out, "logsource:");
+    let _ = writeln!(out, "    category: process_creation");
+    let _ = writeln!(out, "    product: windows");
+    let _ = writeln!(out, "detection:");
+    if !cmds.is_empty() {
+        let _ = writeln!(out, "    selection_cmd:");
+        let _ = writeln!(out, "        CommandLine|contains:");
+        for cmd in &cmds {
+            let _ = writeln!(out, "            - {}", escape_yaml_single(cmd));
+        }
+    }
+    if !domains.is_empty() {
+        let _ = writeln!(out, "    selection_dns:");
+        let _ = writeln!(out, "        QueryName|contains:");
+        for dom in &domains {
+            let _ = writeln!(out, "            - {}", escape_yaml_single(dom));
+        }
+    }
+    let condition = match (cmds.is_empty(), domains.is_empty()) {
+        (false, false) => "1 of selection_*",
+        (false, true) => "selection_cmd",
+        (true, false) => "selection_dns",
+        (true, true) => {
+            let _ = writeln!(out, "    selection_sha:");
+            let _ = writeln!(
+                out,
+                "        Hashes|contains: {}",
+                escape_yaml_single(&report.sample_sha256)
+            );
+            "selection_sha"
+        }
+    };
+    let _ = writeln!(out, "    condition: {condition}");
+    let _ = writeln!(out, "falsepositives:\n    - Unknown");
+    let _ = writeln!(out, "level: {level}");
+    if !tags.is_empty() {
+        let _ = writeln!(out, "tags:");
+        for tag in tags {
+            let _ = writeln!(out, "    - {tag}");
+        }
+    }
+    out
+}
+
+fn sanitize_yara_ident(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '_' })
+        .collect();
+    let trimmed = cleaned.trim_matches('_');
+    if trimmed.is_empty() {
+        "KineDex_Sample".to_string()
+    } else if trimmed.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        format!("KineDex_r_{trimmed}")
+    } else {
+        format!("KineDex_{trimmed}")
+    }
+}
+
+fn escape_yara_string(val: &str) -> String {
+    val.replace(['\r', '\n'], " ")
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+}
+
+fn escape_yaml_single(val: &str) -> String {
+    format!("'{}'", val.replace(['\r', '\n'], " ").replace('\'', "''"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -460,5 +726,40 @@ mod tests {
         assert!(md.contains("T1059.001"));
         assert!(md.contains("c2[.]example[.]invalid"));
         assert!(md.contains("hxxp://c2[.]example[.]invalid/a[.]bin"));
+    }
+
+    #[test]
+    fn yara_and_sigma_exports_render_valid_rules() {
+        let mut rep = sample_report();
+        rep.static_pe = Some(crate::PeMetadata {
+            is_pe: true,
+            arch: "x64 (64-bit)".to_string(),
+            is_dll: false,
+            subsystem: "Windows CUI".to_string(),
+            file_entropy: 6.4,
+            high_entropy_packed_hint: false,
+            sections: Vec::new(),
+            compile_timestamp: None,
+            pdb_path: None,
+            imports: Vec::new(),
+            import_hash: Some("deadbeef".repeat(8)),
+            export_dll_name: None,
+            exports: Vec::new(),
+            has_authenticode: false,
+            overlay_bytes: 0,
+            overlay_entropy: 0.0,
+        });
+
+        let yara = render_yara_rule(&rep);
+        assert!(yara.contains("rule KineDex_kinedex_test001"));
+        assert!(yara.contains("uint16(0) == 0x5A4D"));
+        assert!(yara.contains("imphash ="));
+        assert!(yara.contains("c2.example.invalid"));
+
+        let sigma = render_sigma_rule(&rep);
+        assert!(sigma.contains("title: 'KineDex Behavioral Detection - kinedex-test001'"));
+        assert!(sigma.contains("detection:"));
+        assert!(sigma.contains("level: critical"));
+        assert!(sigma.contains("attack.t1059.001"));
     }
 }

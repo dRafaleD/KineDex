@@ -4,7 +4,8 @@ pub mod export;
 pub mod rules;
 
 pub use export::{
-    defang_indicator, render_defanged_iocs, render_markdown_summary, render_stix_bundle,
+    defang_indicator, render_defanged_iocs, render_markdown_summary, render_sigma_rule,
+    render_stix_bundle, render_yara_rule,
 };
 
 use kinedex_protocol::{EventKind, TelemetryEvent, encode_hex};
@@ -49,6 +50,16 @@ pub struct PeMetadata {
     pub imports: Vec<PeImportDll>,
     #[serde(default)]
     pub import_hash: Option<String>,
+    #[serde(default)]
+    pub export_dll_name: Option<String>,
+    #[serde(default)]
+    pub exports: Vec<String>,
+    #[serde(default)]
+    pub has_authenticode: bool,
+    #[serde(default)]
+    pub overlay_bytes: u64,
+    #[serde(default)]
+    pub overlay_entropy: f64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -479,6 +490,11 @@ pub fn inspect_pe_bytes(bytes: &[u8]) -> PeMetadata {
         pdb_path: None,
         imports: Vec::new(),
         import_hash: None,
+        export_dll_name: None,
+        exports: Vec::new(),
+        has_authenticode: false,
+        overlay_bytes: 0,
+        overlay_entropy: 0.0,
     };
 
     if bytes.len() < 64 || &bytes[0..2] != b"MZ" {
@@ -614,6 +630,44 @@ pub fn inspect_pe_bytes(bytes: &[u8]) -> PeMetadata {
     };
 
     let pdb_path = parse_pdb_path(bytes, &spans, header_limit, dd_layout, opt_end);
+    let (export_dll_name, exports) = if let Some((dd_base, num_dd)) = dd_layout
+        && num_dd >= 1
+        && dd_base + 8 <= opt_end
+    {
+        match read_u32_le(bytes, dd_base) {
+            Some(export_rva) if export_rva != 0 => {
+                parse_exports(bytes, &spans, header_limit, export_rva)
+            }
+            _ => (None, Vec::new()),
+        }
+    } else {
+        (None, Vec::new())
+    };
+    let has_authenticode = if let Some((dd_base, num_dd)) = dd_layout
+        && num_dd >= 5
+        && dd_base + 40 <= opt_end
+    {
+        let cert_off = read_u32_le(bytes, dd_base + 32).unwrap_or(0) as usize;
+        let cert_size = read_u32_le(bytes, dd_base + 36).unwrap_or(0);
+        cert_off != 0 && cert_size > 0 && cert_off < bytes.len()
+    } else {
+        false
+    };
+    let max_section_end = spans
+        .iter()
+        .map(|s| (s.raw_ptr as usize).saturating_add(s.raw_size as usize))
+        .max()
+        .unwrap_or(header_limit as usize)
+        .max(header_limit as usize)
+        .min(bytes.len());
+    let (overlay_bytes, overlay_entropy) = if bytes.len() > max_section_end {
+        (
+            (bytes.len() - max_section_end) as u64,
+            shannon_entropy(&bytes[max_section_end..]),
+        )
+    } else {
+        (0, 0.0)
+    };
 
     let rwx_or_high_entropy =
         file_entropy >= 7.2 || sections.iter().any(|s| s.executable && s.entropy >= 7.2);
@@ -631,7 +685,56 @@ pub fn inspect_pe_bytes(bytes: &[u8]) -> PeMetadata {
         pdb_path,
         imports,
         import_hash,
+        export_dll_name,
+        exports,
+        has_authenticode,
+        overlay_bytes,
+        overlay_entropy,
     }
+}
+
+/// Parse PE Data Directory `[0]` Export Address Table (EAT) safely within file bounds.
+fn parse_exports(
+    bytes: &[u8],
+    spans: &[RawSectionSpan],
+    header_limit: u32,
+    export_rva: u32,
+) -> (Option<String>, Vec<String>) {
+    let Some(dir_off) = rva_to_offset(spans, header_limit, export_rva, bytes.len()) else {
+        return (None, Vec::new());
+    };
+    if dir_off + 40 > bytes.len() {
+        return (None, Vec::new());
+    }
+    let name_rva = read_u32_le(bytes, dir_off + 12).unwrap_or(0);
+    let dll_name = if name_rva != 0 {
+        rva_to_offset(spans, header_limit, name_rva, bytes.len())
+            .and_then(|off| read_cstr_bounded(bytes, off, 128))
+    } else {
+        None
+    };
+    let num_names = read_u32_le(bytes, dir_off + 24).unwrap_or(0).min(128) as usize;
+    let addr_of_names_rva = read_u32_le(bytes, dir_off + 32).unwrap_or(0);
+    let mut exports = Vec::with_capacity(num_names);
+    if num_names > 0
+        && addr_of_names_rva != 0
+        && let Some(names_off) = rva_to_offset(spans, header_limit, addr_of_names_rva, bytes.len())
+    {
+        for i in 0..num_names {
+            let Some(entry_off) = names_off.checked_add(i * 4) else {
+                break;
+            };
+            let Some(fn_rva) = read_u32_le(bytes, entry_off) else {
+                break;
+            };
+            if let Some(fn_off) = rva_to_offset(spans, header_limit, fn_rva, bytes.len())
+                && let Some(fn_name) = read_cstr_bounded(bytes, fn_off, 128)
+            {
+                exports.push(fn_name);
+            }
+        }
+    }
+    (dll_name, exports)
 }
 
 /// Computes a deterministic SHA-256 import hash over normalized `dll.function` pairs.
@@ -967,6 +1070,19 @@ pub fn analyze_telemetry(
                 evidence: external_urls,
             });
         }
+
+        if pe.overlay_bytes >= 32_768 && pe.overlay_entropy >= 7.2 {
+            findings.push(BehavioralFinding {
+                rule_id: "KDX-STAT-005".to_string(),
+                title: "Yüksek Entropili PE Overlay / Gömülü Yük".to_string(),
+                mitre_technique: "T1027.009 (Embedded Payloads)".to_string(),
+                severity: Severity::Medium,
+                evidence: vec![format!(
+                    "overlay_bytes={}, overlay_entropy={:.2}",
+                    pe.overlay_bytes, pe.overlay_entropy
+                )],
+            });
+        }
     }
 
     let extra_rules_dir = Path::new("rules");
@@ -1111,6 +1227,21 @@ pub fn render_html_report(report: &AnalysisReport, events: &[TelemetryEvent]) ->
                     escape_html(imph)
                 ));
             }
+            base.push_str(&format!(
+                "<br><strong>Authenticode:</strong> {} · <strong>Exports:</strong> {}",
+                if pe.has_authenticode {
+                    "İmzalı"
+                } else {
+                    "İmzasız"
+                },
+                pe.exports.len()
+            ));
+            if pe.overlay_bytes > 0 {
+                base.push_str(&format!(
+                    " · <strong>Overlay:</strong> {} B (entropy={:.2})",
+                    pe.overlay_bytes, pe.overlay_entropy
+                ));
+            }
             base
         }
         Some(pe) => format!("Non-PE | Entropy: {:.2}", pe.file_entropy),
@@ -1118,30 +1249,55 @@ pub fn render_html_report(report: &AnalysisReport, events: &[TelemetryEvent]) ->
     };
 
     let mut iat_section = String::new();
-    if let Some(pe) = &report.static_pe
-        && !pe.imports.is_empty()
-    {
-        let mut items = String::new();
-        for imp in &pe.imports {
-            let preview = if imp.functions.len() > 16 {
-                format!(
-                    "{}, ... (+{})",
-                    imp.functions[..16].join(", "),
-                    imp.functions.len() - 16
-                )
-            } else {
-                imp.functions.join(", ")
-            };
-            items.push_str(&format!(
-                "<li><strong>{}</strong> ({}) — <code>{}</code></li>",
-                escape_html(&imp.dll),
-                imp.functions.len(),
-                escape_html(&preview)
+    if let Some(pe) = &report.static_pe {
+        if !pe.imports.is_empty() {
+            let mut items = String::new();
+            for imp in &pe.imports {
+                let preview = if imp.functions.len() > 16 {
+                    format!(
+                        "{}, ... (+{})",
+                        imp.functions[..16].join(", "),
+                        imp.functions.len() - 16
+                    )
+                } else {
+                    imp.functions.join(", ")
+                };
+                items.push_str(&format!(
+                    "<li><strong>{}</strong> ({}) — <code>{}</code></li>",
+                    escape_html(&imp.dll),
+                    imp.functions.len(),
+                    escape_html(&preview)
+                ));
+            }
+            iat_section.push_str(&format!(
+                "<h2>PE İçe Aktarma Tablosu (IAT)</h2><div class='card'><ul>{items}</ul></div>"
             ));
         }
-        iat_section = format!(
-            "<h2>PE İçe Aktarma Tablosu (IAT)</h2><div class='card'><ul>{items}</ul></div>"
-        );
+        if !pe.exports.is_empty() {
+            let preview: Vec<String> = pe
+                .exports
+                .iter()
+                .take(40)
+                .map(|e| format!("<code>{}</code>", escape_html(e)))
+                .collect();
+            let dll_hdr = pe
+                .export_dll_name
+                .as_deref()
+                .map(escape_html)
+                .unwrap_or_else(|| "module".to_string());
+            let extra = if pe.exports.len() > 40 {
+                format!(" <span class='muted'>(+{})</span>", pe.exports.len() - 40)
+            } else {
+                String::new()
+            };
+            iat_section.push_str(&format!(
+                "<h2>PE Dışa Aktarma Tablosu (EAT)</h2><div class='card'><strong>{}</strong> ({}): {}{}</div>",
+                dll_hdr,
+                pe.exports.len(),
+                preview.join(", "),
+                extra
+            ));
+        }
     }
 
     let suite_section = match &report.suite_correlation {
@@ -1551,6 +1707,72 @@ mod tests {
         );
         let html = render_html_report(&report, &[]);
         assert!(html.contains("Import Hash"));
+    }
+
+    #[test]
+    fn parses_pe64_exports_authenticode_and_high_entropy_overlay() {
+        let mut pe = vec![0u8; 0x800];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
+        pe[0x86..0x88].copy_from_slice(&1u16.to_le_bytes());
+        pe[0x94..0x96].copy_from_slice(&0xf0u16.to_le_bytes());
+        pe[0x96..0x98].copy_from_slice(&0x2000u16.to_le_bytes()); // DLL flag
+        pe[0x98..0x9a].copy_from_slice(&0x020bu16.to_le_bytes());
+        pe[0x98 + 60..0x98 + 64].copy_from_slice(&0x400u32.to_le_bytes());
+        pe[0x98 + 108..0x98 + 112].copy_from_slice(&16u32.to_le_bytes());
+        // Export Directory [0] RVA = 0x2000, Size = 0x40
+        pe[0x98 + 112..0x98 + 116].copy_from_slice(&0x2000u32.to_le_bytes());
+        pe[0x98 + 116..0x98 + 120].copy_from_slice(&0x40u32.to_le_bytes());
+        // Security Directory [4] raw offset = 0x700, Size = 64
+        pe[0x98 + 112 + 32..0x98 + 112 + 36].copy_from_slice(&0x700u32.to_le_bytes());
+        pe[0x98 + 112 + 36..0x98 + 112 + 40].copy_from_slice(&64u32.to_le_bytes());
+
+        let sec_off = 0x98 + 0xf0;
+        pe[sec_off..sec_off + 6].copy_from_slice(b".rdata");
+        pe[sec_off + 8..sec_off + 12].copy_from_slice(&0x400u32.to_le_bytes());
+        pe[sec_off + 12..sec_off + 16].copy_from_slice(&0x2000u32.to_le_bytes());
+        pe[sec_off + 16..sec_off + 20].copy_from_slice(&0x400u32.to_le_bytes());
+        pe[sec_off + 20..sec_off + 24].copy_from_slice(&0x400u32.to_le_bytes());
+
+        // Export Directory at 0x400 (RVA 0x2000)
+        pe[0x400 + 12..0x400 + 16].copy_from_slice(&0x2030u32.to_le_bytes()); // Name RVA
+        pe[0x400 + 24..0x400 + 28].copy_from_slice(&2u32.to_le_bytes()); // NumberOfNames
+        pe[0x400 + 32..0x400 + 36].copy_from_slice(&0x2040u32.to_le_bytes()); // AddressOfNames RVA
+        pe[0x430..0x439].copy_from_slice(b"evil.dll\0");
+        pe[0x440..0x444].copy_from_slice(&0x2050u32.to_le_bytes());
+        pe[0x444..0x448].copy_from_slice(&0x2070u32.to_le_bytes());
+        pe[0x450..0x461].copy_from_slice(b"ReflectiveLoader\0");
+        pe[0x470..0x482].copy_from_slice(b"DllRegisterServer\0");
+
+        // Append 40 KiB high-entropy pseudo-random overlay beyond end of .rdata (0x800)
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        for _ in 0..40_960 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            pe.push((seed >> 24) as u8);
+        }
+
+        let report = analyze_telemetry("case-overlay", &"c".repeat(64), &pe, &[]);
+        let meta = report.static_pe.as_ref().expect("static_pe");
+        assert!(meta.is_dll);
+        assert!(meta.has_authenticode);
+        assert_eq!(meta.export_dll_name.as_deref(), Some("evil.dll"));
+        assert_eq!(
+            meta.exports,
+            vec![
+                "ReflectiveLoader".to_string(),
+                "DllRegisterServer".to_string()
+            ]
+        );
+        assert_eq!(meta.overlay_bytes, 40_960);
+        assert!(meta.overlay_entropy >= 7.2);
+        assert!(report.findings.iter().any(|f| f.rule_id == "KDX-STAT-005"));
+
+        let html = render_html_report(&report, &[]);
+        assert!(html.contains("PE Dışa Aktarma Tablosu (EAT)"));
+        assert!(html.contains("ReflectiveLoader"));
+        assert!(html.contains("İmzalı"));
     }
 
     #[test]

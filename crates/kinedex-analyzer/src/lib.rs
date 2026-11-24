@@ -1,8 +1,11 @@
 #![forbid(unsafe_code)]
 
+pub mod rules;
+
 use kinedex_protocol::{EventKind, TelemetryEvent};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+use std::path::Path;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -365,57 +368,22 @@ pub fn analyze_telemetry(
     let mut registry_keys = BTreeSet::new();
     let mut commands = BTreeSet::new();
 
-    let mut encoded_ps_evidence = Vec::new();
-    let mut reg_persistence_evidence = Vec::new();
-    let mut dropped_exec_evidence = Vec::new();
-    let mut network_evidence = Vec::new();
-
     for ev in events {
-        let lower = ev.detail.to_ascii_lowercase();
         match ev.kind {
             EventKind::ProcessStart => {
                 commands.insert(ev.detail.clone());
-                if (lower.contains("powershell")
-                    || lower.contains("pwsh")
-                    || lower.contains("cmd.exe"))
-                    && (lower.contains("-encodedcommand")
-                        || lower.contains(" -enc ")
-                        || lower.contains("hidden")
-                        || lower.contains("-nop"))
-                {
-                    encoded_ps_evidence.push(ev.detail.clone());
-                }
             }
             EventKind::FileWrite => {
                 dropped_files.insert(ev.detail.clone());
-                if (lower.contains("\\temp\\")
-                    || lower.contains("\\public\\")
-                    || lower.contains("\\appdata\\"))
-                    && (lower.ends_with(".exe")
-                        || lower.ends_with(".dll")
-                        || lower.ends_with(".ps1")
-                        || lower.ends_with(".bat")
-                        || lower.ends_with(".vbs"))
-                {
-                    dropped_exec_evidence.push(ev.detail.clone());
-                }
             }
             EventKind::RegistryWrite => {
                 registry_keys.insert(ev.detail.clone());
-                if lower.contains("\\currentversion\\run")
-                    || lower.contains("\\currentversion\\runonce")
-                    || lower.contains("\\services\\")
-                {
-                    reg_persistence_evidence.push(ev.detail.clone());
-                }
             }
             EventKind::DnsQuery => {
                 domains.insert(ev.detail.clone());
-                network_evidence.push(format!("DNS: {}", ev.detail));
             }
             EventKind::NetworkConnection => {
                 network_endpoints.insert(ev.detail.clone());
-                network_evidence.push(format!("NET: {}", ev.detail));
             }
         }
     }
@@ -450,45 +418,9 @@ pub fn analyze_telemetry(
         });
     }
 
-    if !encoded_ps_evidence.is_empty() {
-        findings.push(BehavioralFinding {
-            rule_id: "KDX-DYN-001".to_string(),
-            title: "Gizlenmiş / Kodlanmış Komut Satırı Çalıştırması".to_string(),
-            mitre_technique: "T1059.001 (PowerShell)".to_string(),
-            severity: Severity::High,
-            evidence: encoded_ps_evidence,
-        });
-    }
-
-    if !reg_persistence_evidence.is_empty() {
-        findings.push(BehavioralFinding {
-            rule_id: "KDX-DYN-002".to_string(),
-            title: "Registry Run/RunOnce Kalıcılık Mekanizması".to_string(),
-            mitre_technique: "T1547.001 (Registry Run Keys / Startup Folder)".to_string(),
-            severity: Severity::High,
-            evidence: reg_persistence_evidence,
-        });
-    }
-
-    if !dropped_exec_evidence.is_empty() {
-        findings.push(BehavioralFinding {
-            rule_id: "KDX-DYN-003".to_string(),
-            title: "Kullanıcı/Temp Dizinine Çalıştırılabilir Dosya Bırakma".to_string(),
-            mitre_technique: "T1105 (Ingress Tool Transfer)".to_string(),
-            severity: Severity::High,
-            evidence: dropped_exec_evidence,
-        });
-    }
-
-    if !network_evidence.is_empty() {
-        findings.push(BehavioralFinding {
-            rule_id: "KDX-NET-001".to_string(),
-            title: "Dış Ağ / DNS İletişim Girişimi (Sinkhole Yakaladı)".to_string(),
-            mitre_technique: "T1071 (Application Layer Protocol)".to_string(),
-            severity: Severity::Medium,
-            evidence: network_evidence,
-        });
-    }
+    let extra_rules_dir = Path::new("rules");
+    let loaded_rules = rules::load_rules(extra_rules_dir.is_dir().then_some(extra_rules_dir));
+    findings.extend(rules::evaluate_dynamic_rules(&loaded_rules, events));
 
     let raw_score: u16 = findings.iter().map(|f| f.severity.weight() as u16).sum();
     let risk_score = raw_score.min(100) as u8;

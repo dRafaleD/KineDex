@@ -272,19 +272,28 @@ impl Orchestrator {
             return Err(OrchestratorError::Cancelled);
         }
 
+        let run_dir = req.output_dir.join(&case_id);
+        tokio::fs::create_dir_all(&run_dir)
+            .await
+            .map_err(OrchestratorError::Output)?;
+
         emit_event(
             &live_tx,
             OrchestratorEvent::StageChanged(AnalysisStage::StartingNetworkSink),
         );
         let (sink_tx, mut sink_rx) = mpsc::channel::<TelemetryEvent>(512);
+        let desired_pcap =
+            (req.network_mode != NetworkMode::Disabled).then(|| run_dir.join("network.pcap"));
         let sink_handle = start_sinkhole(
             SinkholeConfig {
                 mode: req.network_mode,
+                pcap_path: desired_pcap,
                 ..Default::default()
             },
             sink_tx,
         )
         .await?;
+        let pcap_path = sink_handle.pcap_path.clone();
 
         let listener = TcpListener::bind(req.agent_listen_addr)
             .await
@@ -349,11 +358,6 @@ impl Orchestrator {
         let capture = build_vespdex_capture(&case_id, &sample_sha256, &source_label, &events)?;
         let report = analyze_telemetry(&case_id, &sample_sha256, &sample_bytes, &events);
 
-        let run_dir = req.output_dir.join(&case_id);
-        tokio::fs::create_dir_all(&run_dir)
-            .await
-            .map_err(OrchestratorError::Output)?;
-
         let capture_path = run_dir.join("capture.json");
         let serialized_capture = serialize_vespdex_capture(&capture)?;
         tokio::fs::write(&capture_path, serialized_capture)
@@ -417,7 +421,7 @@ impl Orchestrator {
             banshee_summary,
             asphdex_static_path,
             asphdex_summary,
-            pcap_path: None,
+            pcap_path: pcap_path.filter(|p| p.is_file()),
             capture,
             report,
             timed_out,

@@ -10,3 +10,4 @@ workspace = true
 [dependencies]
 kinedex-protocol = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }

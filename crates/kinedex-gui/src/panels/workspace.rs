@@ -44,6 +44,9 @@ pub fn render_reports(app: &mut KineDexApp, ui: &mut egui::Ui) {
             "JSON Report     : {}",
             outcome.report_json_path.display()
         ));
+        if let Some(pcap) = &outcome.pcap_path {
+            ui.monospace(format!("Network PCAP    : {}", pcap.display()));
+        }
         if let Some(beh) = &outcome.vespdex_behavior_path {
             ui.colored_label(
                 pal.accent,

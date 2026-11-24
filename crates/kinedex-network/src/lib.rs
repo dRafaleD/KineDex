@@ -1,6 +1,11 @@
+pub mod pcap;
+
 use kinedex_protocol::{EventKind, TelemetryEvent, TelemetrySource};
+use pcap::{PcapWriter, extract_tls_sni};
 use serde::{Deserialize, Serialize};
 use std::net::{Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::Arc;
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
@@ -26,6 +31,8 @@ pub struct SinkholeConfig {
     pub dns_bind_addr: SocketAddr,
     pub http_bind_addr: SocketAddr,
     pub sinkhole_ip: Ipv4Addr,
+    #[serde(default)]
+    pub pcap_path: Option<PathBuf>,
 }
 
 impl Default for SinkholeConfig {
@@ -35,6 +42,7 @@ impl Default for SinkholeConfig {
             dns_bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
             http_bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
             sinkhole_ip: Ipv4Addr::new(127, 0, 0, 1),
+            pcap_path: None,
         }
     }
 }
@@ -43,6 +51,7 @@ impl Default for SinkholeConfig {
 pub struct SinkholeHandle {
     pub dns_addr: Option<SocketAddr>,
     pub http_addr: Option<SocketAddr>,
+    pub pcap_path: Option<PathBuf>,
     shutdown_tx: watch::Sender<bool>,
 }
 
@@ -69,9 +78,15 @@ pub async fn start_sinkhole(
         return Ok(SinkholeHandle {
             dns_addr: None,
             http_addr: None,
+            pcap_path: None,
             shutdown_tx,
         });
     }
+
+    let pcap_writer = match &config.pcap_path {
+        Some(path) => Some(Arc::new(PcapWriter::create(path)?)),
+        None => None,
+    };
 
     let dns_socket = UdpSocket::bind(config.dns_bind_addr).await?;
     let dns_addr = dns_socket.local_addr()?;
@@ -83,6 +98,7 @@ pub async fn start_sinkhole(
     let dns_tx = event_tx.clone();
     let mut dns_shutdown = shutdown_rx.clone();
     let sink_ip = config.sinkhole_ip;
+    let dns_pcap = pcap_writer.clone();
     tokio::spawn(async move {
         let mut buf = [0u8; 512];
         loop {
@@ -91,6 +107,9 @@ pub async fn start_sinkhole(
                 recv = dns_socket.recv_from(&mut buf) => {
                     let Ok((len, peer)) = recv else { break; };
                     let packet = &buf[..len];
+                    if let Some(writer) = &dns_pcap {
+                        writer.write_udp_packet(peer, dns_addr, packet);
+                    }
                     if let Some(qname) = parse_dns_qname(packet) {
                         let ev = TelemetryEvent::new_now(
                             EventKind::DnsQuery,
@@ -100,6 +119,9 @@ pub async fn start_sinkhole(
                         let _ = dns_tx.send(ev).await;
                     }
                     if let Some(reply) = build_dns_a_response(packet, sink_ip) {
+                        if let Some(writer) = &dns_pcap {
+                            writer.write_udp_packet(dns_addr, peer, &reply);
+                        }
                         let _ = dns_socket.send_to(&reply, peer).await;
                     }
                 }
@@ -107,9 +129,10 @@ pub async fn start_sinkhole(
         }
     });
 
-    // HTTP/TCP sinkhole loop
+    // HTTP/TCP/TLS sinkhole loop
     let http_tx = event_tx;
     let mut http_shutdown = shutdown_rx;
+    let tcp_pcap = pcap_writer;
     tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -117,21 +140,41 @@ pub async fn start_sinkhole(
                 accepted = http_listener.accept() => {
                     let Ok((mut stream, peer)) = accepted else { break; };
                     let tx = http_tx.clone();
+                    let writer = tcp_pcap.clone();
                     tokio::spawn(async move {
-                        let mut buf = [0u8; 2048];
+                        let mut buf = [0u8; 4096];
                         let n = stream.read(&mut buf).await.unwrap_or(0);
-                        let req_line = String::from_utf8_lossy(&buf[..n])
-                            .lines()
-                            .next()
-                            .unwrap_or("tcp-connect")
-                            .to_string();
-                        let detail = format!("{} ({req_line})", peer);
-                        let ev = TelemetryEvent::new_now(
-                            EventKind::NetworkConnection,
-                            detail,
-                            TelemetrySource::HostNetworkSink,
-                        );
-                        let _ = tx.send(ev).await;
+                        let slice = &buf[..n];
+                        if let Some(w) = &writer && n > 0 {
+                            w.write_tcp_packet(peer, http_addr, slice);
+                        }
+                        if let Some(sni) = extract_tls_sni(slice) {
+                            let dns_ev = TelemetryEvent::new_now(
+                                EventKind::DnsQuery,
+                                sni.clone(),
+                                TelemetrySource::HostNetworkSink,
+                            );
+                            let _ = tx.send(dns_ev).await;
+                            let conn_ev = TelemetryEvent::new_now(
+                                EventKind::NetworkConnection,
+                                format!("tls-sni:{sni} ({peer})"),
+                                TelemetrySource::HostNetworkSink,
+                            );
+                            let _ = tx.send(conn_ev).await;
+                        } else {
+                            let req_line = String::from_utf8_lossy(slice)
+                                .lines()
+                                .next()
+                                .unwrap_or("tcp-connect")
+                                .to_string();
+                            let detail = format!("{peer} ({req_line})");
+                            let ev = TelemetryEvent::new_now(
+                                EventKind::NetworkConnection,
+                                detail,
+                                TelemetrySource::HostNetworkSink,
+                            );
+                            let _ = tx.send(ev).await;
+                        }
                         let _ = stream
                             .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
                             .await;
@@ -144,6 +187,7 @@ pub async fn start_sinkhole(
     Ok(SinkholeHandle {
         dns_addr: Some(dns_addr),
         http_addr: Some(http_addr),
+        pcap_path: config.pcap_path,
         shutdown_tx,
     })
 }

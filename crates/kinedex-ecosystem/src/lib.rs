@@ -318,6 +318,10 @@ pub fn generate_vespdex_behavior_report(
     let bin = find_vespdex_binary().ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::NotFound, "vespdex binary not found")
     })?;
+    // VespDex preserves existing output files; remove stale file from prior runs of the same case.
+    if behavior_out.exists() {
+        let _ = std::fs::remove_file(behavior_out);
+    }
     let output = Command::new(bin)
         .arg(capture_path)
         .arg("--output")

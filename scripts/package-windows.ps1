@@ -55,19 +55,33 @@ try {
 $packageName = "KineDex-$version-windows-x64"
 $bundleDir = Join-Path $distDir $packageName
 if (Test-Path -LiteralPath $bundleDir) {
+    $resolvedBundle = [IO.Path]::GetFullPath($bundleDir).TrimEnd('\') + '\'
+    $lockingProcs = Get-Process -ErrorAction SilentlyContinue | Where-Object {
+        try {
+            $_.Path -and [IO.Path]::GetFullPath($_.Path).StartsWith($resolvedBundle, [StringComparison]::OrdinalIgnoreCase)
+        } catch {
+            $false
+        }
+    }
+    if ($lockingProcs) {
+        $details = ($lockingProcs | ForEach-Object { "$($_.ProcessName) (PID $($_.Id))" }) -join ', '
+        throw "Cannot overwrite '$bundleDir' because binaries inside it are still running: $details. Close them and re-run package-windows.ps1."
+    }
     Remove-Item -LiteralPath $bundleDir -Recurse -Force
 }
 [IO.Directory]::CreateDirectory($bundleDir) | Out-Null
 
 $files = [ordered]@{
-    'kinedex-gui.exe'            = $guiExe
-    'kinedex.exe'                = $cliExe
-    'guest/kinedex-agent.exe'    = $agentExe
-    'Start-KineDex.cmd'          = Join-Path $root 'packaging/windows/Start-KineDex.cmd'
-    'README.md'                  = Join-Path $root 'README.md'
-    'LICENSE'                    = Join-Path $root 'LICENSE'
-    'docs/ARCHITECTURE.md'       = Join-Path $root 'docs/ARCHITECTURE.md'
-    'docs/VM_SETUP.md'           = Join-Path $root 'docs/VM_SETUP.md'
+    'kinedex-gui.exe'                  = $guiExe
+    'kinedex.exe'                      = $cliExe
+    'guest/kinedex-agent.exe'          = $agentExe
+    'rules/default_rules.json'         = Join-Path $root 'rules/default_rules.json'
+    'scripts/setup-hyperv-sandbox.ps1' = Join-Path $root 'scripts/setup-hyperv-sandbox.ps1'
+    'Start-KineDex.cmd'                = Join-Path $root 'packaging/windows/Start-KineDex.cmd'
+    'README.md'                        = Join-Path $root 'README.md'
+    'LICENSE'                          = Join-Path $root 'LICENSE'
+    'docs/ARCHITECTURE.md'             = Join-Path $root 'docs/ARCHITECTURE.md'
+    'docs/VM_SETUP.md'                 = Join-Path $root 'docs/VM_SETUP.md'
 }
 
 $hashes = foreach ($rel in ($files.Keys | Sort-Object -CaseSensitive)) {

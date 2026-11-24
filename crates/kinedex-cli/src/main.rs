@@ -1,8 +1,6 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
-use kinedex_ecosystem::{
-    VespDexCaptureV1, find_vespdex_binary, validate_vespdex_capture,
-};
+use kinedex_ecosystem::{VespDexCaptureV1, find_vespdex_binary, validate_vespdex_capture};
 use kinedex_network::NetworkMode;
 use kinedex_orchestrator::{AnalysisRequest, Orchestrator, OrchestratorEvent};
 use kinedex_protocol::ExecutionPolicy;
@@ -73,20 +71,20 @@ enum Commands {
     /// Probe hypervisors and sibling Dex ecosystem tools (AsphDex, VespDex, Banshee)
     Doctor,
     /// Validate a VespDex v1 capture.json file
-    Validate {
-        capture_file: PathBuf,
-    },
+    Validate { capture_file: PathBuf },
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter("info")
-        .init();
+    tracing_subscriber::fmt().with_env_filter("info").init();
 
     let cli = Cli::parse();
     if cli.gui || cli.command.is_none() {
-        let gui_exe = if cfg!(windows) { "kinedex-gui.exe" } else { "kinedex-gui" };
+        let gui_exe = if cfg!(windows) {
+            "kinedex-gui.exe"
+        } else {
+            "kinedex-gui"
+        };
         let sibling = std::env::current_exe()
             .ok()
             .and_then(|p| p.parent().map(|d| d.join(gui_exe)))
@@ -218,7 +216,11 @@ async fn main() -> Result<()> {
             println!("=== KineDex Ortam & Hypervisor Kontrolü ===");
             for health in probe_hypervisors().await {
                 let status = if health.available { "OK" } else { "YOK" };
-                println!("[{status:3}] {:<34} - {}", health.backend.label(), health.detail);
+                println!(
+                    "[{status:3}] {:<34} - {}",
+                    health.backend.label(),
+                    health.detail
+                );
             }
             println!("\n=== Dex Ekosistemi (Kardeş Araçlar) ===");
             for (name, rel) in [

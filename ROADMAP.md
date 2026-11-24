@@ -10,10 +10,10 @@ KineDex, **Dex Ekosistemi** (AsphDex · KineDex · VespDex · Banshee) içinde d
 
 ## Sprint 1 — Düzenleme ve Analist UX (`v0.2.0-dev`)
 - [x] GitHub Actions CI, `ROADMAP.md`, `CHANGELOG.md`, `SECURITY.md`
-- [ ] Orkestratörde güvenli analiz iptali (`CancellationHandle` → VM durdur & snapshot geri yükle)
-- [ ] `kinedex-gui` modüler `panels/` refaktörü
-- [ ] Gerçek çok seviyeli tıklanabilir Process Ağacı (süreç bazlı olay filtreleme)
-- [ ] Üst barda `TR | EN` dil geçişi
+- [x] Orkestratörde güvenli analiz iptali (`CancellationHandle` → VM durdur & snapshot geri yükle)
+- [x] `kinedex-gui` modüler `panels/` refaktörü
+- [x] Gerçek çok seviyeli tıklanabilir Process Ağacı (süreç bazlı olay filtreleme)
+- [x] Üst barda `TR | EN` dil geçişi
 
 ## Sprint 2 — Tespit Motoru ve Ağ Derinliği (`v0.3.0`)
 - [ ] Harici TOML/JSON kural motoru (`rules/`) + 15+ Windows LOLBin / ransomware / persistence kuralı

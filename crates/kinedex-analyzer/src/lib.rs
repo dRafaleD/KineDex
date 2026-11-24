@@ -325,10 +325,8 @@ pub fn inspect_pe_bytes(bytes: &[u8]) -> PeMetadata {
         });
     }
 
-    let rwx_or_high_entropy = file_entropy >= 7.2
-        || sections
-            .iter()
-            .any(|s| s.executable && s.entropy >= 7.2);
+    let rwx_or_high_entropy =
+        file_entropy >= 7.2 || sections.iter().any(|s| s.executable && s.entropy >= 7.2);
 
     PeMetadata {
         is_pe: true,
@@ -377,7 +375,9 @@ pub fn analyze_telemetry(
         match ev.kind {
             EventKind::ProcessStart => {
                 commands.insert(ev.detail.clone());
-                if (lower.contains("powershell") || lower.contains("pwsh") || lower.contains("cmd.exe"))
+                if (lower.contains("powershell")
+                    || lower.contains("pwsh")
+                    || lower.contains("cmd.exe"))
                     && (lower.contains("-encodedcommand")
                         || lower.contains(" -enc ")
                         || lower.contains("hidden")
@@ -388,7 +388,9 @@ pub fn analyze_telemetry(
             }
             EventKind::FileWrite => {
                 dropped_files.insert(ev.detail.clone());
-                if (lower.contains("\\temp\\") || lower.contains("\\public\\") || lower.contains("\\appdata\\"))
+                if (lower.contains("\\temp\\")
+                    || lower.contains("\\public\\")
+                    || lower.contains("\\appdata\\"))
                     && (lower.ends_with(".exe")
                         || lower.ends_with(".dll")
                         || lower.ends_with(".ps1")
@@ -692,14 +694,21 @@ mod tests {
 
     #[test]
     fn extracts_ascii_utf16_urls_and_suspicious_apis() {
-        let mut blob = b"VirtualAllocEx\0WriteProcessMemory\0https://c2.example.invalid/stage\0".to_vec();
+        let mut blob =
+            b"VirtualAllocEx\0WriteProcessMemory\0https://c2.example.invalid/stage\0".to_vec();
         for ch in "CreateRemoteThread\0".encode_utf16() {
             blob.extend_from_slice(&ch.to_le_bytes());
         }
         let ind = extract_static_indicators(&blob);
         assert!(ind.suspicious_apis.contains(&"VirtualAllocEx".to_string()));
-        assert!(ind.suspicious_apis.contains(&"WriteProcessMemory".to_string()));
-        assert!(ind.suspicious_apis.contains(&"CreateRemoteThread".to_string()));
+        assert!(
+            ind.suspicious_apis
+                .contains(&"WriteProcessMemory".to_string())
+        );
+        assert!(
+            ind.suspicious_apis
+                .contains(&"CreateRemoteThread".to_string())
+        );
         assert!(ind.urls.iter().any(|u| u.contains("c2.example.invalid")));
     }
 }

@@ -99,11 +99,7 @@ impl DirectoryWriteTracker {
         events
     }
 
-    fn scan_dir(
-        dir: &Path,
-        depth: usize,
-        out: &mut HashMap<PathBuf, (u64, Option<SystemTime>)>,
-    ) {
+    fn scan_dir(dir: &Path, depth: usize, out: &mut HashMap<PathBuf, (u64, Option<SystemTime>)>) {
         if depth == 0 || out.len() >= 4096 {
             return;
         }
@@ -182,8 +178,8 @@ mod win32_impl {
         HKEY, HKEY_CURRENT_USER, KEY_READ, RegCloseKey, RegEnumValueW, RegOpenKeyExW,
     };
     use windows::Win32::System::Threading::{
-        OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
-        PROCESS_SET_QUOTA, PROCESS_TERMINATE, QueryFullProcessImageNameW,
+        OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
+        PROCESS_TERMINATE, QueryFullProcessImageNameW,
     };
     use windows::core::PCWSTR;
 

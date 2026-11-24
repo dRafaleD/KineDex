@@ -1,0 +1,185 @@
+use crate::app::{KineDexApp, kind_color};
+use crate::i18n::t;
+use crate::widgets::{card_frame, pill_badge};
+use eframe::egui;
+use kinedex_protocol::EventKind;
+
+pub fn render(app: &mut KineDexApp, ui: &mut egui::Ui) {
+    let pal = app.palette;
+    let lang = app.lang;
+
+    card_frame(pal).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(t(lang, "Filtre:", "Filter:"));
+            let search_resp = ui.text_edit_singleline(&mut app.filter_text);
+            if app.focus_search {
+                search_resp.request_focus();
+                app.focus_search = false;
+            }
+            if ui
+                .selectable_label(app.filter_kind.is_none(), t(lang, "Tümü", "All"))
+                .clicked()
+            {
+                app.filter_kind = None;
+            }
+            for kind in [
+                EventKind::ProcessStart,
+                EventKind::FileWrite,
+                EventKind::RegistryWrite,
+                EventKind::NetworkConnection,
+                EventKind::DnsQuery,
+            ] {
+                if ui
+                    .selectable_label(app.filter_kind == Some(kind), kind.as_str())
+                    .clicked()
+                {
+                    app.filter_kind = Some(kind);
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add_enabled(
+                        !app.events.is_empty(),
+                        egui::Button::new(t(lang, "CSV Kaydet", "Export CSV")),
+                    )
+                    .clicked()
+                {
+                    app.export_visible_csv();
+                }
+            });
+        });
+
+        if let Some(pguid) = app.filter_process_guid.clone() {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                pill_badge(
+                    ui,
+                    &format!("{}: {}", t(lang, "Süreç Filtresi", "Process Filter"), pguid),
+                    pal.accent_soft,
+                    pal.line_hot,
+                    pal.active,
+                );
+                if ui
+                    .button(t(lang, "× Filtreyi Kaldır", "× Clear Filter"))
+                    .clicked()
+                {
+                    app.filter_process_guid = None;
+                }
+            });
+        }
+    });
+    ui.add_space(6.0);
+
+    let query = app.filter_text.to_ascii_lowercase();
+    card_frame(pal).show(ui, |ui| {
+        if app.events.is_empty() {
+            ui.label(
+                egui::RichText::new(t(
+                    lang,
+                    "Henüz olay kaydedilmedi.",
+                    "No telemetry events recorded yet.",
+                ))
+                .color(pal.muted),
+            );
+            return;
+        }
+        for (idx, ev) in app.events.iter().enumerate() {
+            if let Some(kind) = app.filter_kind
+                && ev.kind != kind
+            {
+                continue;
+            }
+            if let Some(pguid) = &app.filter_process_guid
+                && ev.process_guid.as_deref() != Some(pguid.as_str())
+            {
+                continue;
+            }
+            if !query.is_empty() && !ev.detail.to_ascii_lowercase().contains(&query) {
+                continue;
+            }
+            let is_sel = app.selected_event == Some(idx);
+            let row_fill = if is_sel {
+                pal.active
+            } else {
+                egui::Color32::TRANSPARENT
+            };
+            let resp = egui::Frame::new()
+                .fill(row_fill)
+                .corner_radius(2.0)
+                .inner_margin(egui::Margin::symmetric(4, 2))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(&ev.timestamp)
+                                .monospace()
+                                .size(11.5)
+                                .color(pal.muted),
+                        );
+                        ui.label(
+                            egui::RichText::new(format!("[{}]", ev.kind.as_str()))
+                                .monospace()
+                                .size(11.5)
+                                .color(kind_color(ev.kind, pal)),
+                        );
+                        ui.label(
+                            egui::RichText::new(&ev.detail)
+                                .monospace()
+                                .size(12.0)
+                                .color(pal.text),
+                        );
+                    });
+                })
+                .response
+                .interact(egui::Sense::click());
+            if resp.clicked() {
+                app.selected_event = Some(idx);
+            }
+        }
+    });
+
+    if let Some(idx) = app.selected_event
+        && let Some(ev) = app.events.get(idx).cloned()
+    {
+        ui.add_space(8.0);
+        card_frame(pal).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.strong(t(lang, "Seçili Olay Ayrıntısı", "Selected Event Details"));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .button(t(lang, "Detayı Kopyala", "Copy Detail"))
+                        .clicked()
+                    {
+                        ui.ctx().copy_text(ev.detail.clone());
+                        app.status_toast = Some(
+                            t(
+                                lang,
+                                "Olay detayı panoya kopyalandı.",
+                                "Event detail copied to clipboard.",
+                            )
+                            .to_string(),
+                        );
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            ui.monospace(format!("{}  : {}", t(lang, "Zaman", "Time"), ev.timestamp));
+            ui.monospace(format!(
+                "{}    : {}",
+                t(lang, "Tür", "Kind"),
+                ev.kind.as_str()
+            ));
+            ui.monospace(format!("{} : {:?}", t(lang, "Kaynak", "Origin"), ev.origin));
+            if let Some(pid) = ev.pid {
+                ui.monospace(format!("PID    : {pid} (PPID: {:?})", ev.ppid));
+            }
+            if let Some(guid) = &ev.process_guid {
+                ui.monospace(format!("GUID   : {guid}"));
+            }
+            if let Some(pguid) = &ev.parent_process_guid {
+                ui.monospace(format!("Parent : {pguid}"));
+            }
+            ui.monospace(format!("{}  : {}", t(lang, "Detay", "Detail"), ev.detail));
+        });
+    }
+}

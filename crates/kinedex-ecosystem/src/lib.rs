@@ -37,7 +37,9 @@ pub enum EcosystemError {
     MultilineDetail { index: usize },
     #[error("too many events ({0}), VespDex v1 limit is {MAX_VESPDEX_EVENTS}")]
     TooManyEvents(usize),
-    #[error("serialized capture exceeds {MAX_CAPTURE_JSON_BYTES} byte VespDex v1 limit ({0} bytes)")]
+    #[error(
+        "serialized capture exceeds {MAX_CAPTURE_JSON_BYTES} byte VespDex v1 limit ({0} bytes)"
+    )]
     CaptureTooLarge(usize),
     #[error("JSON serialization failed: {0}")]
     Serialization(#[from] serde_json::Error),
@@ -225,7 +227,11 @@ pub fn validate_vespdex_capture(doc: &VespDexCaptureV1) -> Result<(), EcosystemE
         if ev.detail.len() > MAX_DETAIL_BYTES {
             return Err(EcosystemError::DetailTooLong { index });
         }
-        if ev.detail.chars().any(|c| c == '\n' || c == '\r' || c.is_control()) {
+        if ev
+            .detail
+            .chars()
+            .any(|c| c == '\n' || c == '\r' || c.is_control())
+        {
             return Err(EcosystemError::MultilineDetail { index });
         }
     }
@@ -246,7 +252,11 @@ pub fn serialize_vespdex_capture(doc: &VespDexCaptureV1) -> Result<String, Ecosy
 
 /// Locate a local `vespdex` binary (on PATH, relative to CWD, or relative to executable ancestors).
 pub fn find_vespdex_binary() -> Option<PathBuf> {
-    let exe_name = if cfg!(windows) { "vespdex.exe" } else { "vespdex" };
+    let exe_name = if cfg!(windows) {
+        "vespdex.exe"
+    } else {
+        "vespdex"
+    };
     let mut candidates = vec![
         PathBuf::from(format!("../VespDex/target/release/{exe_name}")),
         PathBuf::from(format!("../VespDex/target/debug/{exe_name}")),

@@ -6,6 +6,8 @@ Tüm önemli KineDex değişiklikleri bu dosyada belgelenir.
 ### Added
 - GitHub Actions Windows CI iş akışı (`.github/workflows/ci.yml`)
 - `ROADMAP.md`, `CHANGELOG.md` ve `SECURITY.md` proje belgeleri
+- Orkestratörde güvenli analiz iptali (`CancellationHandle`, `Orchestrator::run_cancellable`) ve GUI'de `İPTAL`/`CANCEL` düğmesi
+- Modüler `kinedex-gui` mimarisi (`app.rs`, `i18n.rs`, `panels/`), çok seviyeli tıklanabilir Process Ağacı (süreç bazlı olay filtreleme) ve üst barda `TR | EN` dil seçimi
 
 ## [0.1.0] - 2026-11-24
 ### Added

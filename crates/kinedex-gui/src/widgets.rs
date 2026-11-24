@@ -115,7 +115,15 @@ pub fn pill_badge(ui: &mut egui::Ui, label: &str, fg: Color32, border: Color32, 
 
 /// Draw dashed dropzone outline like AsphDex's `#uploadZone`.
 pub fn draw_dropzone_border(ui: &egui::Ui, rect: Rect, hot: bool, palette: Palette) {
-    let color = if hot { palette.accent } else { palette.line_hot };
-    ui.painter()
-        .rect_stroke(rect, 2.0, Stroke::new(1.0_f32, color), egui::StrokeKind::Inside);
+    let color = if hot {
+        palette.accent
+    } else {
+        palette.line_hot
+    };
+    ui.painter().rect_stroke(
+        rect,
+        2.0,
+        Stroke::new(1.0_f32, color),
+        egui::StrokeKind::Inside,
+    );
 }

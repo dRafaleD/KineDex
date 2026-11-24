@@ -207,7 +207,9 @@ pub fn build_dns_a_response(query: &[u8], sinkhole_ip: Ipv4Addr) -> Option<Vec<u
     resp.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]); // NSCOUNT / ARCOUNT
     resp.extend_from_slice(&query[12..question_end]);
     // Answer RR: pointer to offset 12, Type A, Class IN, TTL 60s, RDLENGTH 4, IPv4
-    resp.extend_from_slice(&[0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c, 0x00, 0x04]);
+    resp.extend_from_slice(&[
+        0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c, 0x00, 0x04,
+    ]);
     resp.extend_from_slice(&sinkhole_ip.octets());
     Some(resp)
 }

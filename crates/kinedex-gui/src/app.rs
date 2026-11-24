@@ -1,0 +1,1052 @@
+use crate::i18n::{Lang, t};
+use crate::panels;
+use crate::theme::{Palette, Theme};
+use crate::widgets::{card_frame, pill_badge};
+use eframe::egui;
+use kinedex_analyzer::{
+    AnalysisReport, PeMetadata, Severity, StaticIndicators, extract_static_indicators,
+    inspect_pe_bytes,
+};
+use kinedex_ecosystem::{VespDexCaptureV1, find_vespdex_binary};
+use kinedex_network::NetworkMode;
+use kinedex_orchestrator::{
+    AnalysisOutcome, AnalysisRequest, AnalysisStage, CancellationHandle, Orchestrator,
+    OrchestratorEvent, cancellation_pair, compute_sha256_hex,
+};
+use kinedex_protocol::{EventKind, ExecutionPolicy, TelemetryEvent, TelemetrySource};
+use kinedex_vm::{VmBackendKind, VmConfig, VmHealth, probe_hypervisors};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+use tokio::runtime::Runtime;
+use tokio::sync::broadcast;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NavPanel {
+    Intake,
+    Dashboard,
+    Timeline,
+    ProcessTree,
+    Findings,
+    Iocs,
+    PeAndStrings,
+    Reports,
+    History,
+    Settings,
+}
+
+impl NavPanel {
+    pub fn group_title(self, lang: Lang) -> &'static str {
+        match self {
+            Self::Intake | Self::Dashboard => t(lang, "Analiz", "Analysis"),
+            Self::Timeline | Self::ProcessTree | Self::Findings | Self::Iocs => {
+                t(lang, "Dinamik İzleme", "Dynamic Monitor")
+            }
+            Self::PeAndStrings | Self::Reports => t(lang, "Statik & Rapor", "Static & Report"),
+            Self::History | Self::Settings => t(lang, "Çalışma Alanı", "Workspace"),
+        }
+    }
+
+    pub fn code_and_label(self, lang: Lang) -> (&'static str, &'static str) {
+        match self {
+            Self::Intake => ("00", t(lang, "Başlangıç", "Intake")),
+            Self::Dashboard => ("01", t(lang, "Özet", "Overview")),
+            Self::Timeline => ("02", t(lang, "Canlı Olaylar", "Live Events")),
+            Self::ProcessTree => ("03", t(lang, "Process Ağacı", "Process Tree")),
+            Self::Findings => ("04", t(lang, "Bulgular & MITRE", "Findings & MITRE")),
+            Self::Iocs => ("05", t(lang, "Ağ & IOC'ler", "Net & IOCs")),
+            Self::PeAndStrings => ("06", t(lang, "PE & Stringler", "PE & Strings")),
+            Self::Reports => ("07", t(lang, "Rapor & Ekosistem", "Reports & Ecosystem")),
+            Self::History => ("08", t(lang, "Tarama Geçmişi", "Scan History")),
+            Self::Settings => ("09", t(lang, "VM & Ayarlar", "VM & Settings")),
+        }
+    }
+}
+
+pub struct HistoryEntry {
+    pub case_id: String,
+    pub risk_score: u8,
+    pub verdict: String,
+    pub event_count: usize,
+    pub run_dir: PathBuf,
+}
+
+pub struct KineDexApp {
+    pub runtime: Arc<Runtime>,
+    pub lang: Lang,
+    pub theme: Theme,
+    pub palette: Palette,
+    pub mask_tex: egui::TextureHandle,
+    pub header_mask_tex: egui::TextureHandle,
+    pub active_panel: NavPanel,
+    pub show_guide: bool,
+    pub focus_search: bool,
+
+    pub sample_path: Option<PathBuf>,
+    pub sample_sha256: Option<String>,
+    pub sample_size: Option<usize>,
+    pub static_pe: Option<PeMetadata>,
+    pub static_indicators: Option<StaticIndicators>,
+    pub string_filter: String,
+    _demo_tempfile: Option<tempfile::NamedTempFile>,
+
+    pub backend: VmBackendKind,
+    pub vm_name: String,
+    pub snapshot_name: String,
+    pub timeout_secs: u64,
+    pub network_isolated: bool,
+    pub run_vespdex: bool,
+    pub vespdex_available: bool,
+    pub output_dir: PathBuf,
+
+    pub running: bool,
+    pub started_at: Option<Instant>,
+    pub stage: Option<AnalysisStage>,
+    pub agent_info: Option<String>,
+    pub events: Vec<TelemetryEvent>,
+    pub selected_event: Option<usize>,
+    pub outcome: Option<AnalysisOutcome>,
+    pub last_error: Option<String>,
+    pub status_toast: Option<String>,
+
+    pub filter_text: String,
+    pub filter_kind: Option<EventKind>,
+    pub filter_process_guid: Option<String>,
+
+    cancel_handle: Option<CancellationHandle>,
+    rx: Option<broadcast::Receiver<OrchestratorEvent>>,
+    hypervisor_rx: Option<tokio::sync::oneshot::Receiver<Vec<VmHealth>>>,
+    pub hypervisors: Vec<VmHealth>,
+    pub history: Vec<HistoryEntry>,
+}
+
+impl KineDexApp {
+    pub fn new(
+        runtime: Arc<Runtime>,
+        theme: Theme,
+        ctx: &egui::Context,
+        mask_tex: egui::TextureHandle,
+        header_mask_tex: egui::TextureHandle,
+    ) -> Self {
+        let (hv_tx, hv_rx) = tokio::sync::oneshot::channel();
+        let ctx_clone = ctx.clone();
+        runtime.spawn(async move {
+            let probed = probe_hypervisors().await;
+            let _ = hv_tx.send(probed);
+            ctx_clone.request_repaint();
+        });
+        let vespdex_available = find_vespdex_binary().is_some();
+        let output_dir = default_output_dir();
+        let history = scan_run_history(&output_dir);
+        Self {
+            runtime,
+            lang: Lang::Tr,
+            theme,
+            palette: theme.palette(),
+            mask_tex,
+            header_mask_tex,
+            active_panel: NavPanel::Intake,
+            show_guide: false,
+            focus_search: false,
+            sample_path: None,
+            sample_sha256: None,
+            sample_size: None,
+            static_pe: None,
+            static_indicators: None,
+            string_filter: String::new(),
+            _demo_tempfile: None,
+            backend: VmBackendKind::DryRun,
+            vm_name: "kinedex-win11-sandbox".to_string(),
+            snapshot_name: "clean-base".to_string(),
+            timeout_secs: 30,
+            network_isolated: true,
+            run_vespdex: vespdex_available,
+            vespdex_available,
+            output_dir,
+            running: false,
+            started_at: None,
+            stage: None,
+            agent_info: None,
+            events: Vec::new(),
+            selected_event: None,
+            outcome: None,
+            last_error: None,
+            status_toast: None,
+            filter_text: String::new(),
+            filter_kind: None,
+            filter_process_guid: None,
+            cancel_handle: None,
+            rx: None,
+            hypervisor_rx: Some(hv_rx),
+            hypervisors: Vec::new(),
+            history,
+        }
+    }
+
+    pub fn set_sample(&mut self, path: PathBuf) {
+        self.last_error = None;
+        self.status_toast = None;
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                self.sample_sha256 = Some(compute_sha256_hex(&bytes));
+                self.sample_size = Some(bytes.len());
+                self.static_pe = Some(inspect_pe_bytes(&bytes));
+                self.static_indicators = Some(extract_static_indicators(&bytes));
+                self.sample_path = Some(path);
+            }
+            Err(err) => {
+                self.last_error = Some(format!("Dosya okunamadı: {err}"));
+            }
+        }
+    }
+
+    pub fn run_demo_simulation(&mut self, ctx: &egui::Context) {
+        let Ok(mut tmp) = tempfile::Builder::new()
+            .prefix("kinedex-demo-")
+            .suffix(".exe")
+            .tempfile()
+        else {
+            self.last_error = Some("Geçici demo dosyası oluşturulamadı.".to_string());
+            return;
+        };
+
+        let mut pe = vec![0u8; 512];
+        pe[0] = b'M';
+        pe[1] = b'Z';
+        pe[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
+        pe[0x86..0x88].copy_from_slice(&1u16.to_le_bytes());
+        pe[0x94..0x96].copy_from_slice(&0xf0u16.to_le_bytes());
+        pe[0x98..0x9a].copy_from_slice(&0x020bu16.to_le_bytes());
+        pe[0x98 + 68..0x98 + 70].copy_from_slice(&2u16.to_le_bytes());
+        let sec = 0x98 + 0xf0;
+        pe[sec..sec + 5].copy_from_slice(b".text");
+        pe[sec + 36..sec + 40].copy_from_slice(&0x6000_0020u32.to_le_bytes());
+        let marker = b"VirtualAllocEx\0WriteProcessMemory\0https://tele.kinedex.local/beacon\0";
+        pe.extend_from_slice(marker);
+
+        if std::io::Write::write_all(&mut tmp, &pe).is_err() {
+            self.last_error = Some("Demo dosyasına yazılamadı.".to_string());
+            return;
+        }
+        let path = tmp.path().to_path_buf();
+        self._demo_tempfile = Some(tmp);
+        self.backend = VmBackendKind::DryRun;
+        self.set_sample(path);
+        self.start_analysis(ctx);
+    }
+
+    pub fn start_analysis(&mut self, ctx: &egui::Context) {
+        let Some(sample_path) = self.sample_path.clone() else {
+            self.last_error = Some(
+                t(
+                    self.lang,
+                    "Önce bir örnek dosya seçin.",
+                    "Select a sample file first.",
+                )
+                .to_string(),
+            );
+            return;
+        };
+
+        self.running = true;
+        self.started_at = Some(Instant::now());
+        self.events.clear();
+        self.selected_event = None;
+        self.filter_process_guid = None;
+        self.outcome = None;
+        self.last_error = None;
+        self.status_toast = None;
+        self.agent_info = None;
+        self.stage = Some(AnalysisStage::HashingSample);
+
+        let (tx, rx) = broadcast::channel(256);
+        let (cancel_handle, cancel_rx) = cancellation_pair();
+        self.rx = Some(rx);
+        self.cancel_handle = Some(cancel_handle);
+
+        let req = AnalysisRequest {
+            sample_path,
+            case_id: None,
+            backend: self.backend,
+            vm_config: VmConfig {
+                vm_name: self.vm_name.clone(),
+                snapshot_name: self.snapshot_name.clone(),
+                ..Default::default()
+            },
+            network_mode: if self.network_isolated {
+                NetworkMode::HostOnlySinkhole
+            } else {
+                NetworkMode::Disabled
+            },
+            agent_listen_addr: std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+            agent_connect_timeout_secs: 30,
+            execution_policy: ExecutionPolicy {
+                timeout_secs: self.timeout_secs,
+                args: Vec::new(),
+                capture_screenshots: false,
+            },
+            output_dir: self.output_dir.clone(),
+            run_vespdex: self.run_vespdex,
+        };
+
+        let ctx_clone = ctx.clone();
+        self.runtime.spawn(async move {
+            let _ = Orchestrator::run_cancellable(req, Some(tx), Some(cancel_rx)).await;
+            ctx_clone.request_repaint();
+        });
+    }
+
+    pub fn cancel_analysis(&mut self) {
+        if let Some(handle) = &self.cancel_handle {
+            handle.cancel();
+            self.status_toast = Some(
+                t(
+                    self.lang,
+                    "İptal isteği gönderildi; VM kapatılıyor ve snapshot geri yükleniyor...",
+                    "Cancellation requested; stopping VM and restoring clean snapshot...",
+                )
+                .to_string(),
+            );
+        }
+    }
+
+    pub fn pick_and_analyze(&mut self, ctx: &egui::Context) {
+        if let Some(path) = rfd::FileDialog::new().pick_file() {
+            self.set_sample(path);
+            self.start_analysis(ctx);
+        }
+    }
+
+    pub fn load_history_run(&mut self, run_dir: &Path) {
+        let report_path = run_dir.join("kinedex-report.json");
+        let capture_path = run_dir.join("capture.json");
+        let Ok(rep_raw) = std::fs::read_to_string(&report_path) else {
+            self.last_error = Some(format!("Rapor okunamadı: {}", report_path.display()));
+            return;
+        };
+        let Ok(cap_raw) = std::fs::read_to_string(&capture_path) else {
+            self.last_error = Some(format!("Capture okunamadı: {}", capture_path.display()));
+            return;
+        };
+        let Ok(report) = serde_json::from_str::<AnalysisReport>(&rep_raw) else {
+            self.last_error = Some("kinedex-report.json ayrıştırılamadı.".to_string());
+            return;
+        };
+        let Ok(capture) = serde_json::from_str::<VespDexCaptureV1>(&cap_raw) else {
+            self.last_error = Some("capture.json ayrıştırılamadı.".to_string());
+            return;
+        };
+
+        self.events = capture
+            .events
+            .iter()
+            .map(|e| TelemetryEvent {
+                timestamp: e.timestamp.clone(),
+                kind: e.kind,
+                detail: e.detail.clone(),
+                process_guid: e.process_guid.clone(),
+                parent_process_guid: e.parent_process_guid.clone(),
+                pid: None,
+                ppid: None,
+                origin: TelemetrySource::GuestAgent,
+            })
+            .collect();
+        self.selected_event = None;
+        self.filter_process_guid = None;
+        self.sample_sha256 = Some(report.sample_sha256.clone());
+        self.sample_size = Some(report.sample_size_bytes);
+        self.static_pe = report.static_pe.clone();
+        self.sample_path = Some(run_dir.to_path_buf());
+        let beh_path = run_dir.join("behavior.json");
+        self.outcome = Some(AnalysisOutcome {
+            case_id: report.case_id.clone(),
+            sample_sha256: report.sample_sha256.clone(),
+            sample_size_bytes: report.sample_size_bytes,
+            event_count: self.events.len(),
+            capture_path,
+            html_report_path: run_dir.join("report.html"),
+            report_json_path: report_path,
+            vespdex_behavior_path: beh_path.is_file().then_some(beh_path),
+            capture,
+            report,
+            timed_out: false,
+            exit_code: None,
+        });
+        self.active_panel = NavPanel::Dashboard;
+        self.status_toast = Some(
+            t(
+                self.lang,
+                "Geçmiş analiz kaydı yüklendi.",
+                "Loaded archived analysis run.",
+            )
+            .to_string(),
+        );
+    }
+
+    pub fn export_visible_csv(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("CSV", &["csv"])
+            .set_file_name("kinedex-events.csv")
+            .save_file()
+        else {
+            return;
+        };
+        let query = self.filter_text.to_ascii_lowercase();
+        let mut csv = String::from("timestamp,kind,detail,processGuid,parentProcessGuid\n");
+        for ev in &self.events {
+            if let Some(kind) = self.filter_kind
+                && ev.kind != kind
+            {
+                continue;
+            }
+            if let Some(pguid) = &self.filter_process_guid
+                && ev.process_guid.as_deref() != Some(pguid.as_str())
+            {
+                continue;
+            }
+            if !query.is_empty() && !ev.detail.to_ascii_lowercase().contains(&query) {
+                continue;
+            }
+            csv.push_str(&format!(
+                "{},{},{},{},{}\n",
+                csv_escape(&ev.timestamp),
+                csv_escape(ev.kind.as_str()),
+                csv_escape(&ev.detail),
+                csv_escape(ev.process_guid.as_deref().unwrap_or("")),
+                csv_escape(ev.parent_process_guid.as_deref().unwrap_or("")),
+            ));
+        }
+        match std::fs::write(&path, csv) {
+            Ok(()) => {
+                self.status_toast = Some(format!(
+                    "{}: {}",
+                    t(self.lang, "CSV kaydedildi", "CSV saved"),
+                    path.display()
+                ));
+            }
+            Err(err) => {
+                self.last_error = Some(format!("CSV error: {err}"));
+            }
+        }
+    }
+
+    fn poll_events(&mut self, ctx: &egui::Context) {
+        if let Some(hv_rx) = &mut self.hypervisor_rx {
+            match hv_rx.try_recv() {
+                Ok(probed) => {
+                    self.hypervisors = probed;
+                    self.hypervisor_rx = None;
+                }
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                    self.hypervisor_rx = None;
+                }
+            }
+        }
+        let Some(rx) = &mut self.rx else {
+            return;
+        };
+        let mut received_any = false;
+        loop {
+            match rx.try_recv() {
+                Ok(ev) => {
+                    received_any = true;
+                    match ev {
+                        OrchestratorEvent::StageChanged(stage) => self.stage = Some(stage),
+                        OrchestratorEvent::SampleHashed {
+                            sha256,
+                            size_bytes,
+                            static_pe,
+                            ..
+                        } => {
+                            self.sample_sha256 = Some(sha256);
+                            self.sample_size = Some(size_bytes);
+                            self.static_pe = Some(static_pe);
+                        }
+                        OrchestratorEvent::AgentConnected { hostname, os_arch } => {
+                            self.agent_info = Some(format!("{hostname} ({os_arch})"));
+                        }
+                        OrchestratorEvent::TelemetryReceived(t) => {
+                            self.events.push(t);
+                        }
+                        OrchestratorEvent::Completed(outcome) => {
+                            self.outcome = Some(*outcome);
+                            self.running = false;
+                            self.cancel_handle = None;
+                            self.active_panel = NavPanel::Dashboard;
+                            self.history = scan_run_history(&self.output_dir);
+                        }
+                        OrchestratorEvent::Cancelled => {
+                            self.running = false;
+                            self.cancel_handle = None;
+                            self.status_toast = Some(
+                                t(
+                                    self.lang,
+                                    "Analiz kullanıcı tarafından iptal edildi; VM temizlendi.",
+                                    "Analysis cancelled by user; VM reverted cleanly.",
+                                )
+                                .to_string(),
+                            );
+                        }
+                        OrchestratorEvent::Failed(err) => {
+                            self.last_error = Some(err);
+                            self.running = false;
+                            self.cancel_handle = None;
+                        }
+                    }
+                }
+                Err(broadcast::error::TryRecvError::Empty) => break,
+                Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                Err(broadcast::error::TryRecvError::Closed) => {
+                    self.running = false;
+                    self.cancel_handle = None;
+                    break;
+                }
+            }
+        }
+        if received_any || self.running {
+            ctx.request_repaint_after(std::time::Duration::from_millis(80));
+        }
+    }
+}
+
+impl eframe::App for KineDexApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_events(ctx);
+
+        if ctx.input(|i| i.key_pressed(egui::Key::F1)) {
+            self.show_guide = !self.show_guide;
+        }
+        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::O)) && !self.running {
+            self.pick_and_analyze(ctx);
+        }
+        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::F)) {
+            self.active_panel = NavPanel::Timeline;
+            self.focus_search = true;
+        }
+
+        let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        if let Some(file) = dropped.first()
+            && let Some(path) = &file.path
+        {
+            self.set_sample(path.clone());
+        }
+
+        let pal = self.palette;
+        let lang = self.lang;
+
+        // 1. AsphDex-style Brand Header with Mask Emblem & TR | EN switcher
+        egui::TopBottomPanel::top("asphdex_header")
+            .exact_height(54.0)
+            .show(ctx, |ui| {
+                ui.add_space(7.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::Image::new(&self.header_mask_tex)
+                            .fit_to_exact_size(egui::Vec2::new(30.0, 37.0))
+                            .tint(pal.accent),
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        ui.label(
+                            egui::RichText::new("Kine")
+                                .size(20.0)
+                                .strong()
+                                .color(pal.text),
+                        );
+                        ui.label(
+                            egui::RichText::new("Dex")
+                                .size(20.0)
+                                .strong()
+                                .color(pal.accent),
+                        );
+                    });
+                    ui.add_space(12.0);
+
+                    let backend_label = format!("ENGINE: {}", self.backend.slug().to_uppercase());
+                    pill_badge(
+                        ui,
+                        &backend_label,
+                        pal.accent_soft,
+                        pal.line_hot,
+                        pal.active,
+                    );
+
+                    if let Some(stage) = self.stage {
+                        let color = if self.running { pal.info } else { pal.accent };
+                        pill_badge(ui, stage.label(), color, pal.line, pal.surface);
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add_space(6.0);
+                        pill_badge(
+                            ui,
+                            concat!("v", env!("CARGO_PKG_VERSION")),
+                            pal.muted,
+                            pal.line,
+                            pal.surface,
+                        );
+                        if ui.selectable_label(self.lang == Lang::En, "EN").clicked() {
+                            self.lang = Lang::En;
+                        }
+                        if ui.selectable_label(self.lang == Lang::Tr, "TR").clicked() {
+                            self.lang = Lang::Tr;
+                        }
+                        if ui.button(t(lang, "Rehber (F1)", "Guide (F1)")).clicked() {
+                            self.show_guide = !self.show_guide;
+                        }
+                        egui::ComboBox::from_id_salt("theme_picker")
+                            .width(126.0)
+                            .selected_text(self.theme.label())
+                            .show_ui(ui, |ui| {
+                                for candidate in Theme::ALL {
+                                    if ui
+                                        .selectable_value(
+                                            &mut self.theme,
+                                            candidate,
+                                            candidate.label(),
+                                        )
+                                        .changed()
+                                    {
+                                        self.palette = self.theme.palette();
+                                        self.palette.apply(ctx);
+                                        let _ = self.theme.save();
+                                    }
+                                }
+                            });
+                    });
+                });
+            });
+
+        // 2. AsphDex-style Left Command Dock
+        egui::SidePanel::left("command_dock")
+            .exact_width(228.0)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.add_space(8.0);
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    self.render_nav_group(
+                        ui,
+                        t(lang, "ANALİZ", "ANALYSIS"),
+                        &[NavPanel::Intake, NavPanel::Dashboard],
+                    );
+                    self.render_nav_group(
+                        ui,
+                        t(lang, "DİNAMİK İZLEME", "DYNAMIC MONITOR"),
+                        &[
+                            NavPanel::Timeline,
+                            NavPanel::ProcessTree,
+                            NavPanel::Findings,
+                            NavPanel::Iocs,
+                        ],
+                    );
+                    self.render_nav_group(
+                        ui,
+                        t(lang, "STATİK & RAPOR", "STATIC & REPORT"),
+                        &[NavPanel::PeAndStrings, NavPanel::Reports],
+                    );
+                    self.render_nav_group(
+                        ui,
+                        t(lang, "ÇALIŞMA ALANI", "WORKSPACE"),
+                        &[NavPanel::History, NavPanel::Settings],
+                    );
+
+                    ui.add_space(12.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(t(lang, "EKOSİSTEM", "ECOSYSTEM"))
+                            .monospace()
+                            .size(10.5)
+                            .color(pal.muted),
+                    );
+                    ui.add_space(4.0);
+                    let v_text = if self.vespdex_available {
+                        t(lang, "VespDex: HAZIR", "VespDex: READY")
+                    } else {
+                        t(lang, "VespDex: PATH'te yok", "VespDex: Not on PATH")
+                    };
+                    let v_color = if self.vespdex_available {
+                        pal.accent
+                    } else {
+                        pal.muted
+                    };
+                    ui.label(
+                        egui::RichText::new(v_text)
+                            .monospace()
+                            .size(11.0)
+                            .color(v_color),
+                    );
+                    if let Some(agent) = &self.agent_info {
+                        ui.label(
+                            egui::RichText::new(format!("VM: {agent}"))
+                                .monospace()
+                                .size(11.0)
+                                .color(pal.accent_soft),
+                        );
+                    }
+                });
+            });
+
+        // 3. Central Workspace
+        egui::CentralPanel::default().show(ctx, |ui| {
+            self.render_context_bar(ui);
+            ui.add_space(6.0);
+
+            if self.running {
+                self.render_running_terminal(ui);
+                ui.add_space(8.0);
+            }
+
+            if let Some(err) = &self.last_error {
+                card_frame(pal).show(ui, |ui| {
+                    ui.colored_label(pal.error, format!("{}: {err}", t(lang, "Hata", "Error")));
+                });
+                ui.add_space(6.0);
+            }
+
+            if let Some(toast) = &self.status_toast {
+                card_frame(pal).show(ui, |ui| {
+                    ui.colored_label(pal.accent_soft, toast);
+                });
+                ui.add_space(6.0);
+            }
+
+            egui::ScrollArea::vertical().show(ui, |ui| match self.active_panel {
+                NavPanel::Intake => panels::intake::render(self, ui, ctx, hovering),
+                NavPanel::Dashboard => panels::dashboard::render(self, ui),
+                NavPanel::Timeline => panels::timeline::render(self, ui),
+                NavPanel::ProcessTree => panels::process_tree::render(self, ui),
+                NavPanel::Findings => panels::analysis::render_findings(self, ui),
+                NavPanel::Iocs => panels::analysis::render_iocs(self, ui),
+                NavPanel::PeAndStrings => panels::analysis::render_pe_and_strings(self, ui),
+                NavPanel::Reports => panels::workspace::render_reports(self, ui),
+                NavPanel::History => panels::workspace::render_history(self, ui),
+                NavPanel::Settings => panels::workspace::render_settings(self, ui),
+            });
+        });
+
+        if self.show_guide {
+            panels::workspace::render_guide_modal(self, ctx);
+        }
+    }
+}
+
+impl KineDexApp {
+    fn render_nav_group(&mut self, ui: &mut egui::Ui, heading: &str, items: &[NavPanel]) {
+        let pal = self.palette;
+        let lang = self.lang;
+        ui.add_space(6.0);
+        ui.label(
+            egui::RichText::new(heading)
+                .monospace()
+                .size(10.5)
+                .color(pal.muted),
+        );
+        ui.add_space(4.0);
+        for &panel in items {
+            let (code, label) = panel.code_and_label(lang);
+            let selected = self.active_panel == panel;
+            let fill = if selected {
+                pal.active
+            } else {
+                egui::Color32::TRANSPARENT
+            };
+            let stroke = if selected {
+                egui::Stroke::new(1.0_f32, pal.line_hot)
+            } else {
+                egui::Stroke::NONE
+            };
+            let text_color = if selected { pal.accent_soft } else { pal.text };
+            let resp = egui::Frame::new()
+                .fill(fill)
+                .stroke(stroke)
+                .corner_radius(2.0)
+                .inner_margin(egui::Margin::symmetric(8, 6))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(code)
+                                .monospace()
+                                .size(11.0)
+                                .color(if selected { pal.accent } else { pal.muted }),
+                        );
+                        ui.label(egui::RichText::new(label).size(13.0).color(text_color));
+                        if panel == NavPanel::Timeline && !self.events.is_empty() {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        egui::RichText::new(format!("{}", self.events.len()))
+                                            .monospace()
+                                            .size(10.5)
+                                            .color(pal.muted),
+                                    );
+                                },
+                            );
+                        } else if panel == NavPanel::Findings
+                            && let Some(out) = &self.outcome
+                            && !out.report.findings.is_empty()
+                        {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "{}",
+                                            out.report.findings.len()
+                                        ))
+                                        .monospace()
+                                        .size(10.5)
+                                        .color(pal.warn),
+                                    );
+                                },
+                            );
+                        } else if panel == NavPanel::History && !self.history.is_empty() {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        egui::RichText::new(format!("{}", self.history.len()))
+                                            .monospace()
+                                            .size(10.5)
+                                            .color(pal.muted),
+                                    );
+                                },
+                            );
+                        }
+                    });
+                })
+                .response
+                .interact(egui::Sense::click());
+            if resp.clicked() {
+                if panel == NavPanel::History {
+                    self.history = scan_run_history(&self.output_dir);
+                }
+                self.active_panel = panel;
+            }
+        }
+    }
+
+    fn render_context_bar(&mut self, ui: &mut egui::Ui) {
+        let pal = self.palette;
+        let lang = self.lang;
+        let (_, panel_title) = self.active_panel.code_and_label(lang);
+        card_frame(pal).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(format!("{} › ", self.active_panel.group_title(lang)))
+                        .monospace()
+                        .size(11.5)
+                        .color(pal.muted),
+                );
+                ui.label(
+                    egui::RichText::new(panel_title)
+                        .strong()
+                        .size(13.5)
+                        .color(pal.text),
+                );
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if let Some(sha) = &self.sample_sha256
+                        && ui
+                            .button(t(lang, "SHA-256 Kopyala", "Copy SHA-256"))
+                            .clicked()
+                    {
+                        ui.ctx().copy_text(sha.clone());
+                        self.status_toast = Some(
+                            t(
+                                lang,
+                                "SHA-256 panoya kopyalandı.",
+                                "SHA-256 copied to clipboard.",
+                            )
+                            .to_string(),
+                        );
+                    }
+                    let file_label = self
+                        .sample_path
+                        .as_ref()
+                        .and_then(|p| p.file_name())
+                        .and_then(|s| s.to_str())
+                        .unwrap_or_else(|| t(lang, "Henüz dosya yok", "No file selected"));
+                    ui.label(
+                        egui::RichText::new(file_label)
+                            .monospace()
+                            .size(12.0)
+                            .color(pal.accent_soft),
+                    );
+                    ui.label(
+                        egui::RichText::new(t(lang, "SEÇİLİ DOSYA:", "SELECTED FILE:"))
+                            .monospace()
+                            .size(10.5)
+                            .color(pal.muted),
+                    );
+                });
+            });
+        });
+    }
+
+    fn render_running_terminal(&mut self, ui: &mut egui::Ui) {
+        let pal = self.palette;
+        let lang = self.lang;
+        let stage_idx = match self.stage {
+            Some(AnalysisStage::HashingSample) => 1,
+            Some(AnalysisStage::RestoringSnapshot) => 2,
+            Some(AnalysisStage::StartingNetworkSink) => 3,
+            Some(AnalysisStage::StartingVm) => 4,
+            Some(AnalysisStage::WaitingForAgent) => 5,
+            Some(AnalysisStage::ExecutingSample) => 6,
+            Some(AnalysisStage::StoppingVm) => 7,
+            Some(AnalysisStage::ExportingCapture) => 8,
+            Some(AnalysisStage::Completed) | None => 9,
+        };
+        let progress = (stage_idx as f32) / 9.0;
+        let elapsed = self.started_at.map_or(0, |t| t.elapsed().as_secs());
+
+        card_frame(pal).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::Image::new(&self.header_mask_tex)
+                        .fit_to_exact_size(egui::Vec2::new(36.0, 44.0))
+                        .tint(pal.accent),
+                );
+                ui.add_space(6.0);
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.strong(
+                            egui::RichText::new(t(
+                                lang,
+                                "Dinamik analiz yürütülüyor...",
+                                "Running dynamic analysis...",
+                            ))
+                            .color(pal.accent_soft),
+                        );
+                        ui.label(
+                            egui::RichText::new(format!("{:02}:{:02}", elapsed / 60, elapsed % 60))
+                                .monospace()
+                                .color(pal.muted),
+                        );
+                    });
+                    if let Some(st) = self.stage {
+                        ui.label(egui::RichText::new(st.label()).monospace().color(pal.text));
+                    }
+                    ui.add(
+                        egui::ProgressBar::new(progress)
+                            .fill(pal.accent)
+                            .desired_width(420.0),
+                    );
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let cancel_btn = egui::Button::new(
+                        egui::RichText::new(t(lang, "İPTAL", "CANCEL"))
+                            .monospace()
+                            .color(pal.error),
+                    );
+                    if ui.button_or_cancel(cancel_btn).clicked() {
+                        self.cancel_analysis();
+                    }
+                });
+            });
+        });
+    }
+}
+
+trait UiExt {
+    fn button_or_cancel(&mut self, btn: egui::Button<'_>) -> egui::Response;
+}
+
+impl UiExt for egui::Ui {
+    fn button_or_cancel(&mut self, btn: egui::Button<'_>) -> egui::Response {
+        self.add(btn)
+    }
+}
+
+pub fn scan_run_history(output_dir: &Path) -> Vec<HistoryEntry> {
+    let Ok(entries) = std::fs::read_dir(output_dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let report_path = dir.join("kinedex-report.json");
+        let Ok(raw) = std::fs::read_to_string(&report_path) else {
+            continue;
+        };
+        if let Ok(rep) = serde_json::from_str::<AnalysisReport>(&raw) {
+            out.push(HistoryEntry {
+                case_id: rep.case_id,
+                risk_score: rep.risk_score,
+                verdict: rep.verdict,
+                event_count: rep.total_events,
+                run_dir: dir,
+            });
+        }
+    }
+    out.sort_by(|a, b| a.case_id.cmp(&b.case_id));
+    out
+}
+
+fn csv_escape(val: &str) -> String {
+    if val.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", val.replace('"', "\"\""))
+    } else {
+        val.to_string()
+    }
+}
+
+fn default_output_dir() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let dir_str = dir.to_string_lossy().to_ascii_lowercase();
+        if !dir_str.contains("\\windows\\") {
+            return dir.join("runs");
+        }
+    }
+    #[cfg(windows)]
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        return PathBuf::from(local).join("KineDex").join("runs");
+    }
+    PathBuf::from("./runs")
+}
+
+pub fn open_with_os(path: &Path) {
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "start", "", &path.display().to_string()])
+            .spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+    }
+}
+
+pub fn kind_color(kind: EventKind, pal: Palette) -> egui::Color32 {
+    match kind {
+        EventKind::ProcessStart => pal.accent,
+        EventKind::FileWrite => pal.warn,
+        EventKind::RegistryWrite => pal.orange,
+        EventKind::NetworkConnection => pal.info,
+        EventKind::DnsQuery => pal.accent_soft,
+    }
+}
+
+pub fn severity_color(sev: Severity, pal: Palette) -> egui::Color32 {
+    match sev {
+        Severity::Critical | Severity::High => pal.error,
+        Severity::Medium => pal.warn,
+        Severity::Low => pal.info,
+        Severity::Info => pal.muted,
+    }
+}

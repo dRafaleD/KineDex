@@ -39,9 +39,7 @@ struct Args {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter("info")
-        .init();
+    tracing_subscriber::fmt().with_env_filter("info").init();
 
     let args = Args::parse();
     if !args.i_am_inside_isolated_vm {
@@ -132,9 +130,12 @@ async fn main() -> Result<()> {
                     break;
                 }
             }
-            if write_frame(&mut write_half, &WireMessage::TelemetryBatch { events: batch })
-                .await
-                .is_err()
+            if write_frame(
+                &mut write_half,
+                &WireMessage::TelemetryBatch { events: batch },
+            )
+            .await
+            .is_err()
             {
                 break;
             }

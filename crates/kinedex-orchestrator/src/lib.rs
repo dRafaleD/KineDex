@@ -206,14 +206,18 @@ impl Orchestrator {
         live_tx: Option<broadcast::Sender<OrchestratorEvent>>,
         mut cancel_rx: Option<watch::Receiver<bool>>,
     ) -> Result<AnalysisOutcome, OrchestratorError> {
-        emit_event(&live_tx, OrchestratorEvent::StageChanged(AnalysisStage::HashingSample));
+        emit_event(
+            &live_tx,
+            OrchestratorEvent::StageChanged(AnalysisStage::HashingSample),
+        );
         let sample_bytes = tokio::fs::read(&req.sample_path)
             .await
             .map_err(|e| OrchestratorError::SampleRead(req.sample_path.clone(), e))?;
         let sample_sha256 = compute_sha256_hex(&sample_bytes);
-        let case_id = req.case_id.clone().unwrap_or_else(|| {
-            sanitize_case_id(&format!("kinedex-{}", &sample_sha256[..12]))
-        });
+        let case_id = req
+            .case_id
+            .clone()
+            .unwrap_or_else(|| sanitize_case_id(&format!("kinedex-{}", &sample_sha256[..12])));
         let file_name = req
             .sample_path
             .file_name()
@@ -426,7 +430,10 @@ async fn run_session_with_cleanup(
         hostname, os_arch, ..
     } = hello
     {
-        emit_event(live_tx, OrchestratorEvent::AgentConnected { hostname, os_arch });
+        emit_event(
+            live_tx,
+            OrchestratorEvent::AgentConnected { hostname, os_arch },
+        );
     }
 
     write_frame(
@@ -527,7 +534,9 @@ async fn run_simulated_guest(
     let exec = read_frame(&mut reader).await?;
 
     let (file_name, root_guid) = match exec {
-        WireMessage::ExecuteSample { file_name, .. } => (file_name, uuid::Uuid::new_v4().to_string()),
+        WireMessage::ExecuteSample { file_name, .. } => {
+            (file_name, uuid::Uuid::new_v4().to_string())
+        }
         _ => return Ok(()),
     };
     let child_guid = uuid::Uuid::new_v4().to_string();
@@ -659,7 +668,9 @@ mod tests {
     async fn pre_cancelled_run_aborts_cleanly() {
         let temp = tempfile::tempdir().unwrap();
         let fake_sample = temp.path().join("cancelled.exe");
-        tokio::fs::write(&fake_sample, b"MZ-cancel-test").await.unwrap();
+        tokio::fs::write(&fake_sample, b"MZ-cancel-test")
+            .await
+            .unwrap();
 
         let (cancel_handle, cancel_rx) = cancellation_pair();
         cancel_handle.cancel();

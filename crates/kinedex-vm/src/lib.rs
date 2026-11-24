@@ -117,7 +117,12 @@ pub async fn probe_hypervisors() -> Vec<VmHealth> {
     results
 }
 
-fn validate_identifier(value: &str, field: &str, vm_name: &str, snapshot_name: &str) -> Result<(), VmError> {
+fn validate_identifier(
+    value: &str,
+    field: &str,
+    vm_name: &str,
+    snapshot_name: &str,
+) -> Result<(), VmError> {
     let valid = !value.is_empty()
         && value.len() <= 128
         && value
@@ -391,11 +396,15 @@ impl VmBackend for QemuBackend {
                 &cfg.vm_name,
                 &cfg.snapshot_name,
             )?;
-            let disk = cfg.qemu_disk_image.as_deref().ok_or_else(|| VmError::InvalidConfig {
-                vm_name: cfg.vm_name.clone(),
-                snapshot_name: cfg.snapshot_name.clone(),
-                reason: "qemu_disk_image path is required for QEMU snapshot restore".to_string(),
-            })?;
+            let disk = cfg
+                .qemu_disk_image
+                .as_deref()
+                .ok_or_else(|| VmError::InvalidConfig {
+                    vm_name: cfg.vm_name.clone(),
+                    snapshot_name: cfg.snapshot_name.clone(),
+                    reason: "qemu_disk_image path is required for QEMU snapshot restore"
+                        .to_string(),
+                })?;
             run_cmd("qemu-img", &["snapshot", "-a", &cfg.snapshot_name, disk]).await?;
             Ok(())
         })
@@ -403,11 +412,14 @@ impl VmBackend for QemuBackend {
 
     fn start<'a>(&'a self, cfg: &'a VmConfig) -> BoxFuture<'a, Result<(), VmError>> {
         Box::pin(async move {
-            let disk = cfg.qemu_disk_image.as_deref().ok_or_else(|| VmError::InvalidConfig {
-                vm_name: cfg.vm_name.clone(),
-                snapshot_name: cfg.snapshot_name.clone(),
-                reason: "qemu_disk_image path is required for QEMU launch".to_string(),
-            })?;
+            let disk = cfg
+                .qemu_disk_image
+                .as_deref()
+                .ok_or_else(|| VmError::InvalidConfig {
+                    vm_name: cfg.vm_name.clone(),
+                    snapshot_name: cfg.snapshot_name.clone(),
+                    reason: "qemu_disk_image path is required for QEMU launch".to_string(),
+                })?;
             let bin = cfg.qemu_binary.as_deref().unwrap_or("qemu-system-x86_64");
             // Launch detached QEMU instance with isolated user-mode restrict=on network.
             Command::new(bin)

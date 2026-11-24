@@ -1,7 +1,9 @@
 use crate::app::{KineDexApp, NavPanel, open_with_os};
 use crate::i18n::{t, verdict_label};
-use crate::widgets::{card_frame, draw_threat_gauge};
+use crate::widgets::{card_frame, draw_threat_gauge, pill_badge};
 use eframe::egui;
+use kinedex_analyzer::{render_defanged_iocs, render_stix_bundle};
+use std::collections::BTreeSet;
 
 pub fn render(app: &mut KineDexApp, ui: &mut egui::Ui) {
     let pal = app.palette;
@@ -67,7 +69,7 @@ pub fn render(app: &mut KineDexApp, ui: &mut egui::Ui) {
                 outcome.report.iocs.registry_keys.len()
             ));
             ui.add_space(10.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui
                     .button(t(lang, "Bulguları Gör", "View Findings"))
                     .clicked()
@@ -86,9 +88,72 @@ pub fn render(app: &mut KineDexApp, ui: &mut egui::Ui) {
                 {
                     open_with_os(&outcome.html_report_path);
                 }
+                if ui.button("STIX 2.1").clicked() {
+                    let run_dir = outcome.html_report_path.parent().map_or_else(
+                        || app.output_dir.join(&outcome.case_id),
+                        std::path::Path::to_path_buf,
+                    );
+                    let stix_path = run_dir.join("stix-bundle.json");
+                    match std::fs::write(&stix_path, render_stix_bundle(&outcome.report)) {
+                        Ok(()) => {
+                            app.status_toast = Some(format!(
+                                "{}: {}",
+                                t(lang, "STIX 2.1 kaydedildi", "Saved STIX 2.1"),
+                                stix_path.display()
+                            ));
+                        }
+                        Err(err) => {
+                            app.last_error = Some(err.to_string());
+                        }
+                    }
+                }
+                if ui
+                    .button(t(lang, "Defanged Kopyala", "Defanged Copy"))
+                    .clicked()
+                {
+                    ui.ctx().copy_text(render_defanged_iocs(&outcome.report));
+                    app.status_toast = Some(
+                        t(
+                            lang,
+                            "Defanged IOC'ler panoya kopyalandı.",
+                            "Defanged IOCs copied to clipboard.",
+                        )
+                        .to_string(),
+                    );
+                }
+                if ui.button(t(lang, "Klasör Aç", "Open Folder")).clicked() {
+                    if let Some(dir) = outcome.html_report_path.parent() {
+                        open_with_os(dir);
+                    } else {
+                        open_with_os(&app.output_dir);
+                    }
+                }
             });
         });
     });
+
+    let techniques: BTreeSet<&str> = outcome
+        .report
+        .findings
+        .iter()
+        .filter_map(|f| f.mitre_technique.split_whitespace().next())
+        .collect();
+    if !techniques.is_empty() {
+        ui.add_space(10.0);
+        card_frame(pal).show(ui, |ui| {
+            ui.strong(t(
+                lang,
+                "Tespit Edilen MITRE ATT&CK Teknikleri",
+                "Detected MITRE ATT&CK Techniques",
+            ));
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                for tech in techniques {
+                    pill_badge(ui, tech, pal.accent_soft, pal.line, pal.active);
+                }
+            });
+        });
+    }
 
     ui.add_space(10.0);
     card_frame(pal).show(ui, |ui| {
@@ -110,6 +175,9 @@ pub fn render(app: &mut KineDexApp, ui: &mut egui::Ui) {
                 "PE      : is_pe={} | arch={} | subsystem={} | entropy={:.2}",
                 pe.is_pe, pe.arch, pe.subsystem, pe.file_entropy
             ));
+            if let Some(imph) = &pe.import_hash {
+                ui.monospace(format!("ImpHash : {imph}"));
+            }
         }
     });
 

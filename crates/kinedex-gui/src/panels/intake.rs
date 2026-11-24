@@ -256,4 +256,40 @@ pub fn render(app: &mut KineDexApp, ui: &mut egui::Ui, ctx: &egui::Context, hove
             }
         });
     });
+
+    if app.backend != VmBackendKind::DryRun {
+        ui.add_space(10.0);
+        card_frame(pal).show(ui, |ui| {
+            ui.strong(
+                egui::RichText::new(t(
+                    lang,
+                    "VM Ön-Kontrol Uyarısı (Canlı Sandbox)",
+                    "VM Pre-Flight Check (Live Sandbox)",
+                ))
+                .color(pal.warn),
+            );
+            ui.add_space(4.0);
+            let sinkhole_txt = if app.network_isolated {
+                t(lang, "aktif (izole)", "enabled (isolated)")
+            } else {
+                t(lang, "kapalı", "disabled")
+            };
+            ui.monospace(format!(
+                "Backend={} | VM={} | Snapshot={} | Sinkhole={}",
+                app.backend.label(),
+                app.vm_name,
+                app.snapshot_name,
+                sinkhole_txt
+            ));
+            ui.label(
+                egui::RichText::new(t(
+                    lang,
+                    "Canlı çalıştırmadan önce hedef VM snapshot'ının mevcut ve guest agent bağlantısının erişilebilir olduğundan emin olun.",
+                    "Before launching live analysis, ensure the target VM snapshot exists and the guest agent endpoint is reachable.",
+                ))
+                .size(12.0)
+                .color(pal.muted),
+            );
+        });
+    }
 }

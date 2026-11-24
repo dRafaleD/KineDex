@@ -381,6 +381,28 @@ pub fn render_history(app: &mut KineDexApp, ui: &mut egui::Ui) {
                 "A: {} ({}/100)  ->  B: {} ({}/100)  [Delta: {delta:+}]",
                 rep_a.case_id, rep_a.risk_score, rep_b.case_id, rep_b.risk_score
             ));
+            if let (Some(ha), Some(hb)) = (
+                rep_a
+                    .static_pe
+                    .as_ref()
+                    .and_then(|p| p.import_hash.as_deref()),
+                rep_b
+                    .static_pe
+                    .as_ref()
+                    .and_then(|p| p.import_hash.as_deref()),
+            ) {
+                let (tag, col) = if ha == hb {
+                    (t(lang, "EŞLEŞİYOR", "MATCH"), pal.accent)
+                } else {
+                    (t(lang, "FARKLI", "MISMATCH"), pal.warn)
+                };
+                let a_short = &ha[..ha.len().min(16)];
+                let b_short = &hb[..hb.len().min(16)];
+                ui.colored_label(
+                    col,
+                    format!("ImpHash : [{tag}] A={a_short}... | B={b_short}..."),
+                );
+            }
             if !only_a.is_empty() {
                 ui.colored_label(
                     pal.info,
@@ -441,6 +463,9 @@ pub fn render_history(app: &mut KineDexApp, ui: &mut egui::Ui) {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button(t(lang, "İncele ↗", "Inspect ↗")).clicked() {
                         app.load_history_run(&dir);
+                    }
+                    if ui.button(t(lang, "Klasör", "Folder")).clicked() {
+                        crate::app::open_with_os(&dir);
                     }
                     let sel_b = app.compare_run_b == Some(idx);
                     if ui.selectable_label(sel_b, "B").clicked() {

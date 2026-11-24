@@ -1,6 +1,11 @@
 #![forbid(unsafe_code)]
 
+pub mod export;
 pub mod rules;
+
+pub use export::{
+    defang_indicator, render_defanged_iocs, render_markdown_summary, render_stix_bundle,
+};
 
 use kinedex_protocol::{EventKind, TelemetryEvent};
 use serde::{Deserialize, Serialize};
@@ -351,6 +356,19 @@ pub fn extract_static_indicators(bytes: &[u8]) -> StaticIndicators {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SuiteCorrelation {
+    pub asphdex_score: Option<u32>,
+    pub asphdex_verdict: Option<String>,
+    #[serde(default)]
+    pub asphdex_yara_hits: Vec<String>,
+    pub banshee_ioc_count: usize,
+    pub sha256_verified: bool,
+    pub combined_score: u8,
+    pub combined_verdict: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AnalysisReport {
@@ -363,6 +381,46 @@ pub struct AnalysisReport {
     pub findings: Vec<BehavioralFinding>,
     pub iocs: ExtractedIocs,
     pub total_events: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suite_correlation: Option<SuiteCorrelation>,
+}
+
+pub fn verdict_for_score(score: u8) -> String {
+    match score {
+        70..=100 => "Yüksek Riskli / Şüpheli Davranış",
+        35..=69 => "Orta Riskli / İncelenmeli",
+        1..=34 => "Düşük Riskli Sinyal",
+        _ => "Belirgin Kötücül Sinyal Yok",
+    }
+    .to_string()
+}
+
+pub fn compute_suite_correlation(
+    dynamic_score: u8,
+    asphdex_score: Option<u32>,
+    asphdex_verdict: Option<String>,
+    asphdex_yara_hits: Vec<String>,
+    banshee_ioc_count: usize,
+    sha256_verified: bool,
+) -> SuiteCorrelation {
+    let stat_score = asphdex_score.unwrap_or(0).min(100) as u8;
+    let mut combined = u16::from(dynamic_score.max(stat_score));
+    if !asphdex_yara_hits.is_empty() {
+        combined += 15;
+    }
+    if banshee_ioc_count > 0 && dynamic_score < 100 {
+        combined += 5;
+    }
+    let combined_score = combined.min(100) as u8;
+    SuiteCorrelation {
+        asphdex_score,
+        asphdex_verdict,
+        asphdex_yara_hits,
+        banshee_ioc_count,
+        sha256_verified,
+        combined_score,
+        combined_verdict: verdict_for_score(combined_score),
+    }
 }
 
 /// Compute Shannon entropy (0.0..=8.0) of arbitrary byte buffer safely.
@@ -865,13 +923,7 @@ pub fn analyze_telemetry(
 
     let raw_score: u16 = findings.iter().map(|f| f.severity.weight() as u16).sum();
     let risk_score = raw_score.min(100) as u8;
-    let verdict = match risk_score {
-        70..=100 => "Yüksek Riskli / Şüpheli Davranış",
-        35..=69 => "Orta Riskli / İncelenmeli",
-        1..=34 => "Düşük Riskli Sinyal",
-        _ => "Belirgin Kötücül Sinyal Yok",
-    }
-    .to_string();
+    let verdict = verdict_for_score(risk_score);
 
     AnalysisReport {
         case_id: case_id.to_string(),
@@ -889,6 +941,7 @@ pub fn analyze_telemetry(
             commands: commands.into_iter().collect(),
         },
         total_events: events.len(),
+        suite_correlation: None,
     }
 }
 
@@ -1032,6 +1085,36 @@ pub fn render_html_report(report: &AnalysisReport, events: &[TelemetryEvent]) ->
         );
     }
 
+    let suite_section = match &report.suite_correlation {
+        Some(corr) => {
+            let asph_str = corr
+                .asphdex_score
+                .map_or_else(|| "N/A".to_string(), |s| format!("{s}/100"));
+            let asph_verdict = corr.asphdex_verdict.as_deref().unwrap_or("N/A");
+            let yara_str = if corr.asphdex_yara_hits.is_empty() {
+                "0".to_string()
+            } else {
+                corr.asphdex_yara_hits.join(", ")
+            };
+            format!(
+                "<div class='card'><div class='row'><span class='badge sev-med'>DEX SUITE KORELASYONU</span><strong>Birleşik Skor: {}/100 ({})</strong><span class='tag'>SHA-256 Eşleşme: {}</span></div><ul><li>AsphDex Statik: <code>{}</code> ({}) · YARA: <code>{}</code></li><li>Banshee Ağ IOC: <code>{}</code> gözlem · KineDex Dinamik: <code>{}/100</code></li></ul></div>",
+                corr.combined_score,
+                escape_html(&corr.combined_verdict),
+                if corr.sha256_verified {
+                    "Evet"
+                } else {
+                    "Hayır"
+                },
+                escape_html(&asph_str),
+                escape_html(asph_verdict),
+                escape_html(&yara_str),
+                corr.banshee_ioc_count,
+                report.risk_score,
+            )
+        }
+        None => String::new(),
+    };
+
     // SVG semicircle arc length = PI * 80 = 251.3
     let dash = ((report.risk_score.min(100) as f64) / 100.0) * 251.3;
 
@@ -1081,6 +1164,7 @@ pub fn render_html_report(report: &AnalysisReport, events: &[TelemetryEvent]) ->
       <div><strong>Toplam Olay:</strong> {total_events} · <strong>Bulgu:</strong> {finding_count}</div>
     </div>
   </div>
+  {suite_section}
   <h2>Bulgular ve MITRE ATT&amp;CK ({finding_count})</h2>
   {findings_html}
   {iat_section}
@@ -1128,6 +1212,7 @@ function copyText(btn) {{
         score = report.risk_score,
         verdict = escape_html(&report.verdict),
         finding_count = report.findings.len(),
+        suite_section = suite_section,
         findings_html = findings_html,
         iat_section = iat_section,
         proc_items = proc_items,
@@ -1329,5 +1414,20 @@ mod tests {
         pe[0x98 + 112 + 8..0x98 + 112 + 12].copy_from_slice(&0xffff_ff00u32.to_le_bytes());
         let bad = inspect_pe_bytes(&pe);
         assert!(bad.imports.is_empty());
+    }
+
+    #[test]
+    fn suite_correlation_boosts_on_yara_and_banshee() {
+        let corr = compute_suite_correlation(
+            20,
+            Some(45),
+            Some("medium".to_string()),
+            vec!["win_injector".to_string()],
+            2,
+            true,
+        );
+        assert_eq!(corr.combined_score, 65);
+        assert!(corr.sha256_verified);
+        assert_eq!(corr.banshee_ioc_count, 2);
     }
 }

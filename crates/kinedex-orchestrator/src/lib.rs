@@ -1,7 +1,7 @@
 use kinedex_analyzer::{
     AnalysisReport, PeMetadata, analyze_telemetry, bytes_contain_ascii_ci,
-    extract_static_indicators, extract_url_host, inspect_pe_bytes, is_benign_toolchain_url,
-    render_html_report,
+    compute_suite_correlation, extract_static_indicators, extract_url_host, inspect_pe_bytes,
+    is_benign_toolchain_url, render_defanged_iocs, render_html_report,
 };
 use kinedex_ecosystem::{
     AsphDexStaticSummary, BansheeSummary, VespDexCaptureV1, build_vespdex_capture,
@@ -359,7 +359,7 @@ impl Orchestrator {
         );
         let source_label = format!("kinedex-{}", req.backend.slug());
         let capture = build_vespdex_capture(&case_id, &sample_sha256, &source_label, &events)?;
-        let report = analyze_telemetry(&case_id, &sample_sha256, &sample_bytes, &events);
+        let mut report = analyze_telemetry(&case_id, &sample_sha256, &sample_bytes, &events);
 
         let capture_path = run_dir.join("capture.json");
         let serialized_capture = serialize_vespdex_capture(&capture)?;
@@ -410,6 +410,44 @@ impl Orchestrator {
         } else {
             (None, None)
         };
+
+        if banshee_summary.is_some() || asphdex_summary.is_some() {
+            let asph_score = asphdex_summary
+                .as_ref()
+                .and_then(|s| s.score)
+                .map(|v| v.min(u64::from(u32::MAX)) as u32);
+            let asph_verdict = asphdex_summary.as_ref().and_then(|s| s.verdict.clone());
+            let asph_yara = asphdex_summary
+                .as_ref()
+                .map(|s| s.yara_hits.clone())
+                .unwrap_or_default();
+            let sha_verified = asphdex_summary
+                .as_ref()
+                .is_some_and(|s| s.sha256.eq_ignore_ascii_case(&sample_sha256));
+            let banshee_count = banshee_summary.as_ref().map_or(0, |b| b.iocs.len());
+            report.suite_correlation = Some(compute_suite_correlation(
+                report.risk_score,
+                asph_score,
+                asph_verdict,
+                asph_yara,
+                banshee_count,
+                sha_verified,
+            ));
+
+            let updated_report = serde_json::to_string_pretty(&report)
+                .map_err(|e| OrchestratorError::Output(std::io::Error::other(e)))?;
+            tokio::fs::write(&report_json_path, format!("{updated_report}\n"))
+                .await
+                .map_err(OrchestratorError::Output)?;
+            tokio::fs::write(&html_report_path, render_html_report(&report, &events))
+                .await
+                .map_err(OrchestratorError::Output)?;
+        }
+
+        let defanged_path = run_dir.join("iocs-defanged.txt");
+        tokio::fs::write(&defanged_path, render_defanged_iocs(&report))
+            .await
+            .map_err(OrchestratorError::Output)?;
 
         let outcome = AnalysisOutcome {
             case_id,

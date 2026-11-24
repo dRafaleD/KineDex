@@ -1,5 +1,8 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
+use kinedex_analyzer::{
+    AnalysisReport, render_defanged_iocs, render_markdown_summary, render_stix_bundle,
+};
 use kinedex_ecosystem::{VespDexCaptureV1, discover_ecosystem_tools, validate_vespdex_capture};
 use kinedex_network::NetworkMode;
 use kinedex_orchestrator::{AnalysisRequest, Orchestrator, OrchestratorEvent};
@@ -75,6 +78,22 @@ enum Commands {
     Doctor,
     /// Validate a VespDex v1 capture.json file
     Validate { capture_file: PathBuf },
+    /// Export an analysis run as STIX 2.1 bundle, defanged IOCs, or Markdown summary
+    Export {
+        /// Run output directory (containing kinedex-report.json) or direct JSON report path
+        run_dir: PathBuf,
+        #[arg(long, value_enum, default_value_t = ExportFormat::Stix)]
+        format: ExportFormat,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum ExportFormat {
+    Stix,
+    Defanged,
+    Markdown,
 }
 
 #[tokio::main]
@@ -287,6 +306,40 @@ async fn main() -> Result<()> {
                 doc.events.len(),
                 doc.sample_sha256
             );
+        }
+        Commands::Export {
+            run_dir,
+            format,
+            out,
+        } => {
+            let report_path = if run_dir.is_dir() {
+                run_dir.join("kinedex-report.json")
+            } else {
+                run_dir.clone()
+            };
+            let raw = std::fs::read_to_string(&report_path)
+                .with_context(|| format!("failed to read {}", report_path.display()))?;
+            let report: AnalysisReport = serde_json::from_str(&raw).with_context(|| {
+                format!("invalid AnalysisReport JSON in {}", report_path.display())
+            })?;
+
+            let (default_name, rendered) = match format {
+                ExportFormat::Stix => ("stix-bundle.json", render_stix_bundle(&report)),
+                ExportFormat::Defanged => ("iocs-defanged.txt", render_defanged_iocs(&report)),
+                ExportFormat::Markdown => ("summary.md", render_markdown_summary(&report)),
+            };
+            let target_dir = if run_dir.is_dir() {
+                run_dir
+            } else {
+                report_path
+                    .parent()
+                    .unwrap_or_else(|| std::path::Path::new("."))
+                    .to_path_buf()
+            };
+            let out_path = out.unwrap_or_else(|| target_dir.join(default_name));
+            std::fs::write(&out_path, rendered)
+                .with_context(|| format!("failed to write {}", out_path.display()))?;
+            println!("EXPORTED: {}", out_path.display());
         }
     }
 

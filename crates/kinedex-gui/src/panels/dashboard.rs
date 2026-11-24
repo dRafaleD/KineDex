@@ -134,6 +134,15 @@ pub fn render(app: &mut KineDexApp, ui: &mut egui::Ui) {
                     ban.iocs.len()
                 ));
             }
+            if let Some(corr) = &outcome.report.suite_correlation {
+                ui.colored_label(
+                    pal.accent,
+                    format!(
+                        "Suite   : {}/100 ({})",
+                        corr.combined_score, corr.combined_verdict
+                    ),
+                );
+            }
         });
     }
 }

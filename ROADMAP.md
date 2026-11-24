@@ -20,7 +20,11 @@ KineDex, **Dex Ekosistemi** (AsphDex · KineDex · VespDex · Banshee) içinde d
 - [x] Gelişmiş görsel `report.html` (AsphDex teması, SVG 180° kadran, process ağacı, IOC kopyalama, olay filtresi)
 - [x] Kalıcı GUI yapılandırması (`%LOCALAPPDATA%\KineDex\config.json`) ve toplu çoklu dosya kuyruğu (`VecDeque`)
 
-## Sprint 3 — Gerçek VM, ETW ve Operasyon (`v0.4.0`)
+## Sprint 3 — Derin PE, STIX 2.1, Birleşik Korelasyon ve Operasyon (`v0.4.0`)
 - [x] `scripts/setup-hyperv-sandbox.ps1` ile otomatik Hyper-V izole `Internal` switch (`KineDex-Isolated`), host-only IP ve snapshot doğrulama (`-DryRun` destekli)
+- [x] Saf Rust PE IAT (DLL + fonksiyonlar), COFF `TimeDateStamp` ve `RSDS` `.pdb` yolu ayrıştırıcısı + `PE & Stringler` GUI görünümü
+- [x] Birleşik Dex Suite korelasyon skoru (`AsphDex` + `Banshee` + `KineDex`), `STIX 2.1` (`stix-bundle.json`), `Defanged IOC` (`iocs-defanged.txt`) ve `Markdown` dışa aktarımı (`kinedex export`)
+- [x] `kinedex-guest-agent`: bırakılan yürütülebilir/betik dosyalar için otomatik SHA-256 özeti + `HKLM\...\Winlogon` & `IFEO` kalıcılık izleme
+- [x] `kinedex-gui`: tek tıkla STIX/Defang/Markdown IOC eylemleri, MITRE Kural Yöneticisi (`rules/custom_rules.json`) ve Tarama Geçmişi **Run Diff** karşılaştırması
 - [ ] Gerçek zamanlı Windows ETW (`Kernel-Process`, `Kernel-File`, `Kernel-Registry`, `Kernel-Network`, `DNS-Client`)
 - [ ] VM içi periyodik ekran görüntüsü yakalama (`runs/<case_id>/screenshots/`)

@@ -2,11 +2,13 @@ use crate::app::{KineDexApp, open_with_os, scan_run_history};
 use crate::i18n::t;
 use crate::widgets::{card_frame, pill_badge};
 use eframe::egui;
+use kinedex_analyzer::AnalysisReport;
 use kinedex_ecosystem::{
     generate_vespdex_behavior_report, launch_vespdex_gui, run_asphdex_static, run_banshee_behavior,
 };
 use kinedex_vm::VmBackendKind;
-use std::path::PathBuf;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 
 pub fn render_reports(app: &mut KineDexApp, ui: &mut egui::Ui) {
     let pal = app.palette;
@@ -244,6 +246,8 @@ pub fn render_history(app: &mut KineDexApp, ui: &mut egui::Ui) {
             ));
             if ui.button(t(lang, "Yenile", "Refresh")).clicked() {
                 app.history = scan_run_history(&app.output_dir);
+                app.compare_run_a = None;
+                app.compare_run_b = None;
             }
         });
         ui.monospace(format!(
@@ -278,7 +282,110 @@ pub fn render_history(app: &mut KineDexApp, ui: &mut egui::Ui) {
         })
         .collect();
 
-    for (case_id, risk, verdict, ev_count, dir) in entries {
+    if let (Some(a_idx), Some(b_idx)) = (app.compare_run_a, app.compare_run_b)
+        && a_idx != b_idx
+        && let (Some(entry_a), Some(entry_b)) = (entries.get(a_idx), entries.get(b_idx))
+        && let (Ok(raw_a), Ok(raw_b)) = (
+            std::fs::read_to_string(entry_a.4.join("kinedex-report.json")),
+            std::fs::read_to_string(entry_b.4.join("kinedex-report.json")),
+        )
+        && let (Ok(rep_a), Ok(rep_b)) = (
+            serde_json::from_str::<AnalysisReport>(&raw_a),
+            serde_json::from_str::<AnalysisReport>(&raw_b),
+        )
+    {
+        let delta = i16::from(rep_b.risk_score) - i16::from(rep_a.risk_score);
+        let rules_a: BTreeSet<String> = rep_a
+            .findings
+            .iter()
+            .map(|f| format!("{} ({})", f.rule_id, f.mitre_technique))
+            .collect();
+        let rules_b: BTreeSet<String> = rep_b
+            .findings
+            .iter()
+            .map(|f| format!("{} ({})", f.rule_id, f.mitre_technique))
+            .collect();
+        let only_a: Vec<&String> = rules_a.difference(&rules_b).collect();
+        let only_b: Vec<&String> = rules_b.difference(&rules_a).collect();
+        let doms_a: BTreeSet<&str> = rep_a.iocs.domains.iter().map(String::as_str).collect();
+        let new_doms: Vec<&str> = rep_b
+            .iocs
+            .domains
+            .iter()
+            .map(String::as_str)
+            .filter(|d| !doms_a.contains(d))
+            .collect();
+        let files_a: BTreeSet<&str> = rep_a
+            .iocs
+            .dropped_files
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let new_files: Vec<&str> = rep_b
+            .iocs
+            .dropped_files
+            .iter()
+            .map(String::as_str)
+            .filter(|f| !files_a.contains(f))
+            .collect();
+
+        card_frame(pal).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.strong(t(
+                    lang,
+                    "Analiz Karşılaştırma (Run Diff)",
+                    "Analysis Comparison (Run Diff)",
+                ));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button(t(lang, "Temizle", "Clear")).clicked() {
+                        app.compare_run_a = None;
+                        app.compare_run_b = None;
+                    }
+                });
+            });
+            ui.monospace(format!(
+                "A: {} ({}/100)  ->  B: {} ({}/100)  [Delta: {delta:+}]",
+                rep_a.case_id, rep_a.risk_score, rep_b.case_id, rep_b.risk_score
+            ));
+            if !only_a.is_empty() {
+                ui.colored_label(
+                    pal.info,
+                    format!(
+                        "{}: {}",
+                        t(lang, "Yalnız A'da", "Only in A"),
+                        only_a.into_iter().cloned().collect::<Vec<_>>().join(", ")
+                    ),
+                );
+            }
+            if !only_b.is_empty() {
+                ui.colored_label(
+                    pal.warn,
+                    format!(
+                        "{}: {}",
+                        t(lang, "Yalnız B'de (Yeni)", "Only in B (Added)"),
+                        only_b.into_iter().cloned().collect::<Vec<_>>().join(", ")
+                    ),
+                );
+            }
+            if !new_doms.is_empty() {
+                ui.monospace(format!(
+                    "{}: {}",
+                    t(lang, "B'deki Yeni Domainler", "New Domains in B"),
+                    new_doms.join(", ")
+                ));
+            }
+            if !new_files.is_empty() {
+                ui.monospace(format!(
+                    "{}: {}",
+                    t(lang, "B'deki Yeni Dosyalar", "New Dropped Files in B"),
+                    new_files.join(", ")
+                ));
+            }
+        });
+        ui.add_space(6.0);
+    }
+
+    for (idx, (case_id, risk, verdict, ev_count, dir)) in entries.into_iter().enumerate() {
         card_frame(pal).show(ui, |ui| {
             ui.horizontal(|ui| {
                 let score_col = if risk >= 70 {
@@ -300,6 +407,14 @@ pub fn render_history(app: &mut KineDexApp, ui: &mut egui::Ui) {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button(t(lang, "İncele ↗", "Inspect ↗")).clicked() {
                         app.load_history_run(&dir);
+                    }
+                    let sel_b = app.compare_run_b == Some(idx);
+                    if ui.selectable_label(sel_b, "B").clicked() {
+                        app.compare_run_b = if sel_b { None } else { Some(idx) };
+                    }
+                    let sel_a = app.compare_run_a == Some(idx);
+                    if ui.selectable_label(sel_a, "A").clicked() {
+                        app.compare_run_a = if sel_a { None } else { Some(idx) };
                     }
                 });
             });
@@ -408,12 +523,62 @@ pub fn render_settings(app: &mut KineDexApp, ui: &mut egui::Ui) {
             {
                 app.output_dir = dir;
                 app.history = scan_run_history(&app.output_dir);
+                app.compare_run_a = None;
+                app.compare_run_b = None;
                 changed = true;
             }
         });
         if changed {
             app.save_config();
         }
+    });
+
+    ui.add_space(8.0);
+    card_frame(pal).show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(format!(
+                "{} ({})",
+                t(lang, "MITRE ATT&CK Kuralları", "MITRE ATT&CK Rules"),
+                app.loaded_rules.len()
+            ));
+            if ui
+                .button(t(lang, "Kuralları Yenile", "Reload Rules"))
+                .clicked()
+            {
+                app.reload_rules();
+            }
+            if ui
+                .button(t(
+                    lang,
+                    "`rules/custom_rules.json` Aç",
+                    "Open `rules/custom_rules.json`",
+                ))
+                .clicked()
+            {
+                let rules_dir = Path::new("rules");
+                let _ = std::fs::create_dir_all(rules_dir);
+                let custom_path = rules_dir.join("custom_rules.json");
+                if !custom_path.exists() {
+                    let _ = std::fs::write(&custom_path, "[]\n");
+                }
+                open_with_os(&custom_path);
+            }
+        });
+        ui.add_space(4.0);
+        egui::ScrollArea::vertical()
+            .id_salt("settings_rules_scroll")
+            .max_height(190.0)
+            .show(ui, |ui| {
+                for rule in &app.loaded_rules {
+                    ui.monospace(format!(
+                        "[{}] {:<12} · {} — {}",
+                        rule.severity.label(),
+                        rule.id,
+                        rule.mitre_technique,
+                        rule.title
+                    ));
+                }
+            });
     });
 
     ui.add_space(8.0);

@@ -4,6 +4,7 @@ use crate::panels;
 use crate::theme::{Palette, Theme};
 use crate::widgets::{card_frame, pill_badge};
 use eframe::egui;
+use kinedex_analyzer::rules::{RuleDefinition, load_rules};
 use kinedex_analyzer::{
     AnalysisReport, PeMetadata, Severity, StaticIndicators, extract_static_indicators,
     inspect_pe_bytes,
@@ -126,6 +127,9 @@ pub struct KineDexApp {
     pub hypervisors: Vec<VmHealth>,
     pub history: Vec<HistoryEntry>,
     pub sample_queue: VecDeque<PathBuf>,
+    pub loaded_rules: Vec<RuleDefinition>,
+    pub compare_run_a: Option<usize>,
+    pub compare_run_b: Option<usize>,
 }
 
 impl KineDexApp {
@@ -148,6 +152,8 @@ impl KineDexApp {
         });
         let cfg = AppConfig::load();
         let history = scan_run_history(&cfg.output_dir);
+        let rules_dir = Path::new("rules");
+        let loaded_rules = load_rules(rules_dir.is_dir().then_some(rules_dir));
         Self {
             runtime,
             lang: cfg.lang,
@@ -193,7 +199,24 @@ impl KineDexApp {
             hypervisors: Vec::new(),
             history,
             sample_queue: VecDeque::new(),
+            loaded_rules,
+            compare_run_a: None,
+            compare_run_b: None,
         }
+    }
+
+    pub fn reload_rules(&mut self) {
+        let rules_dir = Path::new("rules");
+        self.loaded_rules = load_rules(rules_dir.is_dir().then_some(rules_dir));
+        self.status_toast = Some(format!(
+            "{}: {}",
+            t(
+                self.lang,
+                "MITRE kuralları yenilendi",
+                "MITRE rules reloaded"
+            ),
+            self.loaded_rules.len()
+        ));
     }
 
     pub fn save_config(&self) {
@@ -540,6 +563,8 @@ impl KineDexApp {
                             self.cancel_handle = None;
                             self.active_panel = NavPanel::Dashboard;
                             self.history = scan_run_history(&self.output_dir);
+                            self.compare_run_a = None;
+                            self.compare_run_b = None;
                             advance_queue = true;
                         }
                         OrchestratorEvent::Cancelled => {

@@ -2,7 +2,10 @@ use crate::app::{KineDexApp, severity_color};
 use crate::i18n::t;
 use crate::widgets::{card_frame, pill_badge};
 use eframe::egui;
-use kinedex_analyzer::format_pe_timestamp;
+use kinedex_analyzer::{
+    defang_indicator, format_pe_timestamp, render_defanged_iocs, render_markdown_summary,
+    render_stix_bundle,
+};
 
 pub fn render_findings(app: &KineDexApp, ui: &mut egui::Ui) {
     let pal = app.palette;
@@ -63,10 +66,10 @@ pub fn render_findings(app: &KineDexApp, ui: &mut egui::Ui) {
     }
 }
 
-pub fn render_iocs(app: &KineDexApp, ui: &mut egui::Ui) {
+pub fn render_iocs(app: &mut KineDexApp, ui: &mut egui::Ui) {
     let pal = app.palette;
     let lang = app.lang;
-    let Some(outcome) = &app.outcome else {
+    let Some(report) = app.outcome.as_ref().map(|o| o.report.clone()) else {
         card_frame(pal).show(ui, |ui| {
             ui.label(
                 egui::RichText::new(t(
@@ -79,7 +82,67 @@ pub fn render_iocs(app: &KineDexApp, ui: &mut egui::Ui) {
         });
         return;
     };
-    let iocs = &outcome.report.iocs;
+
+    card_frame(pal).show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(t(
+                lang,
+                "Threat-Intel / SOC Dışa Aktarım:",
+                "Threat-Intel / SOC Export:",
+            ));
+            if ui
+                .button(t(lang, "STIX 2.1 Kaydet", "Save STIX 2.1"))
+                .clicked()
+                && let Some(path) = rfd::FileDialog::new()
+                    .set_file_name("stix-bundle.json")
+                    .save_file()
+            {
+                match std::fs::write(&path, render_stix_bundle(&report)) {
+                    Ok(()) => {
+                        app.status_toast = Some(format!(
+                            "{}: {}",
+                            t(lang, "STIX 2.1 kaydedildi", "STIX 2.1 saved"),
+                            path.display()
+                        ));
+                    }
+                    Err(err) => {
+                        app.last_error = Some(format!("STIX error: {err}"));
+                    }
+                }
+            }
+            if ui
+                .button(t(lang, "Defanged IOC Kopyala", "Copy Defanged IOCs"))
+                .clicked()
+            {
+                ui.ctx().copy_text(render_defanged_iocs(&report));
+                app.status_toast = Some(
+                    t(
+                        lang,
+                        "Defanged IOC metni panoya kopyalandı.",
+                        "Defanged IOC text copied to clipboard.",
+                    )
+                    .to_string(),
+                );
+            }
+            if ui
+                .button(t(lang, "Markdown Özeti Kopyala", "Copy Markdown Summary"))
+                .clicked()
+            {
+                ui.ctx().copy_text(render_markdown_summary(&report));
+                app.status_toast = Some(
+                    t(
+                        lang,
+                        "Markdown analiz özeti panoya kopyalandı.",
+                        "Markdown analysis summary copied to clipboard.",
+                    )
+                    .to_string(),
+                );
+            }
+        });
+    });
+    ui.add_space(6.0);
+
+    let iocs = &report.iocs;
     for (title, items) in [
         (
             t(lang, "DNS / Domain Sorguları", "DNS / Domain Queries"),
@@ -111,7 +174,35 @@ pub fn render_iocs(app: &KineDexApp, ui: &mut egui::Ui) {
         ),
     ] {
         card_frame(pal).show(ui, |ui| {
-            ui.strong(format!("{title} ({})", items.len()));
+            ui.horizontal(|ui| {
+                ui.strong(format!("{title} ({})", items.len()));
+                if !items.is_empty() {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .small_button(t(lang, "Defang Kopyala", "Copy Defanged"))
+                            .clicked()
+                        {
+                            let defanged: Vec<String> =
+                                items.iter().map(|s| defang_indicator(s)).collect();
+                            ui.ctx().copy_text(defanged.join("\n"));
+                            app.status_toast = Some(
+                                t(
+                                    lang,
+                                    "Defanged IOC listesi kopyalandı.",
+                                    "Defanged IOC list copied.",
+                                )
+                                .to_string(),
+                            );
+                        }
+                        if ui.small_button(t(lang, "Kopyala", "Copy")).clicked() {
+                            ui.ctx().copy_text(items.join("\n"));
+                            app.status_toast = Some(
+                                t(lang, "IOC listesi kopyalandı.", "IOC list copied.").to_string(),
+                            );
+                        }
+                    });
+                }
+            });
             if items.is_empty() {
                 ui.label(
                     egui::RichText::new(t(lang, "  Kayıt yok", "  None"))

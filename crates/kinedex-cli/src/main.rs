@@ -158,7 +158,7 @@ async fn main() -> Result<()> {
                 execution_policy: ExecutionPolicy {
                     timeout_secs: timeout,
                     args: Vec::new(),
-                    capture_screenshots: false,
+                    capture_screenshots: true,
                 },
                 output_dir: out,
                 run_vespdex: vespdex || suite,

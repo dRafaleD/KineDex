@@ -11,6 +11,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 pub fn render_reports(app: &mut KineDexApp, ui: &mut egui::Ui) {
+    app.sync_screenshot_textures(ui.ctx());
     let pal = app.palette;
     let lang = app.lang;
     let Some(outcome) = app.outcome.clone() else {
@@ -204,6 +205,39 @@ pub fn render_reports(app: &mut KineDexApp, ui: &mut egui::Ui) {
             if !asph.yara_hits.is_empty() {
                 ui.monospace(format!("YARA    : {}", asph.yara_hits.join(", ")));
             }
+        });
+    }
+
+    if !app.screenshot_textures.is_empty() {
+        ui.add_space(8.0);
+        card_frame(pal).show(ui, |ui| {
+            ui.strong(format!(
+                "{} ({})",
+                t(lang, "VM Ekran Görüntüleri", "VM Screenshots"),
+                app.screenshot_textures.len()
+            ));
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                for (path, tex) in &app.screenshot_textures {
+                    ui.vertical(|ui| {
+                        let resp = ui.add(
+                            egui::Image::new(tex)
+                                .fit_to_exact_size(egui::Vec2::new(240.0, 135.0))
+                                .sense(egui::Sense::click()),
+                        );
+                        if resp.clicked() {
+                            open_with_os(path);
+                        }
+                        let name = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("frame.bmp");
+                        if ui.small_button(format!("{name} ↗")).clicked() {
+                            open_with_os(path);
+                        }
+                    });
+                }
+            });
         });
     }
 
@@ -474,6 +508,12 @@ pub fn render_settings(app: &mut KineDexApp, ui: &mut egui::Ui) {
                     "Host-Only DNS/HTTP Sinkhole Aktif",
                     "Host-Only DNS/HTTP Sinkhole Enabled",
                 ),
+            )
+            .changed();
+        changed |= ui
+            .checkbox(
+                &mut app.capture_screenshots,
+                t(lang, "VM ekran görüntüsü yakala", "Capture VM screenshots"),
             )
             .changed();
         changed |= ui

@@ -10,8 +10,9 @@ use kinedex_ecosystem::{
 };
 use kinedex_network::{NetworkMode, SinkholeConfig, start_sinkhole};
 use kinedex_protocol::{
-    EventKind, ExecutionPolicy, MAX_BATCH_EVENTS, TelemetryEvent, TelemetrySource, WireMessage,
-    decode_hex, encode_hex, read_frame, write_frame,
+    EventKind, ExecutionPolicy, MAX_BATCH_EVENTS, MAX_SCREENSHOT_BYTES, MAX_SCREENSHOTS_PER_RUN,
+    TelemetryEvent, TelemetrySource, WireMessage, decode_hex, encode_hex, encode_rgb24_bmp,
+    read_frame, write_frame,
 };
 use kinedex_vm::{VmBackendKind, VmConfig, create_backend};
 use serde::{Deserialize, Serialize};
@@ -111,7 +112,7 @@ impl AnalysisRequest {
             execution_policy: ExecutionPolicy {
                 timeout_secs: 15,
                 args: Vec::new(),
-                capture_screenshots: false,
+                capture_screenshots: true,
             },
             output_dir,
             run_vespdex: false,
@@ -142,6 +143,8 @@ pub struct AnalysisOutcome {
     pub asphdex_summary: Option<AsphDexStaticSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pcap_path: Option<PathBuf>,
+    #[serde(default)]
+    pub screenshots: Vec<PathBuf>,
     pub capture: VespDexCaptureV1,
     pub report: AnalysisReport,
     pub timed_out: bool,
@@ -320,6 +323,7 @@ impl Orchestrator {
         let exec_result = run_session_with_cleanup(
             &listener,
             &req,
+            &run_dir,
             &case_id,
             &file_name,
             &sample_sha256,
@@ -341,7 +345,7 @@ impl Orchestrator {
             let _ = backend.restore_snapshot(&req.vm_config).await;
         }
 
-        let (events, timed_out, exit_code) = match exec_result {
+        let (events, screenshots, timed_out, exit_code) = match exec_result {
             Ok(res) => res,
             Err(OrchestratorError::Cancelled) => {
                 emit_event(&live_tx, OrchestratorEvent::Cancelled);
@@ -360,6 +364,14 @@ impl Orchestrator {
         let source_label = format!("kinedex-{}", req.backend.slug());
         let capture = build_vespdex_capture(&case_id, &sample_sha256, &source_label, &events)?;
         let mut report = analyze_telemetry(&case_id, &sample_sha256, &sample_bytes, &events);
+        report.screenshots = screenshots
+            .iter()
+            .filter_map(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| format!("screenshots/{n}"))
+            })
+            .collect();
 
         let capture_path = run_dir.join("capture.json");
         let serialized_capture = serialize_vespdex_capture(&capture)?;
@@ -463,6 +475,7 @@ impl Orchestrator {
             asphdex_static_path,
             asphdex_summary,
             pcap_path: pcap_path.filter(|p| p.is_file()),
+            screenshots,
             capture,
             report,
             timed_out,
@@ -485,6 +498,7 @@ impl Orchestrator {
 async fn run_session_with_cleanup(
     listener: &TcpListener,
     req: &AnalysisRequest,
+    run_dir: &Path,
     case_id: &str,
     file_name: &str,
     sample_sha256: &str,
@@ -492,7 +506,7 @@ async fn run_session_with_cleanup(
     sink_rx: &mut mpsc::Receiver<TelemetryEvent>,
     live_tx: &Option<broadcast::Sender<OrchestratorEvent>>,
     cancel_rx: &mut Option<watch::Receiver<bool>>,
-) -> Result<(Vec<TelemetryEvent>, bool, Option<i32>), OrchestratorError> {
+) -> Result<(Vec<TelemetryEvent>, Vec<PathBuf>, bool, Option<i32>), OrchestratorError> {
     emit_event(
         live_tx,
         OrchestratorEvent::StageChanged(AnalysisStage::WaitingForAgent),
@@ -552,6 +566,7 @@ async fn run_session_with_cleanup(
     .await?;
 
     let mut collected = Vec::new();
+    let mut screenshots = Vec::new();
     let mut timed_out = false;
     let mut exit_code = None;
     let deadline = tokio::time::Instant::now()
@@ -582,6 +597,23 @@ async fn run_session_with_cleanup(
                             collected.push(ev);
                         }
                     }
+                    Ok(WireMessage::ScreenshotFrame { data_hex, .. }) => {
+                        if req.execution_policy.capture_screenshots
+                            && screenshots.len() < MAX_SCREENSHOTS_PER_RUN
+                            && data_hex.len() <= MAX_SCREENSHOT_BYTES * 2
+                            && let Ok(bytes) = decode_hex(&data_hex)
+                            && bytes.len() <= MAX_SCREENSHOT_BYTES
+                        {
+                            let dir = run_dir.join("screenshots");
+                            if tokio::fs::create_dir_all(&dir).await.is_ok() {
+                                let idx = screenshots.len() + 1;
+                                let path = dir.join(format!("frame_{idx:03}.bmp"));
+                                if tokio::fs::write(&path, bytes).await.is_ok() {
+                                    screenshots.push(path);
+                                }
+                            }
+                        }
+                    }
                     Ok(WireMessage::ExecutionFinished { exit_code: code, timed_out: guest_to, .. }) => {
                         exit_code = code;
                         timed_out |= guest_to;
@@ -600,7 +632,7 @@ async fn run_session_with_cleanup(
         collected.push(ev);
     }
 
-    Ok((collected, timed_out, exit_code))
+    Ok((collected, screenshots, timed_out, exit_code))
 }
 
 async fn run_simulated_guest(
@@ -624,14 +656,16 @@ async fn run_simulated_guest(
     let _ack = read_frame(&mut reader).await?;
     let exec = read_frame(&mut reader).await?;
 
-    let (file_name, payload_bytes, root_guid) = match exec {
+    let (file_name, payload_bytes, policy, root_guid) = match exec {
         WireMessage::ExecuteSample {
             file_name,
             payload_hex,
+            policy,
             ..
         } => (
             file_name,
             decode_hex(&payload_hex).unwrap_or_default(),
+            policy,
             uuid::Uuid::new_v4().to_string(),
         ),
         _ => return Ok(()),
@@ -855,6 +889,22 @@ async fn run_simulated_guest(
         tokio::time::sleep(std::time::Duration::from_millis(90)).await;
     }
 
+    if policy.capture_screenshots {
+        let preview_bmp = build_synthetic_preview_bmp();
+        write_frame(
+            &mut write_half,
+            &WireMessage::ScreenshotFrame {
+                sequence: 1,
+                timestamp: fmt_offset(1),
+                width: 320,
+                height: 180,
+                mime_type: "image/bmp".to_string(),
+                data_hex: encode_hex(&preview_bmp),
+            },
+        )
+        .await?;
+    }
+
     write_frame(
         &mut write_half,
         &WireMessage::ExecutionFinished {
@@ -866,6 +916,34 @@ async fn run_simulated_guest(
     .await?;
 
     Ok(())
+}
+
+fn build_synthetic_preview_bmp() -> Vec<u8> {
+    let w = 320u32;
+    let h = 180u32;
+    let mut rgb = vec![0u8; (w as usize) * (h as usize) * 3];
+    for y in 0..h as usize {
+        for x in 0..w as usize {
+            let idx = (y * (w as usize) + x) * 3;
+            let border = x < 2 || x >= (w as usize - 2) || y < 2 || y >= (h as usize - 2);
+            let title_bar = (6..22).contains(&y) && (8..312).contains(&x);
+            let terminal_line =
+                matches!(y, 38..=40 | 56..=58 | 74..=76 | 92..=94) && (18..240).contains(&x);
+            let [r, g, b] = if border {
+                [0x28, 0xff, 0x73]
+            } else if title_bar {
+                [0x0d, 0x26, 0x16]
+            } else if terminal_line {
+                [0x24, 0xd8, 0x62]
+            } else {
+                [0x05, 0x08, 0x06]
+            };
+            rgb[idx] = r;
+            rgb[idx + 1] = g;
+            rgb[idx + 2] = b;
+        }
+    }
+    encode_rgb24_bmp(w, h, &rgb)
 }
 
 fn build_dns_a_query(host: &str, tx_id: u16) -> Option<Vec<u8>> {
@@ -920,6 +998,8 @@ mod tests {
 
         assert!(outcome.capture_path.exists());
         assert!(outcome.event_count >= 4);
+        assert!(!outcome.screenshots.is_empty());
+        assert!(outcome.screenshots[0].is_file());
         validate_vespdex_capture(&outcome.capture).unwrap();
 
         let mut saw_completed = false;

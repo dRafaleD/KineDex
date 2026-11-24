@@ -203,6 +203,16 @@ pub fn render(app: &mut KineDexApp, ui: &mut egui::Ui, ctx: &egui::Context, hove
                 )
                 .changed();
             changed |= ui
+                .checkbox(
+                    &mut app.capture_screenshots,
+                    t(
+                        lang,
+                        "VM ekran görüntüsü yakala",
+                        "Capture VM screenshots",
+                    ),
+                )
+                .changed();
+            changed |= ui
                 .add_enabled(
                     app.ecosystem.vespdex.is_some(),
                     egui::Checkbox::new(

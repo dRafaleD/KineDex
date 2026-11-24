@@ -2,7 +2,7 @@ use crate::config::AppConfig;
 use crate::i18n::{Lang, t};
 use crate::panels;
 use crate::theme::{Palette, Theme};
-use crate::widgets::{card_frame, pill_badge};
+use crate::widgets::{card_frame, load_bmp_texture, pill_badge};
 use eframe::egui;
 use kinedex_analyzer::rules::{RuleDefinition, load_rules};
 use kinedex_analyzer::{
@@ -101,6 +101,7 @@ pub struct KineDexApp {
     pub snapshot_name: String,
     pub timeout_secs: u64,
     pub network_isolated: bool,
+    pub capture_screenshots: bool,
     pub run_vespdex: bool,
     pub run_banshee: bool,
     pub run_asphdex_static: bool,
@@ -130,6 +131,7 @@ pub struct KineDexApp {
     pub loaded_rules: Vec<RuleDefinition>,
     pub compare_run_a: Option<usize>,
     pub compare_run_b: Option<usize>,
+    pub screenshot_textures: Vec<(PathBuf, egui::TextureHandle)>,
 }
 
 impl KineDexApp {
@@ -176,6 +178,7 @@ impl KineDexApp {
             snapshot_name: cfg.snapshot_name,
             timeout_secs: cfg.timeout_secs,
             network_isolated: cfg.network_isolated,
+            capture_screenshots: cfg.capture_screenshots,
             run_vespdex: cfg.run_vespdex,
             run_banshee: cfg.run_banshee,
             run_asphdex_static: cfg.run_asphdex_static,
@@ -202,6 +205,30 @@ impl KineDexApp {
             loaded_rules,
             compare_run_a: None,
             compare_run_b: None,
+            screenshot_textures: Vec::new(),
+        }
+    }
+
+    pub fn sync_screenshot_textures(&mut self, ctx: &egui::Context) {
+        let Some(outcome) = &self.outcome else {
+            self.screenshot_textures.clear();
+            return;
+        };
+        let same = self.screenshot_textures.len() == outcome.screenshots.len()
+            && self
+                .screenshot_textures
+                .iter()
+                .zip(outcome.screenshots.iter())
+                .all(|((p, _), target)| p == target);
+        if same {
+            return;
+        }
+        self.screenshot_textures.clear();
+        for (idx, path) in outcome.screenshots.iter().enumerate() {
+            let tex_id = format!("kinedex-screen-{idx}-{}", path.display());
+            if let Some(tex) = load_bmp_texture(ctx, path, &tex_id) {
+                self.screenshot_textures.push((path.clone(), tex));
+            }
         }
     }
 
@@ -227,6 +254,7 @@ impl KineDexApp {
             snapshot_name: self.snapshot_name.clone(),
             timeout_secs: self.timeout_secs,
             network_isolated: self.network_isolated,
+            capture_screenshots: self.capture_screenshots,
             run_vespdex: self.run_vespdex,
             run_banshee: self.run_banshee,
             run_asphdex_static: self.run_asphdex_static,
@@ -319,6 +347,7 @@ impl KineDexApp {
         self.running = true;
         self.started_at = Some(Instant::now());
         self.events.clear();
+        self.screenshot_textures.clear();
         self.selected_event = None;
         self.filter_process_guid = None;
         self.outcome = None;
@@ -351,7 +380,7 @@ impl KineDexApp {
             execution_policy: ExecutionPolicy {
                 timeout_secs: self.timeout_secs,
                 args: Vec::new(),
-                capture_screenshots: false,
+                capture_screenshots: self.capture_screenshots,
             },
             output_dir: self.output_dir.clone(),
             run_vespdex: self.run_vespdex && self.ecosystem.vespdex.is_some(),
@@ -436,6 +465,21 @@ impl KineDexApp {
         let asphdex_summary = std::fs::read_to_string(&asph_path)
             .ok()
             .and_then(|s| parse_asphdex_static_summary(&s).ok());
+        let mut screenshots: Vec<PathBuf> = std::fs::read_dir(run_dir.join("screenshots"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && p.extension()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("bmp"))
+            })
+            .collect();
+        screenshots.sort();
+
+        self.screenshot_textures.clear();
         self.outcome = Some(AnalysisOutcome {
             case_id: report.case_id.clone(),
             sample_sha256: report.sample_sha256.clone(),
@@ -453,6 +497,7 @@ impl KineDexApp {
                 .join("network.pcap")
                 .is_file()
                 .then(|| run_dir.join("network.pcap")),
+            screenshots,
             capture,
             report,
             timed_out: false,
@@ -535,6 +580,7 @@ impl KineDexApp {
         };
         let mut received_any = false;
         let mut advance_queue = false;
+        let mut sync_screens = false;
         loop {
             match rx.try_recv() {
                 Ok(ev) => {
@@ -566,6 +612,7 @@ impl KineDexApp {
                             self.compare_run_a = None;
                             self.compare_run_b = None;
                             advance_queue = true;
+                            sync_screens = true;
                         }
                         OrchestratorEvent::Cancelled => {
                             self.running = false;
@@ -597,6 +644,9 @@ impl KineDexApp {
                     break;
                 }
             }
+        }
+        if sync_screens {
+            self.sync_screenshot_textures(ctx);
         }
         if advance_queue
             && !self.running

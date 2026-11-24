@@ -383,6 +383,8 @@ pub struct AnalysisReport {
     pub total_events: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suite_correlation: Option<SuiteCorrelation>,
+    #[serde(default)]
+    pub screenshots: Vec<String>,
 }
 
 pub fn verdict_for_score(score: u8) -> String {
@@ -942,6 +944,7 @@ pub fn analyze_telemetry(
         },
         total_events: events.len(),
         suite_correlation: None,
+        screenshots: Vec::new(),
     }
 }
 
@@ -1115,6 +1118,26 @@ pub fn render_html_report(report: &AnalysisReport, events: &[TelemetryEvent]) ->
         None => String::new(),
     };
 
+    let screenshots_section = if report.screenshots.is_empty() {
+        String::new()
+    } else {
+        let thumbs: String = report
+            .screenshots
+            .iter()
+            .map(|rel| {
+                let esc = escape_html(rel);
+                format!(
+                    "<a href='{esc}' target='_blank'><img src='{esc}' alt='VM Screenshot' style='max-width:340px;border:1px solid var(--line);border-radius:3px'></a>"
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        format!(
+            "<h2>VM Ekran Görüntüleri ({})</h2><div class='card'><div class='row'>{thumbs}</div></div>",
+            report.screenshots.len()
+        )
+    };
+
     // SVG semicircle arc length = PI * 80 = 251.3
     let dash = ((report.risk_score.min(100) as f64) / 100.0) * 251.3;
 
@@ -1167,6 +1190,7 @@ pub fn render_html_report(report: &AnalysisReport, events: &[TelemetryEvent]) ->
   {suite_section}
   <h2>Bulgular ve MITRE ATT&amp;CK ({finding_count})</h2>
   {findings_html}
+  {screenshots_section}
   {iat_section}
   <h2>Process Ağacı</h2>
   <div class="card"><ul>{proc_items}</ul></div>
@@ -1214,6 +1238,7 @@ function copyText(btn) {{
         finding_count = report.findings.len(),
         suite_section = suite_section,
         findings_html = findings_html,
+        screenshots_section = screenshots_section,
         iat_section = iat_section,
         proc_items = proc_items,
         ioc_sections = ioc_sections,

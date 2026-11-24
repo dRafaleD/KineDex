@@ -1,6 +1,8 @@
 use crate::theme::Palette;
 use eframe::egui::{self, Color32, Pos2, Rect, Stroke, Vec2};
+use kinedex_protocol::decode_bmp_rgba;
 use std::f32::consts::PI;
+use std::path::Path;
 
 /// Draw AsphDex's signature 180-degree semicircle threat gauge (`0..=100`).
 pub fn draw_threat_gauge(ui: &mut egui::Ui, score: u8, verdict: &str, palette: Palette) {
@@ -126,4 +128,16 @@ pub fn draw_dropzone_border(ui: &egui::Ui, rect: Rect, hot: bool, palette: Palet
         Stroke::new(1.0_f32, color),
         egui::StrokeKind::Inside,
     );
+}
+
+/// Safely decode a BMP screenshot on disk and upload it as an `egui` texture.
+pub fn load_bmp_texture(
+    ctx: &egui::Context,
+    path: &Path,
+    name: &str,
+) -> Option<egui::TextureHandle> {
+    let bytes = std::fs::read(path).ok()?;
+    let (w, h, rgba) = decode_bmp_rgba(&bytes)?;
+    let image = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+    Some(ctx.load_texture(name, image, egui::TextureOptions::LINEAR))
 }

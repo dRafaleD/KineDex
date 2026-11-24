@@ -1,4 +1,5 @@
 mod etw_monitor;
+mod screenshot;
 mod win_monitor;
 
 use anyhow::{Context, Result, bail};
@@ -111,6 +112,7 @@ async fn main() -> Result<()> {
     tokio::fs::write(&sample_path, &bytes).await?;
 
     let (ev_tx, mut ev_rx) = mpsc::channel::<TelemetryEvent>(512);
+    let (frame_tx, mut frame_rx) = mpsc::channel::<WireMessage>(16);
     let root_guid = uuid::Uuid::new_v4().to_string();
 
     let exec_task = execute_staged_sample(
@@ -119,28 +121,49 @@ async fn main() -> Result<()> {
         &policy,
         &root_guid,
         ev_tx,
+        frame_tx,
         &mut reader,
     );
 
-    // Stream telemetry batches live to the Host while the sample runs.
-    // Once `exec_task` finishes and drops its `ev_tx`, `ev_rx.recv()` closes cleanly.
+    // Stream telemetry batches and screenshot frames live to the Host while the sample runs.
     let ((exit_code, timed_out, error), _) = tokio::join!(exec_task, async {
-        while let Some(first) = ev_rx.recv().await {
-            let mut batch = vec![first];
-            while let Ok(more) = ev_rx.try_recv() {
-                batch.push(more);
-                if batch.len() >= 64 {
-                    break;
+        let mut ev_open = true;
+        let mut frame_open = true;
+        while ev_open || frame_open {
+            tokio::select! {
+                res = ev_rx.recv(), if ev_open => {
+                    match res {
+                        Some(first) => {
+                            let mut batch = vec![first];
+                            while let Ok(more) = ev_rx.try_recv() {
+                                batch.push(more);
+                                if batch.len() >= 64 {
+                                    break;
+                                }
+                            }
+                            if write_frame(
+                                &mut write_half,
+                                &WireMessage::TelemetryBatch { events: batch },
+                            )
+                            .await
+                            .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        None => ev_open = false,
+                    }
                 }
-            }
-            if write_frame(
-                &mut write_half,
-                &WireMessage::TelemetryBatch { events: batch },
-            )
-            .await
-            .is_err()
-            {
-                break;
+                res = frame_rx.recv(), if frame_open => {
+                    match res {
+                        Some(msg) => {
+                            if write_frame(&mut write_half, &msg).await.is_err() {
+                                break;
+                            }
+                        }
+                        None => frame_open = false,
+                    }
+                }
             }
         }
     });
@@ -164,6 +187,7 @@ async fn execute_staged_sample(
     policy: &ExecutionPolicy,
     root_guid: &str,
     ev_tx: mpsc::Sender<TelemetryEvent>,
+    frame_tx: mpsc::Sender<WireMessage>,
     reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
 ) -> (Option<i32>, bool, Option<String>) {
     let mut dir_tracker = DirectoryWriteTracker::new(default_watch_dirs(staging_dir));
@@ -211,12 +235,17 @@ async fn execute_staged_sample(
     let timeout = tokio::time::sleep(std::time::Duration::from_secs(policy.timeout_secs));
     tokio::pin!(timeout);
     let mut poll_tick = tokio::time::interval(std::time::Duration::from_millis(200));
+    let mut screen_tick = tokio::time::interval(std::time::Duration::from_secs(3));
+    let mut screenshot_seq = 0u32;
 
     loop {
         tokio::select! {
             status = child.wait() => {
                 // Capture final flush of process/file/registry writes after exit.
                 flush_monitors(&mut proc_tracker, &mut dir_tracker, &mut reg_tracker, &tracked_pids, &ev_tx).await;
+                if policy.capture_screenshots && screenshot_seq == 0 {
+                    send_desktop_screenshot(&frame_tx, &mut screenshot_seq).await;
+                }
                 break match status {
                     Ok(s) => (s.code(), false, None),
                     Err(e) => (None, false, Some(e.to_string())),
@@ -224,6 +253,9 @@ async fn execute_staged_sample(
             }
             _ = poll_tick.tick() => {
                 flush_monitors(&mut proc_tracker, &mut dir_tracker, &mut reg_tracker, &tracked_pids, &ev_tx).await;
+            }
+            _ = screen_tick.tick(), if policy.capture_screenshots && screenshot_seq < 6 => {
+                send_desktop_screenshot(&frame_tx, &mut screenshot_seq).await;
             }
             _ = &mut timeout => {
                 if let Some(j) = &job {
@@ -243,6 +275,29 @@ async fn execute_staged_sample(
                 }
             }
         }
+    }
+}
+
+async fn send_desktop_screenshot(frame_tx: &mpsc::Sender<WireMessage>, seq: &mut u32) {
+    let captured = tokio::task::spawn_blocking(|| screenshot::capture_desktop_bmp(640, 360))
+        .await
+        .ok()
+        .flatten();
+    if let Some((width, height, bmp)) = captured {
+        *seq += 1;
+        let timestamp = time::OffsetDateTime::now_utc()
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string());
+        let _ = frame_tx
+            .send(WireMessage::ScreenshotFrame {
+                sequence: *seq,
+                timestamp,
+                width,
+                height,
+                mime_type: "image/bmp".to_string(),
+                data_hex: encode_hex(&bmp),
+            })
+            .await;
     }
 }
 

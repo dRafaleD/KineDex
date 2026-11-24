@@ -10,6 +10,12 @@ pub const MAX_IPC_FRAME_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum telemetry events accepted per batch frame.
 pub const MAX_BATCH_EVENTS: usize = 512;
 
+/// Hard cap on a decoded VM screenshot payload (2 MiB).
+pub const MAX_SCREENSHOT_BYTES: usize = 2 * 1024 * 1024;
+
+/// Maximum screenshots captured and stored per sandbox run.
+pub const MAX_SCREENSHOTS_PER_RUN: usize = 12;
+
 #[derive(Debug, Error)]
 pub enum ProtocolError {
     #[error("IPC frame exceeded maximum size of {MAX_IPC_FRAME_BYTES} bytes")]
@@ -142,6 +148,14 @@ pub enum WireMessage {
     Heartbeat {
         uptime_secs: u64,
     },
+    ScreenshotFrame {
+        sequence: u32,
+        timestamp: String,
+        width: u32,
+        height: u32,
+        mime_type: String,
+        data_hex: String,
+    },
     ExecutionFinished {
         exit_code: Option<i32>,
         timed_out: bool,
@@ -240,6 +254,90 @@ pub async fn read_frame<R: AsyncBufRead + Unpin>(
     Ok(msg)
 }
 
+/// Encode tightly packed RGB24 pixels (`width * height * 3`) into an uncompressed Windows BMP.
+pub fn encode_rgb24_bmp(width: u32, height: u32, rgb: &[u8]) -> Vec<u8> {
+    if width == 0 || height == 0 || rgb.len() < (width as usize) * (height as usize) * 3 {
+        return Vec::new();
+    }
+    let row_stride = (width as usize * 3).div_ceil(4) * 4;
+    let pixel_bytes = row_stride * height as usize;
+    let file_size = 54 + pixel_bytes;
+
+    let mut bmp = vec![0u8; file_size];
+    bmp[0..2].copy_from_slice(b"BM");
+    bmp[2..6].copy_from_slice(&(file_size as u32).to_le_bytes());
+    bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
+
+    bmp[14..18].copy_from_slice(&40u32.to_le_bytes()); // BITMAPINFOHEADER
+    bmp[18..22].copy_from_slice(&(width as i32).to_le_bytes());
+    bmp[22..26].copy_from_slice(&(height as i32).to_le_bytes()); // bottom-up
+    bmp[26..28].copy_from_slice(&1u16.to_le_bytes()); // planes
+    bmp[28..30].copy_from_slice(&24u16.to_le_bytes()); // bpp
+    bmp[34..38].copy_from_slice(&(pixel_bytes as u32).to_le_bytes());
+
+    let w = width as usize;
+    let h = height as usize;
+    for y in 0..h {
+        let src_row = (h - 1 - y) * w * 3;
+        let dst_row = 54 + y * row_stride;
+        for x in 0..w {
+            let s = src_row + x * 3;
+            let d = dst_row + x * 3;
+            bmp[d] = rgb[s + 2]; // B
+            bmp[d + 1] = rgb[s + 1]; // G
+            bmp[d + 2] = rgb[s]; // R
+        }
+    }
+    bmp
+}
+
+/// Safely decode an uncompressed 24-bit or 32-bit Windows BMP into `(width, height, rgba)`.
+pub fn decode_bmp_rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    if bytes.len() < 54 || &bytes[0..2] != b"BM" {
+        return None;
+    }
+    let pixel_offset = u32::from_le_bytes(bytes[10..14].try_into().ok()?) as usize;
+    let header_size = u32::from_le_bytes(bytes[14..18].try_into().ok()?);
+    if header_size < 40 || pixel_offset >= bytes.len() {
+        return None;
+    }
+    let width_i32 = i32::from_le_bytes(bytes[18..22].try_into().ok()?);
+    let height_i32 = i32::from_le_bytes(bytes[22..26].try_into().ok()?);
+    let bpp = u16::from_le_bytes(bytes[28..30].try_into().ok()?);
+    let compression = u32::from_le_bytes(bytes[30..34].try_into().ok()?);
+    if width_i32 <= 0 || height_i32 == 0 || compression != 0 || (bpp != 24 && bpp != 32) {
+        return None;
+    }
+    let width = width_i32 as usize;
+    let height = height_i32.unsigned_abs() as usize;
+    if width > 3840 || height > 2160 {
+        return None;
+    }
+    let top_down = height_i32 < 0;
+    let bytes_per_pixel = (bpp / 8) as usize;
+    let row_stride = width.checked_mul(bytes_per_pixel)?.div_ceil(4) * 4;
+    let required = pixel_offset.checked_add(row_stride.checked_mul(height)?)?;
+    if required > bytes.len() {
+        return None;
+    }
+
+    let mut rgba = vec![255u8; width * height * 4];
+    for y in 0..height {
+        let src_y = if top_down { y } else { height - 1 - y };
+        let src_row = pixel_offset + src_y * row_stride;
+        let dst_row = y * width * 4;
+        for x in 0..width {
+            let s = src_row + x * bytes_per_pixel;
+            let d = dst_row + x * 4;
+            rgba[d] = bytes[s + 2];
+            rgba[d + 1] = bytes[s + 1];
+            rgba[d + 2] = bytes[s];
+            rgba[d + 3] = 255;
+        }
+    }
+    Some((width as u32, height as u32, rgba))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -255,11 +353,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn frame_roundtrip() {
-        let msg = WireMessage::AgentHello {
-            agent_version: "0.1.0".into(),
-            os_arch: "x86_64".into(),
-            hostname: "sandbox-win11".into(),
+    async fn frame_roundtrip_and_screenshot_bmp() {
+        let rgb = vec![0x28u8, 0xff, 0x73, 0x05, 0x08, 0x06]; // 2x1 pixels
+        let bmp = encode_rgb24_bmp(2, 1, &rgb);
+        assert_eq!(&bmp[0..2], b"BM");
+        let (w, h, rgba) = decode_bmp_rgba(&bmp).unwrap();
+        assert_eq!((w, h), (2, 1));
+        assert_eq!(&rgba[0..4], &[0x28, 0xff, 0x73, 255]);
+        assert_eq!(&rgba[4..8], &[0x05, 0x08, 0x06, 255]);
+
+        let msg = WireMessage::ScreenshotFrame {
+            sequence: 1,
+            timestamp: "2026-11-24T12:00:00Z".into(),
+            width: 2,
+            height: 1,
+            mime_type: "image/bmp".into(),
+            data_hex: encode_hex(&bmp),
         };
         let mut pipe = Vec::new();
         write_frame(&mut pipe, &msg).await.unwrap();

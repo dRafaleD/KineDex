@@ -4,6 +4,10 @@ use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::PathBuf;
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct AppConfig {
@@ -13,6 +17,8 @@ pub struct AppConfig {
     pub snapshot_name: String,
     pub timeout_secs: u64,
     pub network_isolated: bool,
+    #[serde(default = "default_true")]
+    pub capture_screenshots: bool,
     pub run_vespdex: bool,
     pub run_banshee: bool,
     pub run_asphdex_static: bool,
@@ -28,6 +34,7 @@ impl Default for AppConfig {
             snapshot_name: "clean-base".to_string(),
             timeout_secs: 30,
             network_isolated: true,
+            capture_screenshots: true,
             run_vespdex: true,
             run_banshee: true,
             run_asphdex_static: true,

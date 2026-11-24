@@ -427,6 +427,7 @@ mod tests {
             },
             total_events: 5,
             suite_correlation: None,
+            screenshots: Vec::new(),
         }
     }
 

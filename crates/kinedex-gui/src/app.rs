@@ -1,5 +1,5 @@
 use crate::config::AppConfig;
-use crate::i18n::{Lang, t};
+use crate::i18n::{Lang, stage_label, t};
 use crate::panels;
 use crate::theme::{Palette, Theme};
 use crate::widgets::{card_frame, load_bmp_texture, pill_badge};
@@ -455,7 +455,8 @@ impl KineDexApp {
         self.sample_sha256 = Some(report.sample_sha256.clone());
         self.sample_size = Some(report.sample_size_bytes);
         self.static_pe = report.static_pe.clone();
-        self.sample_path = Some(run_dir.to_path_buf());
+        self.static_indicators = None;
+        self.sample_path = None;
         let beh_path = run_dir.join("behavior.json");
         let banshee_path = run_dir.join("banshee-iocs.json");
         let banshee_summary = std::fs::read_to_string(&banshee_path)
@@ -679,11 +680,17 @@ impl eframe::App for KineDexApp {
         }
 
         let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
-        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
-        if let Some(file) = dropped.first()
-            && let Some(path) = &file.path
-        {
-            self.set_sample(path.clone());
+        let dropped_paths: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect()
+        });
+        if dropped_paths.len() > 1 {
+            self.enqueue_files(dropped_paths, ctx);
+        } else if let Some(path) = dropped_paths.into_iter().next() {
+            self.set_sample(path);
         }
 
         let pal = self.palette;
@@ -728,9 +735,18 @@ impl eframe::App for KineDexApp {
                         pal.active,
                     );
 
+                    if !self.sample_queue.is_empty() {
+                        let q_label = format!(
+                            "{}: {}",
+                            t(lang, "KUYRUK", "QUEUE"),
+                            self.sample_queue.len()
+                        );
+                        pill_badge(ui, &q_label, pal.warn, pal.warn, pal.surface);
+                    }
+
                     if let Some(stage) = self.stage {
                         let color = if self.running { pal.info } else { pal.accent };
-                        pill_badge(ui, stage.label(), color, pal.line, pal.surface);
+                        pill_badge(ui, stage_label(lang, stage), color, pal.line, pal.surface);
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -858,18 +874,40 @@ impl eframe::App for KineDexApp {
                 ui.add_space(8.0);
             }
 
+            let mut clear_error = false;
             if let Some(err) = &self.last_error {
                 card_frame(pal).show(ui, |ui| {
-                    ui.colored_label(pal.error, format!("{}: {err}", t(lang, "Hata", "Error")));
+                    ui.horizontal(|ui| {
+                        ui.colored_label(pal.error, format!("{}: {err}", t(lang, "Hata", "Error")));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("×").clicked() {
+                                clear_error = true;
+                            }
+                        });
+                    });
                 });
                 ui.add_space(6.0);
             }
+            if clear_error {
+                self.last_error = None;
+            }
 
+            let mut clear_toast = false;
             if let Some(toast) = &self.status_toast {
                 card_frame(pal).show(ui, |ui| {
-                    ui.colored_label(pal.accent_soft, toast);
+                    ui.horizontal(|ui| {
+                        ui.colored_label(pal.accent_soft, toast);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("×").clicked() {
+                                clear_toast = true;
+                            }
+                        });
+                    });
                 });
                 ui.add_space(6.0);
+            }
+            if clear_toast {
+                self.status_toast = None;
             }
 
             egui::ScrollArea::vertical().show(ui, |ui| match self.active_panel {
@@ -1089,7 +1127,11 @@ impl KineDexApp {
                         );
                     });
                     if let Some(st) = self.stage {
-                        ui.label(egui::RichText::new(st.label()).monospace().color(pal.text));
+                        ui.label(
+                            egui::RichText::new(stage_label(lang, st))
+                                .monospace()
+                                .color(pal.text),
+                        );
                     }
                     ui.add(
                         egui::ProgressBar::new(progress)

@@ -2,14 +2,51 @@ use crate::app::{KineDexApp, kind_color};
 use crate::i18n::t;
 use crate::widgets::{card_frame, pill_badge};
 use eframe::egui;
-use kinedex_protocol::EventKind;
+use kinedex_protocol::{EventKind, TelemetrySource};
+
+fn origin_badge(
+    origin: TelemetrySource,
+    pal: crate::theme::Palette,
+) -> (&'static str, egui::Color32) {
+    match origin {
+        TelemetrySource::GuestEtw => ("[ETW]", pal.error),
+        TelemetrySource::GuestHook => ("[HOOK]", pal.warn),
+        TelemetrySource::GuestAgent => ("[AGENT]", pal.accent_soft),
+        TelemetrySource::HostNetworkSink => ("[NET]", pal.info),
+        TelemetrySource::Simulator => ("[SIM]", pal.muted),
+    }
+}
 
 pub fn render(app: &mut KineDexApp, ui: &mut egui::Ui) {
     let pal = app.palette;
     let lang = app.lang;
 
+    let query = app.filter_text.to_ascii_lowercase();
+    let filtered_indices: Vec<usize> = app
+        .events
+        .iter()
+        .enumerate()
+        .filter(|(_, ev)| {
+            if let Some(kind) = app.filter_kind
+                && ev.kind != kind
+            {
+                return false;
+            }
+            if let Some(pguid) = &app.filter_process_guid
+                && ev.process_guid.as_deref() != Some(pguid.as_str())
+            {
+                return false;
+            }
+            if !query.is_empty() && !ev.detail.to_ascii_lowercase().contains(&query) {
+                return false;
+            }
+            true
+        })
+        .map(|(i, _)| i)
+        .collect();
+
     card_frame(pal).show(ui, |ui| {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(t(lang, "Filtre:", "Filter:"));
             let search_resp = ui.text_edit_singleline(&mut app.filter_text);
             if app.focus_search {
@@ -36,6 +73,18 @@ pub fn render(app: &mut KineDexApp, ui: &mut egui::Ui) {
                     app.filter_kind = Some(kind);
                 }
             }
+            pill_badge(
+                ui,
+                &format!(
+                    "{}: {} / {}",
+                    t(lang, "Görünen", "Showing"),
+                    filtered_indices.len(),
+                    app.events.len()
+                ),
+                pal.accent_soft,
+                pal.line,
+                pal.active,
+            );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
                     .add_enabled(
@@ -70,72 +119,80 @@ pub fn render(app: &mut KineDexApp, ui: &mut egui::Ui) {
     });
     ui.add_space(6.0);
 
-    let query = app.filter_text.to_ascii_lowercase();
     card_frame(pal).show(ui, |ui| {
-        if app.events.is_empty() {
+        if filtered_indices.is_empty() {
             ui.label(
-                egui::RichText::new(t(
-                    lang,
-                    "Henüz olay kaydedilmedi.",
-                    "No telemetry events recorded yet.",
-                ))
+                egui::RichText::new(if app.events.is_empty() {
+                    t(
+                        lang,
+                        "Henüz olay kaydedilmedi.",
+                        "No telemetry events recorded yet.",
+                    )
+                } else {
+                    t(
+                        lang,
+                        "Filtreyle eşleşen olay bulunamadı.",
+                        "No telemetry events match current filter.",
+                    )
+                })
                 .color(pal.muted),
             );
             return;
         }
-        for (idx, ev) in app.events.iter().enumerate() {
-            if let Some(kind) = app.filter_kind
-                && ev.kind != kind
-            {
-                continue;
-            }
-            if let Some(pguid) = &app.filter_process_guid
-                && ev.process_guid.as_deref() != Some(pguid.as_str())
-            {
-                continue;
-            }
-            if !query.is_empty() && !ev.detail.to_ascii_lowercase().contains(&query) {
-                continue;
-            }
-            let is_sel = app.selected_event == Some(idx);
-            let row_fill = if is_sel {
-                pal.active
-            } else {
-                egui::Color32::TRANSPARENT
-            };
-            let resp = egui::Frame::new()
-                .fill(row_fill)
-                .corner_radius(2.0)
-                .inner_margin(egui::Margin::symmetric(4, 2))
-                .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new(&ev.timestamp)
-                                .monospace()
-                                .size(11.5)
-                                .color(pal.muted),
-                        );
-                        ui.label(
-                            egui::RichText::new(format!("[{}]", ev.kind.as_str()))
-                                .monospace()
-                                .size(11.5)
-                                .color(kind_color(ev.kind, pal)),
-                        );
-                        ui.label(
-                            egui::RichText::new(&ev.detail)
-                                .monospace()
-                                .size(12.0)
-                                .color(pal.text),
-                        );
-                    });
-                })
-                .response
-                .interact(egui::Sense::click());
-            if resp.clicked() {
-                app.selected_event = Some(idx);
-            }
-        }
+        egui::ScrollArea::vertical()
+            .id_salt("timeline_rows")
+            .max_height(420.0)
+            .show_rows(ui, 22.0, filtered_indices.len(), |ui, row_range| {
+                for pos in row_range {
+                    let idx = filtered_indices[pos];
+                    let ev = &app.events[idx];
+                    let is_sel = app.selected_event == Some(idx);
+                    let row_fill = if is_sel {
+                        pal.active
+                    } else {
+                        egui::Color32::TRANSPARENT
+                    };
+                    let (orig_label, orig_col) = origin_badge(ev.origin, pal);
+                    let resp = egui::Frame::new()
+                        .fill(row_fill)
+                        .corner_radius(2.0)
+                        .inner_margin(egui::Margin::symmetric(4, 2))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(&ev.timestamp)
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(pal.muted),
+                                );
+                                ui.label(
+                                    egui::RichText::new(orig_label)
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(orig_col),
+                                );
+                                ui.label(
+                                    egui::RichText::new(format!("[{}]", ev.kind.as_str()))
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(kind_color(ev.kind, pal)),
+                                );
+                                ui.label(
+                                    egui::RichText::new(&ev.detail)
+                                        .monospace()
+                                        .size(12.0)
+                                        .color(pal.text),
+                                );
+                            });
+                        })
+                        .response
+                        .interact(egui::Sense::click());
+                    if resp.clicked() {
+                        app.selected_event = Some(idx);
+                    }
+                }
+            });
     });
 
     if let Some(idx) = app.selected_event

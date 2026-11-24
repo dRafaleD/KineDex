@@ -7,8 +7,9 @@ pub use export::{
     defang_indicator, render_defanged_iocs, render_markdown_summary, render_stix_bundle,
 };
 
-use kinedex_protocol::{EventKind, TelemetryEvent};
+use kinedex_protocol::{EventKind, TelemetryEvent, encode_hex};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -46,6 +47,8 @@ pub struct PeMetadata {
     pub pdb_path: Option<String>,
     #[serde(default)]
     pub imports: Vec<PeImportDll>,
+    #[serde(default)]
+    pub import_hash: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -475,6 +478,7 @@ pub fn inspect_pe_bytes(bytes: &[u8]) -> PeMetadata {
         compile_timestamp: None,
         pdb_path: None,
         imports: Vec::new(),
+        import_hash: None,
     };
 
     if bytes.len() < 64 || &bytes[0..2] != b"MZ" {
@@ -613,6 +617,7 @@ pub fn inspect_pe_bytes(bytes: &[u8]) -> PeMetadata {
 
     let rwx_or_high_entropy =
         file_entropy >= 7.2 || sections.iter().any(|s| s.executable && s.entropy >= 7.2);
+    let import_hash = compute_import_hash(&imports);
 
     PeMetadata {
         is_pe: true,
@@ -625,7 +630,35 @@ pub fn inspect_pe_bytes(bytes: &[u8]) -> PeMetadata {
         compile_timestamp,
         pdb_path,
         imports,
+        import_hash,
     }
+}
+
+/// Computes a deterministic SHA-256 import hash over normalized `dll.function` pairs.
+fn compute_import_hash(imports: &[PeImportDll]) -> Option<String> {
+    let mut tokens = Vec::new();
+    for dll_entry in imports {
+        let lower_dll = dll_entry.dll.trim().to_ascii_lowercase();
+        let stem = lower_dll
+            .strip_suffix(".dll")
+            .or_else(|| lower_dll.strip_suffix(".sys"))
+            .or_else(|| lower_dll.strip_suffix(".ocx"))
+            .unwrap_or(&lower_dll);
+        if stem.is_empty() {
+            continue;
+        }
+        for func in &dll_entry.functions {
+            let trimmed = func.trim().to_ascii_lowercase();
+            if !trimmed.is_empty() {
+                tokens.push(format!("{stem}.{trimmed}"));
+            }
+        }
+    }
+    if tokens.is_empty() {
+        return None;
+    }
+    let digest = Sha256::digest(tokens.join(",").as_bytes());
+    Some(encode_hex(&digest))
 }
 
 fn rva_to_offset(
@@ -886,12 +919,29 @@ pub fn analyze_telemetry(
         && pe.is_pe
     {
         let ind = extract_static_indicators(sample_bytes);
-        let offensive_hits: Vec<String> = ind
+        let mut hit_set: std::collections::BTreeSet<String> = ind
             .suspicious_apis
             .iter()
             .filter(|api| HIGH_SIGNAL_OFFENSIVE_APIS.contains(&api.as_str()))
             .cloned()
             .collect();
+        for dll in &pe.imports {
+            for func in &dll.functions {
+                if let Some(&exact) = HIGH_SIGNAL_OFFENSIVE_APIS
+                    .iter()
+                    .find(|&&kw| func.eq_ignore_ascii_case(kw))
+                {
+                    hit_set.insert(exact.to_string());
+                } else if let Some(&pref) = HIGH_SIGNAL_OFFENSIVE_APIS.iter().find(|&&kw| {
+                    func.strip_suffix('A')
+                        .or_else(|| func.strip_suffix('W'))
+                        .is_some_and(|stem| stem.eq_ignore_ascii_case(kw))
+                }) {
+                    hit_set.insert(pref.to_string());
+                }
+            }
+        }
+        let offensive_hits: Vec<String> = hit_set.into_iter().collect();
         if offensive_hits.len() >= 2 {
             findings.push(BehavioralFinding {
                 rule_id: "KDX-STAT-003".to_string(),
@@ -1053,6 +1103,12 @@ pub fn render_html_report(report: &AnalysisReport, events: &[TelemetryEvent]) ->
                 base.push_str(&format!(
                     "<br><strong>PDB Yolu:</strong> <code>{}</code>",
                     escape_html(pdb)
+                ));
+            }
+            if let Some(imph) = &pe.import_hash {
+                base.push_str(&format!(
+                    "<br><strong>Import Hash:</strong> <code>{}</code>",
+                    escape_html(imph)
                 ));
             }
             base
@@ -1434,11 +1490,67 @@ mod tests {
             meta.imports[0].functions,
             vec!["VirtualAllocEx".to_string()]
         );
+        assert!(meta.import_hash.is_some());
+        assert_eq!(meta.import_hash.as_deref().map(str::len), Some(64));
+        assert_eq!(
+            meta.import_hash,
+            compute_import_hash(&[PeImportDll {
+                dll: "kernel32".to_string(),
+                functions: vec!["virtualallocex".to_string()],
+            }])
+        );
 
         // Out-of-bounds Import RVA must never panic
         pe[0x98 + 112 + 8..0x98 + 112 + 12].copy_from_slice(&0xffff_ff00u32.to_le_bytes());
         let bad = inspect_pe_bytes(&pe);
         assert!(bad.imports.is_empty());
+        assert!(bad.import_hash.is_none());
+    }
+
+    #[test]
+    fn iat_cross_check_triggers_kdx_stat_003() {
+        let mut pe = vec![0u8; 0x900];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
+        pe[0x86..0x88].copy_from_slice(&1u16.to_le_bytes());
+        pe[0x94..0x96].copy_from_slice(&0xf0u16.to_le_bytes());
+        pe[0x98..0x9a].copy_from_slice(&0x020bu16.to_le_bytes());
+        pe[0x98 + 60..0x98 + 64].copy_from_slice(&0x400u32.to_le_bytes());
+        pe[0x98 + 108..0x98 + 112].copy_from_slice(&16u32.to_le_bytes());
+        pe[0x98 + 112 + 8..0x98 + 112 + 12].copy_from_slice(&0x2000u32.to_le_bytes());
+
+        let sec_off = 0x98 + 0xf0;
+        pe[sec_off..sec_off + 6].copy_from_slice(b".rdata");
+        pe[sec_off + 8..sec_off + 12].copy_from_slice(&0x500u32.to_le_bytes());
+        pe[sec_off + 12..sec_off + 16].copy_from_slice(&0x2000u32.to_le_bytes());
+        pe[sec_off + 16..sec_off + 20].copy_from_slice(&0x500u32.to_le_bytes());
+        pe[sec_off + 20..sec_off + 24].copy_from_slice(&0x400u32.to_le_bytes());
+
+        pe[0x400..0x404].copy_from_slice(&0x2030u32.to_le_bytes());
+        pe[0x40c..0x410].copy_from_slice(&0x2050u32.to_le_bytes());
+        pe[0x410..0x414].copy_from_slice(&0x2030u32.to_le_bytes());
+        pe[0x430..0x438].copy_from_slice(&0x2060u64.to_le_bytes());
+        pe[0x438..0x440].copy_from_slice(&0x2080u64.to_le_bytes());
+        pe[0x450..0x45d].copy_from_slice(b"KERNEL32.DLL\0");
+        pe[0x462..0x471].copy_from_slice(b"VirtualAllocEx\0");
+        pe[0x482..0x495].copy_from_slice(b"WriteProcessMemory\0");
+
+        let report = analyze_telemetry("case-iat", &"b".repeat(64), &pe, &[]);
+        assert!(
+            report.findings.iter().any(|f| f.rule_id == "KDX-STAT-003"),
+            "expected KDX-STAT-003 from IAT imports"
+        );
+        assert!(
+            report
+                .static_pe
+                .as_ref()
+                .and_then(|p| p.import_hash.as_ref())
+                .is_some()
+        );
+        let html = render_html_report(&report, &[]);
+        assert!(html.contains("Import Hash"));
     }
 
     #[test]

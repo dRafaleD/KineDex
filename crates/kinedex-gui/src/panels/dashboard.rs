@@ -1,5 +1,5 @@
 use crate::app::{KineDexApp, NavPanel, open_with_os};
-use crate::i18n::t;
+use crate::i18n::{t, verdict_label};
 use crate::widgets::{card_frame, draw_threat_gauge};
 use eframe::egui;
 
@@ -32,7 +32,12 @@ pub fn render(app: &mut KineDexApp, ui: &mut egui::Ui) {
         card_frame(pal).show(&mut cols[0], |ui| {
             ui.strong(t(lang, "Tehdit Skoru", "Threat Score"));
             ui.vertical_centered(|ui| {
-                draw_threat_gauge(ui, outcome.report.risk_score, &outcome.report.verdict, pal);
+                draw_threat_gauge(
+                    ui,
+                    outcome.report.risk_score,
+                    verdict_label(lang, outcome.report.risk_score),
+                    pal,
+                );
             });
         });
 

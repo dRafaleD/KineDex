@@ -1,4 +1,5 @@
-use kinedex_protocol::{EventKind, TelemetryEvent, TelemetrySource};
+use kinedex_protocol::{EventKind, TelemetryEvent, TelemetrySource, encode_hex};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -88,9 +89,10 @@ impl DirectoryWriteTracker {
         let mut events = Vec::new();
         for (path, meta) in &current {
             if self.seen.get(path) != Some(meta) {
+                let detail = format_file_write_detail(path, meta.0);
                 events.push(TelemetryEvent::new_now(
                     EventKind::FileWrite,
-                    path.display().to_string(),
+                    detail,
                     TelemetrySource::GuestAgent,
                 ));
             }
@@ -116,6 +118,26 @@ impl DirectoryWriteTracker {
             }
         }
     }
+}
+
+fn format_file_write_detail(path: &Path, size_bytes: u64) -> String {
+    const HASH_EXTENSIONS: &[&str] =
+        &["exe", "dll", "ps1", "bat", "vbs", "js", "scr", "msi", "cmd"];
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if HASH_EXTENSIONS.contains(&ext.as_str())
+        && size_bytes <= 16 * 1024 * 1024
+        && let Ok(bytes) = std::fs::read(path)
+    {
+        let mut hasher = Sha256::new();
+        hasher.update(&bytes);
+        let digest = encode_hex(&hasher.finalize());
+        return format!("{} [sha256={digest} size={}B]", path.display(), bytes.len());
+    }
+    path.display().to_string()
 }
 
 /// Diffs Windows Run / RunOnce persistence keys safely.
@@ -175,7 +197,8 @@ mod win32_impl {
         SetInformationJobObject, TerminateJobObject,
     };
     use windows::Win32::System::Registry::{
-        HKEY, HKEY_CURRENT_USER, KEY_READ, RegCloseKey, RegEnumValueW, RegOpenKeyExW,
+        HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, RegCloseKey, RegEnumKeyExW,
+        RegEnumValueW, RegOpenKeyExW,
     };
     use windows::Win32::System::Threading::{
         OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
@@ -307,18 +330,38 @@ mod win32_impl {
             r"Software\Microsoft\Windows\CurrentVersion\Run",
             r"Software\Microsoft\Windows\CurrentVersion\RunOnce",
         ] {
-            read_hkcu_subkey(subkey, &mut out);
+            read_registry_values(HKEY_CURRENT_USER, "HKCU", subkey, None, &mut out);
         }
+        for subkey in [
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run",
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce",
+        ] {
+            read_registry_values(HKEY_LOCAL_MACHINE, "HKLM", subkey, None, &mut out);
+        }
+        read_registry_values(
+            HKEY_LOCAL_MACHINE,
+            "HKLM",
+            r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon",
+            Some(&["userinit", "shell"]),
+            &mut out,
+        );
+        read_ifeo_debuggers(&mut out);
         out
     }
 
-    fn read_hkcu_subkey(subkey: &str, out: &mut BTreeMap<String, String>) {
+    fn read_registry_values(
+        root: HKEY,
+        root_label: &str,
+        subkey: &str,
+        filter_names: Option<&[&str]>,
+        out: &mut BTreeMap<String, String>,
+    ) {
         let wide_subkey: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
-        // SAFETY: Opens HKCU Run/RunOnce key read-only and enumerates up to 256 values.
+        // SAFETY: Opens persistence registry key read-only and enumerates up to 256 values.
         unsafe {
             let mut hkey = HKEY::default();
             if RegOpenKeyExW(
-                HKEY_CURRENT_USER,
+                root,
                 PCWSTR(wide_subkey.as_ptr()),
                 0,
                 KEY_READ,
@@ -348,6 +391,12 @@ mod win32_impl {
                     break;
                 }
                 let name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+                if let Some(allowed) = filter_names {
+                    let lower_name = name.to_ascii_lowercase();
+                    if !allowed.iter().any(|&a| lower_name == a) {
+                        continue;
+                    }
+                }
                 let words: Vec<u16> = data_buf[..data_len as usize]
                     .as_chunks::<2>()
                     .0
@@ -356,9 +405,58 @@ mod win32_impl {
                     .take_while(|&w| w != 0)
                     .collect();
                 let value = String::from_utf16_lossy(&words);
-                out.insert(format!(r"HKCU\{subkey}\{name}"), value);
+                out.insert(format!(r"{root_label}\{subkey}\{name}"), value);
             }
             let _ = RegCloseKey(hkey);
+        }
+    }
+
+    fn read_ifeo_debuggers(out: &mut BTreeMap<String, String>) {
+        let base = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options";
+        let wide_base: Vec<u16> = base.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut subkeys = Vec::new();
+        // SAFETY: Enumerates IFEO subkeys read-only (capped at 512 entries).
+        unsafe {
+            let mut hkey = HKEY::default();
+            if RegOpenKeyExW(
+                HKEY_LOCAL_MACHINE,
+                PCWSTR(wide_base.as_ptr()),
+                0,
+                KEY_READ,
+                &raw mut hkey,
+            )
+            .is_err()
+            {
+                return;
+            }
+            for idx in 0..512u32 {
+                let mut sub_buf = [0u16; 256];
+                let mut sub_len = sub_buf.len() as u32;
+                let res = RegEnumKeyExW(
+                    hkey,
+                    idx,
+                    windows::core::PWSTR(sub_buf.as_mut_ptr()),
+                    &raw mut sub_len,
+                    None,
+                    windows::core::PWSTR::null(),
+                    None,
+                    None,
+                );
+                if res.is_err() {
+                    break;
+                }
+                subkeys.push(String::from_utf16_lossy(&sub_buf[..sub_len as usize]));
+            }
+            let _ = RegCloseKey(hkey);
+        }
+        for sub in subkeys {
+            read_registry_values(
+                HKEY_LOCAL_MACHINE,
+                "HKLM",
+                &format!(r"{base}\{sub}"),
+                Some(&["debugger"]),
+                out,
+            );
         }
     }
 }
@@ -431,6 +529,23 @@ mod tests {
         let changes = tracker.poll_changes();
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].kind, EventKind::FileWrite);
+    }
+
+    #[test]
+    fn directory_tracker_hashes_dropped_scripts_and_executables() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut tracker = DirectoryWriteTracker::new(vec![tmp.path().to_path_buf()]);
+
+        let script = tmp.path().join("stage2.ps1");
+        std::fs::write(&script, b"Write-Host 'test'").unwrap();
+        let changes = tracker.poll_changes();
+        assert_eq!(changes.len(), 1);
+        assert!(
+            changes[0].detail.contains("[sha256="),
+            "expected sha256 tag in detail: {}",
+            changes[0].detail
+        );
+        assert!(changes[0].detail.contains("size=17B]"));
     }
 
     #[cfg(windows)]

@@ -111,89 +111,229 @@ const SUSPICIOUS_API_KEYWORDS: &[&str] = &[
     "IsDebuggerPresent",
 ];
 
-/// Extract printable ASCII and UTF-16LE strings (bounded) and match suspicious Win32 APIs & URLs.
+const HIGH_SIGNAL_OFFENSIVE_APIS: &[&str] = &[
+    "VirtualAllocEx",
+    "WriteProcessMemory",
+    "CreateRemoteThread",
+    "NtUnmapViewOfSection",
+    "SetWindowsHookEx",
+    "URLDownloadToFile",
+    "CryptEncrypt",
+    "BCryptEncrypt",
+];
+
+const PRIORITY_KEYWORDS: &[&str] = &[
+    "vssadmin",
+    "wbadmin",
+    "bcdedit",
+    "powershell",
+    "pwsh",
+    "cmd.exe",
+    "certutil",
+    "mshta",
+    "rundll32",
+    "regsvr32",
+    "bitsadmin",
+    "schtasks",
+    "set-mppreference",
+    "disablerealtimemonitoring",
+    "currentversion\\run",
+    "lsass",
+    "procdump",
+    "sekurlsa",
+    "wevtutil",
+];
+
+/// Case-insensitive ASCII substring search without heap allocations.
+pub fn bytes_contain_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.len() < needle_lower.len() {
+        return false;
+    }
+    haystack
+        .windows(needle_lower.len())
+        .any(|w| w.eq_ignore_ascii_case(needle_lower))
+}
+
+/// Extract lowercase hostname from an HTTP(S) URL.
+pub fn extract_url_host(url: &str) -> Option<String> {
+    let lower = url.to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("http://")
+        .or_else(|| lower.strip_prefix("https://"))?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or("");
+    let host = if let Some(stripped) = host_port.strip_prefix('[') {
+        stripped.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    let trimmed = host.trim_matches('.');
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// Filter known benign compiler, runtime, and code-signing URLs to avoid false positives.
+pub fn is_benign_toolchain_url(url: &str) -> bool {
+    let Some(host) = extract_url_host(url) else {
+        return true;
+    };
+    let benign_hosts = [
+        "localhost",
+        "127.0.0.1",
+        "rust-lang.org",
+        "microsoft.com",
+        "digicert.com",
+        "verisign.com",
+    ];
+    if benign_hosts
+        .iter()
+        .any(|b| host == *b || host.ends_with(&format!(".{b}")))
+    {
+        return true;
+    }
+    let lower = url.to_ascii_lowercase();
+    (host == "github.com" || host == "www.github.com") && lower.contains("github.com/rust-lang")
+}
+
+struct IndicatorCollector {
+    suspicious_apis: BTreeSet<String>,
+    urls: BTreeSet<String>,
+    priority_strings: BTreeSet<String>,
+    general_strings: BTreeSet<String>,
+}
+
+impl IndicatorCollector {
+    fn new() -> Self {
+        Self {
+            suspicious_apis: BTreeSet::new(),
+            urls: BTreeSet::new(),
+            priority_strings: BTreeSet::new(),
+            general_strings: BTreeSet::new(),
+        }
+    }
+
+    fn ingest(&mut self, buf: &[u8]) {
+        let Ok(s) = std::str::from_utf8(buf) else {
+            return;
+        };
+        let mut is_priority = false;
+        for &api in SUSPICIOUS_API_KEYWORDS {
+            if s.contains(api) {
+                self.suspicious_apis.insert(api.to_string());
+                is_priority = true;
+            }
+        }
+        let has_url =
+            bytes_contain_ascii_ci(buf, b"http://") || bytes_contain_ascii_ci(buf, b"https://");
+        if has_url {
+            is_priority = true;
+            for token in s.split_whitespace() {
+                let tb = token.as_bytes();
+                let pos = find_ascii_ci(tb, b"https://").or_else(|| find_ascii_ci(tb, b"http://"));
+                if let Some(idx) = pos {
+                    let candidate = token[idx..].trim_end_matches(['"', '\'', ')', ']', ';', ',']);
+                    if candidate.len() > 8 && self.urls.len() < 64 {
+                        self.urls.insert(candidate.to_string());
+                    }
+                }
+            }
+        }
+        if !is_priority {
+            is_priority = PRIORITY_KEYWORDS
+                .iter()
+                .any(|kw| bytes_contain_ascii_ci(buf, kw.as_bytes()));
+        }
+        if is_priority {
+            if self.priority_strings.len() < 120 {
+                self.priority_strings.insert(s.to_string());
+            }
+        } else if self.general_strings.len() < 200
+            && buf.iter().filter(|b| b.is_ascii_alphanumeric()).count() >= 3
+        {
+            self.general_strings.insert(s.to_string());
+        }
+    }
+}
+
+fn find_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> Option<usize> {
+    if haystack.len() < needle_lower.len() {
+        return None;
+    }
+    haystack
+        .windows(needle_lower.len())
+        .position(|w| w.eq_ignore_ascii_case(needle_lower))
+}
+
+/// Extract printable ASCII and UTF-16LE strings across the full sample (up to 4 MiB) and match Win32 APIs & URLs.
 pub fn extract_static_indicators(bytes: &[u8]) -> StaticIndicators {
     let slice = &bytes[..bytes.len().min(4 * 1024 * 1024)];
-    let mut all_strings = BTreeSet::new();
+    let mut collector = IndicatorCollector::new();
 
     // Printable ASCII sequences >= 5 chars
-    let mut cur = Vec::new();
+    let mut cur = Vec::with_capacity(256);
     for &b in slice {
         if (0x20..=0x7e).contains(&b) {
             if cur.len() < 256 {
                 cur.push(b);
             }
         } else {
-            if cur.len() >= 5
-                && let Ok(s) = std::str::from_utf8(&cur)
-            {
-                all_strings.insert(s.to_string());
-                if all_strings.len() >= 1500 {
-                    break;
-                }
+            if cur.len() >= 5 {
+                collector.ingest(&cur);
             }
             cur.clear();
         }
     }
-    if cur.len() >= 5
-        && all_strings.len() < 1500
-        && let Ok(s) = std::str::from_utf8(&cur)
-    {
-        all_strings.insert(s.to_string());
+    if cur.len() >= 5 {
+        collector.ingest(&cur);
     }
 
     // Printable UTF-16LE sequences >= 5 chars at both even and odd alignments.
     for start_offset in [0usize, 1usize] {
         if let Some(aligned) = slice.get(start_offset..) {
-            let mut u16_cur = Vec::new();
+            let mut u16_cur = Vec::with_capacity(256);
             for pair in aligned.as_chunks::<2>().0 {
                 if (0x20..=0x7e).contains(&pair[0]) && pair[1] == 0 {
                     if u16_cur.len() < 256 {
                         u16_cur.push(pair[0]);
                     }
                 } else {
-                    if u16_cur.len() >= 5
-                        && let Ok(s) = std::str::from_utf8(&u16_cur)
-                    {
-                        all_strings.insert(s.to_string());
-                        if all_strings.len() >= 2500 {
-                            break;
-                        }
+                    if u16_cur.len() >= 5 {
+                        collector.ingest(&u16_cur);
                     }
                     u16_cur.clear();
                 }
             }
-            if u16_cur.len() >= 5
-                && all_strings.len() < 2500
-                && let Ok(s) = std::str::from_utf8(&u16_cur)
-            {
-                all_strings.insert(s.to_string());
+            if u16_cur.len() >= 5 {
+                collector.ingest(&u16_cur);
             }
         }
     }
 
-    let mut suspicious_apis = BTreeSet::new();
-    let mut urls = BTreeSet::new();
-    let mut notable_strings = Vec::new();
-
-    for s in &all_strings {
-        for &api in SUSPICIOUS_API_KEYWORDS {
-            if s.contains(api) {
-                suspicious_apis.insert(api.to_string());
-            }
+    let mut notable_strings = Vec::with_capacity(200);
+    for s in collector.priority_strings {
+        if notable_strings.len() >= 200 {
+            break;
         }
-        let lower = s.to_ascii_lowercase();
-        if (lower.contains("http://") || lower.contains("https://")) && urls.len() < 64 {
-            urls.insert(s.clone());
+        notable_strings.push(s);
+    }
+    for s in collector.general_strings {
+        if notable_strings.len() >= 200 {
+            break;
         }
-        if notable_strings.len() < 200 {
-            notable_strings.push(s.clone());
+        if !notable_strings.contains(&s) {
+            notable_strings.push(s);
         }
     }
 
     StaticIndicators {
-        suspicious_apis: suspicious_apis.into_iter().collect(),
-        urls: urls.into_iter().collect(),
+        suspicious_apis: collector.suspicious_apis.into_iter().collect(),
+        urls: collector.urls.into_iter().collect(),
         notable_strings,
     }
 }
@@ -416,6 +556,43 @@ pub fn analyze_telemetry(
                 .map(|s| format!("section={} entropy={:.2}", s.name, s.entropy))
                 .collect(),
         });
+    }
+
+    if let Some(pe) = &static_pe
+        && pe.is_pe
+    {
+        let ind = extract_static_indicators(sample_bytes);
+        let offensive_hits: Vec<String> = ind
+            .suspicious_apis
+            .iter()
+            .filter(|api| HIGH_SIGNAL_OFFENSIVE_APIS.contains(&api.as_str()))
+            .cloned()
+            .collect();
+        if offensive_hits.len() >= 2 {
+            findings.push(BehavioralFinding {
+                rule_id: "KDX-STAT-003".to_string(),
+                title: "Yüksek Riskli Win32 / Enjeksiyon veya Kripto API İzleri".to_string(),
+                mitre_technique: "T1106 (Native API)".to_string(),
+                severity: Severity::Medium,
+                evidence: offensive_hits,
+            });
+        }
+
+        let external_urls: Vec<String> = ind
+            .urls
+            .iter()
+            .filter(|u| !is_benign_toolchain_url(u))
+            .cloned()
+            .collect();
+        if !external_urls.is_empty() {
+            findings.push(BehavioralFinding {
+                rule_id: "KDX-STAT-004".to_string(),
+                title: "PE İçinde Gömülü Harici C2 / İndirme URL'leri".to_string(),
+                mitre_technique: "T1071 (Application Layer Protocol)".to_string(),
+                severity: Severity::Low,
+                evidence: external_urls,
+            });
+        }
     }
 
     let extra_rules_dir = Path::new("rules");
@@ -745,5 +922,40 @@ mod tests {
                 .contains(&"CreateRemoteThread".to_string())
         );
         assert!(ind.urls.iter().any(|u| u.contains("c2.example.invalid")));
+    }
+
+    #[test]
+    fn finds_indicators_past_2000_preceding_strings_and_skips_crt_false_positives() {
+        let mut blob = Vec::new();
+        for i in 0..2200u32 {
+            blob.extend_from_slice(format!("noise_str_{i:05}\0").as_bytes());
+        }
+        blob.extend_from_slice(b"VirtualAllocEx\0https://late.example.test/beacon\0");
+
+        let ind = extract_static_indicators(&blob);
+        assert!(ind.suspicious_apis.contains(&"VirtualAllocEx".to_string()));
+        assert!(ind.urls.iter().any(|u| u.contains("late.example.test")));
+
+        let mut pe = vec![0u8; 512];
+        pe[0] = b'M';
+        pe[1] = b'Z';
+        pe[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
+        pe[0x94..0x96].copy_from_slice(&0xf0u16.to_le_bytes());
+        pe[0x98..0x9a].copy_from_slice(&0x020bu16.to_le_bytes());
+        pe.extend_from_slice(
+            b"LoadLibraryW\0GetProcAddress\0IsDebuggerPresent\0VirtualAlloc\0CreateProcessW\0https://github.com/rust-lang/rust\0",
+        );
+
+        let report = analyze_telemetry("clean-crt", &"0".repeat(64), &pe, &[]);
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "KDX-STAT-003" || f.rule_id == "KDX-STAT-004"),
+            "CRT APIs and toolchain URLs should not trigger KDX-STAT-003/004: {:?}",
+            report.findings
+        );
     }
 }

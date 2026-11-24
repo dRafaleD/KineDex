@@ -1,0 +1,582 @@
+use kinedex_analyzer::{
+    AnalysisReport, PeMetadata, analyze_telemetry, inspect_pe_bytes, render_html_report,
+};
+use kinedex_ecosystem::{
+    VespDexCaptureV1, build_vespdex_capture, generate_vespdex_behavior_report, sanitize_case_id,
+    serialize_vespdex_capture,
+};
+use kinedex_network::{NetworkMode, SinkholeConfig, start_sinkhole};
+use kinedex_protocol::{
+    EventKind, ExecutionPolicy, MAX_BATCH_EVENTS, TelemetryEvent, TelemetrySource, WireMessage,
+    encode_hex, read_frame, write_frame,
+};
+use kinedex_vm::{VmBackendKind, VmConfig, create_backend};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use thiserror::Error;
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
+use tokio::io::BufReader;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{broadcast, mpsc};
+
+#[derive(Debug, Error)]
+pub enum OrchestratorError {
+    #[error("sample file '{0}' could not be read: {1}")]
+    SampleRead(PathBuf, std::io::Error),
+    #[error("VM backend error: {0}")]
+    Vm(#[from] kinedex_vm::VmError),
+    #[error("network sinkhole error: {0}")]
+    Network(#[from] kinedex_network::NetworkError),
+    #[error("IPC listener error: {0}")]
+    Ipc(std::io::Error),
+    #[error("protocol error: {0}")]
+    Protocol(#[from] kinedex_protocol::ProtocolError),
+    #[error("ecosystem capture error: {0}")]
+    Ecosystem(#[from] kinedex_ecosystem::EcosystemError),
+    #[error("agent handshake timed out after {0}s")]
+    AgentTimeout(u64),
+    #[error("output error: {0}")]
+    Output(std::io::Error),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AnalysisStage {
+    HashingSample,
+    RestoringSnapshot,
+    StartingNetworkSink,
+    StartingVm,
+    WaitingForAgent,
+    ExecutingSample,
+    StoppingVm,
+    ExportingCapture,
+    Completed,
+}
+
+impl AnalysisStage {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::HashingSample => "Örnek SHA-256 hesaplanıyor",
+            Self::RestoringSnapshot => "Temiz VM snapshot geri yükleniyor",
+            Self::StartingNetworkSink => "İzole ağ sinkhole başlatılıyor",
+            Self::StartingVm => "VM başlatılıyor",
+            Self::WaitingForAgent => "Guest ajanı bağlantısı bekleniyor",
+            Self::ExecutingSample => "Örnek VM içinde çalıştırılıyor",
+            Self::StoppingVm => "VM durduruluyor ve temizleniyor",
+            Self::ExportingCapture => "VespDex v1 capture dışa aktarılıyor",
+            Self::Completed => "Analiz tamamlandı",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnalysisRequest {
+    pub sample_path: PathBuf,
+    pub case_id: Option<String>,
+    pub backend: VmBackendKind,
+    pub vm_config: VmConfig,
+    pub network_mode: NetworkMode,
+    pub agent_listen_addr: SocketAddr,
+    pub agent_connect_timeout_secs: u64,
+    pub execution_policy: ExecutionPolicy,
+    pub output_dir: PathBuf,
+    #[serde(default)]
+    pub run_vespdex: bool,
+}
+
+impl AnalysisRequest {
+    pub fn dry_run_default(sample_path: PathBuf, output_dir: PathBuf) -> Self {
+        Self {
+            sample_path,
+            case_id: None,
+            backend: VmBackendKind::DryRun,
+            vm_config: VmConfig::default(),
+            network_mode: NetworkMode::HostOnlySinkhole,
+            agent_listen_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            agent_connect_timeout_secs: 30,
+            execution_policy: ExecutionPolicy {
+                timeout_secs: 15,
+                args: Vec::new(),
+                capture_screenshots: false,
+            },
+            output_dir,
+            run_vespdex: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnalysisOutcome {
+    pub case_id: String,
+    pub sample_sha256: String,
+    pub sample_size_bytes: usize,
+    pub event_count: usize,
+    pub capture_path: PathBuf,
+    pub html_report_path: PathBuf,
+    pub report_json_path: PathBuf,
+    pub vespdex_behavior_path: Option<PathBuf>,
+    pub capture: VespDexCaptureV1,
+    pub report: AnalysisReport,
+    pub timed_out: bool,
+    pub exit_code: Option<i32>,
+}
+
+/// Live events emitted to GUI/CLI subscribers during an analysis run.
+#[derive(Debug, Clone)]
+pub enum OrchestratorEvent {
+    StageChanged(AnalysisStage),
+    SampleHashed {
+        case_id: String,
+        sha256: String,
+        size_bytes: usize,
+        static_pe: PeMetadata,
+    },
+    AgentConnected {
+        hostname: String,
+        os_arch: String,
+    },
+    TelemetryReceived(TelemetryEvent),
+    Completed(Box<AnalysisOutcome>),
+    Failed(String),
+}
+
+pub struct Orchestrator;
+
+fn emit_event(live_tx: &Option<broadcast::Sender<OrchestratorEvent>>, ev: OrchestratorEvent) {
+    if let Some(tx) = live_tx {
+        let _ = tx.send(ev);
+    }
+}
+
+impl Orchestrator {
+    pub async fn run(
+        req: AnalysisRequest,
+        live_tx: Option<broadcast::Sender<OrchestratorEvent>>,
+    ) -> Result<AnalysisOutcome, OrchestratorError> {
+        emit_event(&live_tx, OrchestratorEvent::StageChanged(AnalysisStage::HashingSample));
+        let sample_bytes = tokio::fs::read(&req.sample_path)
+            .await
+            .map_err(|e| OrchestratorError::SampleRead(req.sample_path.clone(), e))?;
+        let sample_sha256 = compute_sha256_hex(&sample_bytes);
+        let case_id = req.case_id.clone().unwrap_or_else(|| {
+            sanitize_case_id(&format!("kinedex-{}", &sample_sha256[..12]))
+        });
+        let file_name = req
+            .sample_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("sample.bin")
+            .to_string();
+
+        let static_pe = inspect_pe_bytes(&sample_bytes);
+        emit_event(
+            &live_tx,
+            OrchestratorEvent::SampleHashed {
+                case_id: case_id.clone(),
+                sha256: sample_sha256.clone(),
+                size_bytes: sample_bytes.len(),
+                static_pe,
+            },
+        );
+
+        let backend = create_backend(req.backend);
+        if req.vm_config.restore_before_run {
+            emit_event(
+                &live_tx,
+                OrchestratorEvent::StageChanged(AnalysisStage::RestoringSnapshot),
+            );
+            backend.restore_snapshot(&req.vm_config).await?;
+        }
+
+        emit_event(
+            &live_tx,
+            OrchestratorEvent::StageChanged(AnalysisStage::StartingNetworkSink),
+        );
+        let (sink_tx, mut sink_rx) = mpsc::channel::<TelemetryEvent>(512);
+        let sink_handle = start_sinkhole(
+            SinkholeConfig {
+                mode: req.network_mode,
+                ..Default::default()
+            },
+            sink_tx,
+        )
+        .await?;
+
+        let listener = TcpListener::bind(req.agent_listen_addr)
+            .await
+            .map_err(OrchestratorError::Ipc)?;
+        let listen_addr = listener.local_addr().map_err(OrchestratorError::Ipc)?;
+
+        emit_event(
+            &live_tx,
+            OrchestratorEvent::StageChanged(AnalysisStage::StartingVm),
+        );
+        backend.start(&req.vm_config).await?;
+
+        // In DryRun mode, spawn an in-memory simulated Guest Agent that speaks the exact WireMessage IPC protocol.
+        if req.backend == VmBackendKind::DryRun {
+            let dns_target = sink_handle.dns_addr;
+            tokio::spawn(async move {
+                let _ = run_simulated_guest(listen_addr, dns_target).await;
+            });
+        }
+
+        let exec_result = run_session_with_cleanup(
+            &listener,
+            &req,
+            &case_id,
+            &file_name,
+            &sample_sha256,
+            &sample_bytes,
+            &mut sink_rx,
+            &live_tx,
+        )
+        .await;
+
+        // Always stop VM & revert snapshot even if execution failed or timed out.
+        emit_event(
+            &live_tx,
+            OrchestratorEvent::StageChanged(AnalysisStage::StoppingVm),
+        );
+        sink_handle.shutdown();
+        let _ = backend.stop(&req.vm_config).await;
+        if req.vm_config.revert_after_run {
+            let _ = backend.restore_snapshot(&req.vm_config).await;
+        }
+
+        let (events, timed_out, exit_code) = match exec_result {
+            Ok(res) => res,
+            Err(err) => {
+                emit_event(&live_tx, OrchestratorEvent::Failed(err.to_string()));
+                return Err(err);
+            }
+        };
+
+        emit_event(
+            &live_tx,
+            OrchestratorEvent::StageChanged(AnalysisStage::ExportingCapture),
+        );
+        let source_label = format!("kinedex-{}", req.backend.slug());
+        let capture = build_vespdex_capture(&case_id, &sample_sha256, &source_label, &events)?;
+        let report = analyze_telemetry(&case_id, &sample_sha256, &sample_bytes, &events);
+
+        let run_dir = req.output_dir.join(&case_id);
+        tokio::fs::create_dir_all(&run_dir)
+            .await
+            .map_err(OrchestratorError::Output)?;
+
+        let capture_path = run_dir.join("capture.json");
+        let serialized_capture = serialize_vespdex_capture(&capture)?;
+        tokio::fs::write(&capture_path, serialized_capture)
+            .await
+            .map_err(OrchestratorError::Output)?;
+
+        let report_json_path = run_dir.join("kinedex-report.json");
+        let serialized_report = serde_json::to_string_pretty(&report)
+            .map_err(|e| OrchestratorError::Output(std::io::Error::other(e)))?;
+        tokio::fs::write(&report_json_path, format!("{serialized_report}\n"))
+            .await
+            .map_err(OrchestratorError::Output)?;
+
+        let html_report_path = run_dir.join("report.html");
+        let html = render_html_report(&report, &events);
+        tokio::fs::write(&html_report_path, html)
+            .await
+            .map_err(OrchestratorError::Output)?;
+
+        let vespdex_behavior_path = if req.run_vespdex {
+            let behavior_out = run_dir.join("behavior.json");
+            generate_vespdex_behavior_report(&capture_path, &behavior_out).ok()
+        } else {
+            None
+        };
+
+        let outcome = AnalysisOutcome {
+            case_id,
+            sample_sha256,
+            sample_size_bytes: sample_bytes.len(),
+            event_count: capture.events.len(),
+            capture_path,
+            html_report_path,
+            report_json_path,
+            vespdex_behavior_path,
+            capture,
+            report,
+            timed_out,
+            exit_code,
+        };
+
+        emit_event(
+            &live_tx,
+            OrchestratorEvent::StageChanged(AnalysisStage::Completed),
+        );
+        emit_event(
+            &live_tx,
+            OrchestratorEvent::Completed(Box::new(outcome.clone())),
+        );
+        Ok(outcome)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_session_with_cleanup(
+    listener: &TcpListener,
+    req: &AnalysisRequest,
+    case_id: &str,
+    file_name: &str,
+    sample_sha256: &str,
+    sample_bytes: &[u8],
+    sink_rx: &mut mpsc::Receiver<TelemetryEvent>,
+    live_tx: &Option<broadcast::Sender<OrchestratorEvent>>,
+) -> Result<(Vec<TelemetryEvent>, bool, Option<i32>), OrchestratorError> {
+    emit_event(
+        live_tx,
+        OrchestratorEvent::StageChanged(AnalysisStage::WaitingForAgent),
+    );
+
+    let accept_dur = std::time::Duration::from_secs(req.agent_connect_timeout_secs);
+    let (stream, _) = tokio::time::timeout(accept_dur, listener.accept())
+        .await
+        .map_err(|_| OrchestratorError::AgentTimeout(req.agent_connect_timeout_secs))?
+        .map_err(OrchestratorError::Ipc)?;
+
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+
+    let hello = tokio::time::timeout(accept_dur, read_frame(&mut reader))
+        .await
+        .map_err(|_| OrchestratorError::AgentTimeout(req.agent_connect_timeout_secs))??;
+    if let WireMessage::AgentHello {
+        hostname, os_arch, ..
+    } = hello
+    {
+        emit_event(live_tx, OrchestratorEvent::AgentConnected { hostname, os_arch });
+    }
+
+    write_frame(
+        &mut write_half,
+        &WireMessage::HostAck {
+            case_id: case_id.to_string(),
+        },
+    )
+    .await?;
+
+    emit_event(
+        live_tx,
+        OrchestratorEvent::StageChanged(AnalysisStage::ExecutingSample),
+    );
+    write_frame(
+        &mut write_half,
+        &WireMessage::ExecuteSample {
+            case_id: case_id.to_string(),
+            file_name: file_name.to_string(),
+            sample_sha256: sample_sha256.to_string(),
+            payload_hex: encode_hex(sample_bytes),
+            policy: req.execution_policy.clone(),
+        },
+    )
+    .await?;
+
+    let mut collected = Vec::new();
+    let mut timed_out = false;
+    let mut exit_code = None;
+    let deadline = tokio::time::Instant::now()
+        + std::time::Duration::from_secs(req.execution_policy.timeout_secs.saturating_add(5));
+
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => {
+                timed_out = true;
+                let _ = write_frame(&mut write_half, &WireMessage::TerminateExecution).await;
+                break;
+            }
+            maybe_sink = sink_rx.recv() => {
+                if let Some(ev) = maybe_sink {
+                    emit_event(live_tx, OrchestratorEvent::TelemetryReceived(ev.clone()));
+                    collected.push(ev);
+                }
+            }
+            frame_res = read_frame(&mut reader) => {
+                match frame_res {
+                    Ok(WireMessage::TelemetryBatch { events }) => {
+                        for ev in events.into_iter().take(MAX_BATCH_EVENTS) {
+                            emit_event(live_tx, OrchestratorEvent::TelemetryReceived(ev.clone()));
+                            collected.push(ev);
+                        }
+                    }
+                    Ok(WireMessage::ExecutionFinished { exit_code: code, timed_out: guest_to, .. }) => {
+                        exit_code = code;
+                        timed_out |= guest_to;
+                        break;
+                    }
+                    Ok(WireMessage::Heartbeat { .. }) => {}
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+
+    while let Ok(ev) = sink_rx.try_recv() {
+        emit_event(live_tx, OrchestratorEvent::TelemetryReceived(ev.clone()));
+        collected.push(ev);
+    }
+
+    Ok((collected, timed_out, exit_code))
+}
+
+async fn run_simulated_guest(
+    host_addr: SocketAddr,
+    dns_addr: Option<SocketAddr>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let stream = TcpStream::connect(host_addr).await?;
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+
+    write_frame(
+        &mut write_half,
+        &WireMessage::AgentHello {
+            agent_version: env!("CARGO_PKG_VERSION").to_string(),
+            os_arch: "x86_64-windows-sim".to_string(),
+            hostname: "KINEDEX-DRYRUN-VM".to_string(),
+        },
+    )
+    .await?;
+
+    let _ack = read_frame(&mut reader).await?;
+    let exec = read_frame(&mut reader).await?;
+
+    let (file_name, root_guid) = match exec {
+        WireMessage::ExecuteSample { file_name, .. } => (file_name, uuid::Uuid::new_v4().to_string()),
+        _ => return Ok(()),
+    };
+    let child_guid = uuid::Uuid::new_v4().to_string();
+    let base_time = OffsetDateTime::now_utc();
+
+    let fmt_offset = |secs: i64| -> String {
+        (base_time + time::Duration::seconds(secs))
+            .format(&Rfc3339)
+            .unwrap_or_else(|_| "2026-11-24T00:00:00Z".to_string())
+    };
+
+    let events = vec![
+        TelemetryEvent {
+            timestamp: fmt_offset(0),
+            kind: EventKind::ProcessStart,
+            detail: format!("C:\\Sandbox\\{file_name}"),
+            process_guid: Some(root_guid.clone()),
+            parent_process_guid: None,
+            pid: Some(4120),
+            ppid: Some(820),
+            origin: TelemetrySource::Simulator,
+        },
+        TelemetryEvent {
+            timestamp: fmt_offset(1),
+            kind: EventKind::FileWrite,
+            detail: "C:\\Users\\Public\\AppData\\Local\\Temp\\payload_stage2.dll".to_string(),
+            process_guid: Some(root_guid.clone()),
+            parent_process_guid: None,
+            pid: Some(4120),
+            ppid: None,
+            origin: TelemetrySource::Simulator,
+        },
+        TelemetryEvent {
+            timestamp: fmt_offset(2),
+            kind: EventKind::ProcessStart,
+            detail: "powershell.exe -NoProfile -WindowStyle Hidden -EncodedCommand SQBFAFgA"
+                .to_string(),
+            process_guid: Some(child_guid.clone()),
+            parent_process_guid: Some(root_guid.clone()),
+            pid: Some(5384),
+            ppid: Some(4120),
+            origin: TelemetrySource::Simulator,
+        },
+        TelemetryEvent {
+            timestamp: fmt_offset(3),
+            kind: EventKind::RegistryWrite,
+            detail: "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\Updater = C:\\Users\\Public\\updater.exe"
+                .to_string(),
+            process_guid: Some(child_guid),
+            parent_process_guid: None,
+            pid: Some(5384),
+            ppid: None,
+            origin: TelemetrySource::Simulator,
+        },
+    ];
+
+    write_frame(&mut write_half, &WireMessage::TelemetryBatch { events }).await?;
+
+    // Also exercise the real Host-side UDP DNS sinkhole so network capture is verified live.
+    if let Some(dns_target) = dns_addr {
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        let mut query = vec![
+            0xaa, 0xbb, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        query.extend_from_slice(b"\x04tele\x07kinedex\x05local\x00");
+        query.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]);
+        let _ = sock.send_to(&query, dns_target).await;
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+    }
+
+    write_frame(
+        &mut write_half,
+        &WireMessage::ExecutionFinished {
+            exit_code: Some(0),
+            timed_out: false,
+            error: None,
+        },
+    )
+    .await?;
+
+    Ok(())
+}
+
+/// Compute lowercase hex SHA-256 of raw bytes without executing anything.
+pub fn compute_sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    encode_hex(&hasher.finalize())
+}
+
+/// Hash a file on disk for GUI/CLI preview without running it.
+pub fn hash_file_sync(path: &Path) -> Result<(String, usize), std::io::Error> {
+    let data = std::fs::read(path)?;
+    let sha = compute_sha256_hex(&data);
+    Ok((sha, data.len()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kinedex_ecosystem::validate_vespdex_capture;
+
+    #[tokio::test]
+    async fn dry_run_produces_valid_vespdex_capture() {
+        let temp = tempfile::tempdir().unwrap();
+        let fake_sample = temp.path().join("suspicious_test.exe");
+        tokio::fs::write(&fake_sample, b"MZ-not-a-real-pe-just-bytes")
+            .await
+            .unwrap();
+
+        let (tx, mut rx) = broadcast::channel(64);
+        let req = AnalysisRequest::dry_run_default(fake_sample, temp.path().join("out"));
+        let outcome = Orchestrator::run(req, Some(tx)).await.unwrap();
+
+        assert!(outcome.capture_path.exists());
+        assert!(outcome.event_count >= 4);
+        validate_vespdex_capture(&outcome.capture).unwrap();
+
+        let mut saw_completed = false;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, OrchestratorEvent::Completed(_)) {
+                saw_completed = true;
+            }
+        }
+        assert!(saw_completed);
+    }
+}

@@ -1,0 +1,447 @@
+use kinedex_protocol::{EventKind, TelemetryEvent, TelemetrySource};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessSnapshotEntry {
+    pub pid: u32,
+    pub ppid: u32,
+    pub image: String,
+}
+
+/// Tracks a root sandbox PID and all spawned descendant PIDs with stable GUIDs.
+pub struct ProcessTreeTracker {
+    root_pid: u32,
+    known: HashMap<u32, String>,
+}
+
+impl ProcessTreeTracker {
+    pub fn new(root_pid: u32, root_guid: String) -> Self {
+        let mut known = HashMap::new();
+        known.insert(root_pid, root_guid);
+        Self { root_pid, known }
+    }
+
+    pub fn ingest_snapshot(&mut self, entries: &[ProcessSnapshotEntry]) -> Vec<TelemetryEvent> {
+        let mut emitted = Vec::new();
+        // Loop until fixed point in case child appears before parent in snapshot ordering.
+        loop {
+            let mut added_any = false;
+            for entry in entries {
+                if self.known.contains_key(&entry.pid) || entry.pid == 0 {
+                    continue;
+                }
+                if let Some(parent_guid) = self.known.get(&entry.ppid).cloned() {
+                    let guid = uuid::Uuid::new_v4().to_string();
+                    self.known.insert(entry.pid, guid.clone());
+                    let mut ev = TelemetryEvent::new_now(
+                        EventKind::ProcessStart,
+                        entry.image.clone(),
+                        TelemetrySource::GuestAgent,
+                    );
+                    ev.process_guid = Some(guid);
+                    ev.parent_process_guid = Some(parent_guid);
+                    ev.pid = Some(entry.pid);
+                    ev.ppid = Some(entry.ppid);
+                    emitted.push(ev);
+                    added_any = true;
+                }
+            }
+            if !added_any {
+                break;
+            }
+        }
+        let _ = self.root_pid;
+        emitted
+    }
+}
+
+/// Diffs watched directories to detect newly created or modified files without invasive kernel drivers.
+pub struct DirectoryWriteTracker {
+    dirs: Vec<PathBuf>,
+    seen: HashMap<PathBuf, (u64, Option<SystemTime>)>,
+}
+
+impl DirectoryWriteTracker {
+    pub fn new(dirs: Vec<PathBuf>) -> Self {
+        let mut tracker = Self {
+            dirs,
+            seen: HashMap::new(),
+        };
+        tracker.seed();
+        tracker
+    }
+
+    fn seed(&mut self) {
+        for dir in self.dirs.clone() {
+            Self::scan_dir(&dir, 2, &mut self.seen);
+        }
+    }
+
+    pub fn poll_changes(&mut self) -> Vec<TelemetryEvent> {
+        let mut current = HashMap::new();
+        for dir in &self.dirs {
+            Self::scan_dir(dir, 2, &mut current);
+        }
+
+        let mut events = Vec::new();
+        for (path, meta) in &current {
+            if self.seen.get(path) != Some(meta) {
+                events.push(TelemetryEvent::new_now(
+                    EventKind::FileWrite,
+                    path.display().to_string(),
+                    TelemetrySource::GuestAgent,
+                ));
+            }
+        }
+        self.seen = current;
+        events
+    }
+
+    fn scan_dir(
+        dir: &Path,
+        depth: usize,
+        out: &mut HashMap<PathBuf, (u64, Option<SystemTime>)>,
+    ) {
+        if depth == 0 || out.len() >= 4096 {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten().take(512) {
+            let path = entry.path();
+            let Ok(meta) = entry.metadata() else { continue };
+            if meta.is_dir() {
+                Self::scan_dir(&path, depth - 1, out);
+            } else {
+                out.insert(path, (meta.len(), meta.modified().ok()));
+            }
+        }
+    }
+}
+
+/// Diffs Windows Run / RunOnce persistence keys safely.
+pub struct RegistryRunTracker {
+    baseline: BTreeMap<String, String>,
+}
+
+impl RegistryRunTracker {
+    pub fn new() -> Self {
+        Self {
+            baseline: read_run_persistence_values(),
+        }
+    }
+
+    pub fn poll_changes(&mut self) -> Vec<TelemetryEvent> {
+        let current = read_run_persistence_values();
+        let mut events = Vec::new();
+        for (key, val) in &current {
+            if self.baseline.get(key) != Some(val) {
+                events.push(TelemetryEvent::new_now(
+                    EventKind::RegistryWrite,
+                    format!("{key} = {val}"),
+                    TelemetrySource::GuestAgent,
+                ));
+            }
+        }
+        self.baseline = current;
+        events
+    }
+}
+
+pub fn default_watch_dirs(staging_dir: &Path) -> Vec<PathBuf> {
+    let mut set = HashSet::new();
+    set.insert(staging_dir.to_path_buf());
+    set.insert(std::env::temp_dir());
+    for var in ["LOCALAPPDATA", "APPDATA", "PUBLIC"] {
+        if let Ok(val) = std::env::var(var) {
+            set.insert(PathBuf::from(val));
+        }
+    }
+    set.into_iter().collect()
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod win32_impl {
+    use super::ProcessSnapshotEntry;
+    use std::collections::BTreeMap;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, TerminateJobObject,
+    };
+    use windows::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_READ, RegCloseKey, RegEnumValueW, RegOpenKeyExW,
+    };
+    use windows::Win32::System::Threading::{
+        OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
+        PROCESS_SET_QUOTA, PROCESS_TERMINATE, QueryFullProcessImageNameW,
+    };
+    use windows::core::PCWSTR;
+
+    pub struct JobContainment {
+        handle: HANDLE,
+    }
+
+    // SAFETY: Windows Job object handle is safe to move across Tokio tasks and close on drop.
+    unsafe impl Send for JobContainment {}
+    unsafe impl Sync for JobContainment {}
+
+    impl JobContainment {
+        pub fn attach_pid(pid: u32) -> Option<Self> {
+            // SAFETY: Creates an anonymous job object with kill-on-close limits and assigns target PID.
+            unsafe {
+                let job = CreateJobObjectW(None, PCWSTR::null()).ok()?;
+                if job.is_invalid() {
+                    return None;
+                }
+                let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let set_ok = SetInformationJobObject(
+                    job,
+                    JobObjectExtendedLimitInformation,
+                    (&raw const info).cast(),
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                );
+                if set_ok.is_err() {
+                    let _ = CloseHandle(job);
+                    return None;
+                }
+
+                let Ok(proc_handle) =
+                    OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, false, pid)
+                else {
+                    let _ = CloseHandle(job);
+                    return None;
+                };
+                let assign_res = AssignProcessToJobObject(job, proc_handle);
+                let _ = CloseHandle(proc_handle);
+                if assign_res.is_err() {
+                    let _ = CloseHandle(job);
+                    return None;
+                }
+                Some(Self { handle: job })
+            }
+        }
+
+        pub fn terminate_tree(&self) {
+            // SAFETY: Terminates all processes inside the sandbox job object atomically.
+            unsafe {
+                let _ = TerminateJobObject(self.handle, 1);
+            }
+        }
+    }
+
+    impl Drop for JobContainment {
+        fn drop(&mut self) {
+            // SAFETY: Closes owned Job object handle once.
+            unsafe {
+                let _ = CloseHandle(self.handle);
+            }
+        }
+    }
+
+    pub fn snapshot_processes() -> Vec<ProcessSnapshotEntry> {
+        let mut out = Vec::new();
+        // SAFETY: Standard Toolhelp32 process enumeration with bounded iteration and closed handle.
+        unsafe {
+            let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+                return out;
+            };
+            if snap == INVALID_HANDLE_VALUE {
+                return out;
+            }
+            let mut entry = PROCESSENTRY32W {
+                dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+                ..Default::default()
+            };
+            if Process32FirstW(snap, &raw mut entry).is_ok() {
+                loop {
+                    let exe_len = entry
+                        .szExeFile
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(entry.szExeFile.len());
+                    let fallback_name = String::from_utf16_lossy(&entry.szExeFile[..exe_len]);
+                    let image = query_full_image_path(entry.th32ProcessID).unwrap_or(fallback_name);
+                    out.push(ProcessSnapshotEntry {
+                        pid: entry.th32ProcessID,
+                        ppid: entry.th32ParentProcessID,
+                        image,
+                    });
+                    if Process32NextW(snap, &raw mut entry).is_err() {
+                        break;
+                    }
+                }
+            }
+            let _ = CloseHandle(snap);
+        }
+        out
+    }
+
+    fn query_full_image_path(pid: u32) -> Option<String> {
+        // SAFETY: Queries full image path for a PID with read-only limited information access.
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+            let mut buf = [0u16; 512];
+            let mut size = buf.len() as u32;
+            let res = QueryFullProcessImageNameW(
+                handle,
+                PROCESS_NAME_FORMAT(0),
+                windows::core::PWSTR(buf.as_mut_ptr()),
+                &raw mut size,
+            );
+            let _ = CloseHandle(handle);
+            res.ok()?;
+            Some(String::from_utf16_lossy(&buf[..size as usize]))
+        }
+    }
+
+    pub fn read_run_persistence_values() -> BTreeMap<String, String> {
+        let mut out = BTreeMap::new();
+        for subkey in [
+            r"Software\Microsoft\Windows\CurrentVersion\Run",
+            r"Software\Microsoft\Windows\CurrentVersion\RunOnce",
+        ] {
+            read_hkcu_subkey(subkey, &mut out);
+        }
+        out
+    }
+
+    fn read_hkcu_subkey(subkey: &str, out: &mut BTreeMap<String, String>) {
+        let wide_subkey: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: Opens HKCU Run/RunOnce key read-only and enumerates up to 256 values.
+        unsafe {
+            let mut hkey = HKEY::default();
+            if RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(wide_subkey.as_ptr()),
+                0,
+                KEY_READ,
+                &raw mut hkey,
+            )
+            .is_err()
+            {
+                return;
+            }
+            for idx in 0..256u32 {
+                let mut name_buf = [0u16; 256];
+                let mut name_len = name_buf.len() as u32;
+                let mut val_type: u32 = 0;
+                let mut data_buf = [0u8; 1024];
+                let mut data_len = data_buf.len() as u32;
+                let res = RegEnumValueW(
+                    hkey,
+                    idx,
+                    windows::core::PWSTR(name_buf.as_mut_ptr()),
+                    &raw mut name_len,
+                    None,
+                    Some(&raw mut val_type),
+                    Some(data_buf.as_mut_ptr()),
+                    Some(&raw mut data_len),
+                );
+                if res.is_err() {
+                    break;
+                }
+                let name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+                let words: Vec<u16> = data_buf[..data_len as usize]
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .take_while(|&w| w != 0)
+                    .collect();
+                let value = String::from_utf16_lossy(&words);
+                out.insert(format!(r"HKCU\{subkey}\{name}"), value);
+            }
+            let _ = RegCloseKey(hkey);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod win32_impl {
+    use super::ProcessSnapshotEntry;
+    use std::collections::BTreeMap;
+
+    pub struct JobContainment;
+    impl JobContainment {
+        pub fn attach_pid(_pid: u32) -> Option<Self> {
+            None
+        }
+        pub fn terminate_tree(&self) {}
+    }
+
+    pub fn snapshot_processes() -> Vec<ProcessSnapshotEntry> {
+        Vec::new()
+    }
+
+    pub fn read_run_persistence_values() -> BTreeMap<String, String> {
+        BTreeMap::new()
+    }
+}
+
+pub use win32_impl::{JobContainment, read_run_persistence_values, snapshot_processes};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn process_tree_tracker_links_nested_descendants() {
+        let mut tracker = ProcessTreeTracker::new(100, "root-guid".into());
+        let snapshot = vec![
+            ProcessSnapshotEntry {
+                pid: 201,
+                ppid: 200,
+                image: "cmd.exe".into(),
+            },
+            ProcessSnapshotEntry {
+                pid: 200,
+                ppid: 100,
+                image: "powershell.exe".into(),
+            },
+            ProcessSnapshotEntry {
+                pid: 999,
+                ppid: 4,
+                image: "unrelated.exe".into(),
+            },
+        ];
+
+        let events = tracker.ingest_snapshot(&snapshot);
+        assert_eq!(events.len(), 2);
+        let ps = events.iter().find(|e| e.pid == Some(200)).unwrap();
+        let cmd = events.iter().find(|e| e.pid == Some(201)).unwrap();
+        assert_eq!(ps.parent_process_guid.as_deref(), Some("root-guid"));
+        assert_eq!(cmd.parent_process_guid, ps.process_guid);
+    }
+
+    #[test]
+    fn directory_tracker_detects_new_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut tracker = DirectoryWriteTracker::new(vec![tmp.path().to_path_buf()]);
+        assert!(tracker.poll_changes().is_empty());
+
+        let dropped = tmp.path().join("dropped.bin");
+        std::fs::write(&dropped, b"payload").unwrap();
+        let changes = tracker.poll_changes();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].kind, EventKind::FileWrite);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_read_only_snapshots_do_not_panic() {
+        let procs = snapshot_processes();
+        assert!(!procs.is_empty());
+        let _run_keys = read_run_persistence_values();
+    }
+}

@@ -14,7 +14,8 @@
 1. `AgentHello`: Guest VM açılınca Host'a bağlanır (`agent_version`, `os_arch`, `hostname`).
 2. `ExecuteSample`: Host örnek baytlarını (veya staging adını), SHA-256 doğrulamasını ve `ExecutionPolicy` (timeout, gizli pencere, argümanlar) bilgilerini gönderir.
 3. `TelemetryBatch`: Guest çalışma süresince yakaladığı `TelemetryEvent` kayıtlarını periyodik olarak Host'a akıtır.
-4. `ExecutionFinished` / `Heartbeat`: Örnek sonlandığında veya timeout dolduğunda durum bildirir.
+4. `ScreenshotFrame`: Guest GDI masaüstü yakalamasından üretilen RGB24 BMP karelerini sınırlandırılmış boyutta Host'a (`runs/<case_id>/screenshots/frame_NNN.bmp`) aktarır.
+5. `ExecutionFinished` / `Heartbeat`: Örnek sonlandığında veya timeout dolduğunda durum bildirir.
 
 ## 3. VespDex & AsphDex Ekosistem Uyumu (`kinedex-ecosystem`)
 
@@ -30,11 +31,15 @@ KineDex, doğrudan **VespDex v1 Capture** formatında çıktı üretir:
 
 Bu sayede KineDex'in ürettiği `capture.json` doğrudan:
 - `vespdex capture.json --output behavior.json` ile VespDex'e,
-- `behavior.json` üzerinden **AsphDex**'e,
-- Ağ olayları üzerinden **Banshee**'ye aktarılabilir.
+- `behavior.json` ve `asphdex-static.json` üzerinden **AsphDex** korelasyonuna,
+- Ağ olayları üzerinden **Banshee**'ye (`banshee-iocs.json`) aktarılabilir.
 
-## 4. Aşamalı Guest Telemetri Mimarisi (`kinedex-guest-agent`)
+## 4. Statik PE Derin Analizi (`kinedex-analyzer`)
 
-- **Faz 1 (Temel):** Süreç başlatma (`CreateProcess` / Job Object), alt süreç takibi ve canlı TCP akışı.
-- **Faz 2 (ETW):** `ferrisetw` / `windows` crate'leri ile `Microsoft-Windows-Kernel-Process`, `Kernel-File`, `Kernel-Registry`, `Kernel-Network` ve `DNS-Client` oturumları.
-- **Faz 3 (API Hook):** `retour` tabanlı `cdylib` DLL ile bellek enjeksiyonu ve şifreleme API'lerinin argüman yakalaması + bellek dökümü.
+`#![forbid(unsafe_code)]` güvencesiyle Data Directory `[1]` Import Table (`PE32` / `PE32+`), COFF `TimeDateStamp`, CodeView `RSDS` `.pdb` yolu ve normalize edilmiş `dll_stem.func` dizisinden `SHA-256` **Import Hash** (`import_hash`) üretilir; IAT API listesi `KDX-STAT-003` kuralıyla çapraz denetlenir.
+
+## 5. Aşamalı Guest Telemetri Mimarisi (`kinedex-guest-agent`)
+
+- **Faz 1 (Temel):** Süreç başlatma (`CreateProcess` / Job Object), bırakılan dosya SHA-256 özeti, `Winlogon`/`IFEO` registry izleme, GDI periyodik ekran yakalama ve canlı TCP akışı.
+- **Faz 2 (ETW — Tamamlandı `v0.4.0`):** `windows` (`Win32_System_Diagnostics_Etw`) ile `Microsoft-Windows-Kernel-Process`, `Kernel-File`, `Kernel-Registry`, `Kernel-Network` ve `DNS-Client` oturumları + yönetici yetkisi olmayan ortamlarda zarif geri düşüş (`GuestAgent` izleme devam eder).
+- **Faz 3 (API Hook — Gelecek):** `retour` tabanlı `cdylib` DLL ile bellek enjeksiyonu ve şifreleme API'lerinin argüman yakalaması + bellek dökümü.

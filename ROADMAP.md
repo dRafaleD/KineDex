@@ -25,6 +25,7 @@ KineDex, **Dex Ekosistemi** (AsphDex · KineDex · VespDex · Banshee) içinde d
 - [x] Saf Rust PE IAT (DLL + fonksiyonlar), COFF `TimeDateStamp` ve `RSDS` `.pdb` yolu ayrıştırıcısı + `PE & Stringler` GUI görünümü
 - [x] Birleşik Dex Suite korelasyon skoru (`AsphDex` + `Banshee` + `KineDex`), `STIX 2.1` (`stix-bundle.json`), `Defanged IOC` (`iocs-defanged.txt`) ve `Markdown` dışa aktarımı (`kinedex export`)
 - [x] `kinedex-guest-agent`: bırakılan yürütülebilir/betik dosyalar için otomatik SHA-256 özeti + `HKLM\...\Winlogon` & `IFEO` kalıcılık izleme
-- [x] `kinedex-gui`: tek tıkla STIX/Defang/Markdown IOC eylemleri, MITRE Kural Yöneticisi (`rules/custom_rules.json`) ve Tarama Geçmişi **Run Diff** karşılaştırması
-- [ ] Gerçek zamanlı Windows ETW (`Kernel-Process`, `Kernel-File`, `Kernel-Registry`, `Kernel-Network`, `DNS-Client`)
-- [ ] VM içi periyodik ekran görüntüsü yakalama (`runs/<case_id>/screenshots/`)
+- [x] `kinedex-gui`: tek tıkla STIX/Defang/Markdown IOC eylemleri, MITRE Kural Yöneticisi (`rules/custom_rules.json`), Dashboard MITRE ATT&CK pill'leri + hızlı eylemler ve Tarama Geçmişi **Run Diff** karşılaştırması
+- [x] PE Import Hash (`import_hash`) + `KDX-STAT-003` IAT çapraz denetimi ve sanallaştırılmış Zaman Çizelgesi (`[ETW]`/`[AGENT]`/`[NET]`/`[SIM]` kaynak rozetleri)
+- [x] Gerçek zamanlı Windows ETW (`Kernel-Process`, `Kernel-File`, `Kernel-Registry`, `Kernel-Network`, `DNS-Client`) ve yönetici olmayan ortamlar için zarif geri düşüş
+- [x] VM içi periyodik ekran görüntüsü yakalama (`runs/<case_id>/screenshots/frame_NNN.bmp`), HTML ve GUI ekran görüntüsü galerisi

@@ -2,13 +2,16 @@
 
 Tüm önemli KineDex değişiklikleri bu dosyada belgelenir.
 
-## [Unreleased]
+## [0.4.0] - 2026-11-24
 ### Added
+- **Gerçek Zamanlı Windows ETW Telemetrisi:** `kinedex-guest-agent` içinde `Kernel-Process`, `Kernel-File`, `Kernel-Registry`, `Kernel-Network` ve `DNS-Client` sağlayıcıları için canlı ETW oturumu + yönetici yetkisi olmayan ortamlarda güvenli geri düşüş (`etw_monitor.rs`)
+- **VM Periyodik Ekran Görüntüsü Yakalama & Galeri:** GDI masaüstü yakalama, paylaşımlı RGB24 BMP kodlayıcı/çözücü (`kinedex-protocol`), `WireMessage::ScreenshotFrame`, `runs/<case_id>/screenshots/frame_NNN.bmp` kaydı, `DryRun` sentetik önizleme karesi ve HTML/GUI **VM Ekran Görüntüleri** galerisi
+- **PE Import Hash (`import_hash`) & IAT Çapraz Denetimi:** Normalize `dll_stem.func` dizisinden SHA-256 Import Hash hesaplama, `KDX-STAT-003` kuralında IAT API çapraz denetimi, HTML/Dashboard gösterimi ve Run Diff'te `ImpHash` eşleşme kontrolü
 - **Saf Rust PE IAT, Derleme Zamanı & PDB Ayrıştırıcısı:** `#![forbid(unsafe_code)]` altında Data Directory `[1]` Import Table (`PE32` / `PE32+` DLL & fonksiyon listesi), COFF `TimeDateStamp` ve CodeView `RSDS` PDB yolu çıkarımı (`kinedex-analyzer`), HTML ve `PE & Stringler` GUI görünümü
 - **Birleşik Dex Suite Korelasyonu:** `SuiteCorrelation` ile AsphDex statik skoru/YARA + Banshee ağ IOC'leri + KineDex dinamik skorunu tek kararda birleştirme (`kinedex-report.json`, `report.html`, GUI Dashboard)
 - **STIX 2.1 & Defanged IOC Dışa Aktarımı:** `export.rs` ve `kinedex export <run_dir> --format <stix|defanged|markdown>` (`stix-bundle.json`, otomatik `iocs-defanged.txt`, `summary.md`)
 - **Gelişmiş Guest Agent Telemetrisi:** Bırakılan yürütülebilir/betik dosyalar (`.exe`, `.dll`, `.ps1`, `.bat`, `.vbs`, `.js`, `.scr`, `.msi`, `.cmd`) için otomatik SHA-256 + boyut kaydı ve `Winlogon` (`Userinit`, `Shell`) + `IFEO` (`Debugger`) kalıcılık izleme
-- **Analist Power-User GUI Araçları:** `Ağ & IOC'ler` sekmesinde tek tıkla **STIX 2.1 Kaydet**, **Defanged IOC Kopyala** ve **Markdown Özeti Kopyala**; `VM & Ayarlar` sekmesinde MITRE Kural Yöneticisi (`rules/custom_rules.json` sıcak yenileme); `Tarama Geçmişi` sekmesinde iki analizi karşılaştırma (**Run Diff**)
+- **Analist Power-User GUI Araçları & Ergonomi:** Sanallaştırılmış Zaman Çizelgesi (`[ETW]`/`[HOOK]`/`[AGENT]`/`[NET]`/`[SIM]` rozetleri), çoklu dosya sürükle-bırak kuyruğu (`KUYRUK` rozeti), kapatılabilir toast/hata kartları, Dashboard'da MITRE ATT&CK pill'leri + STIX/Defanged/Klasör hızlı düğmeleri, `Intake` VM Ön-Kontrol kartı, tam `TR | EN` aşama/karar yerelleştirmesi ve `Tarama Geçmişi` **Run Diff** + klasör kısayolu
 - **Dex Ekosistemi Tek Tıkla Entegrasyonu:** `kinedex-ecosystem` içinde araç otomatik keşfi (AsphDex CLI, VespDex, Banshee), orkestratörde ve CLI'da (`--suite`) paralel ekosistem raporu üretimi (`behavior.json`, `banshee-iocs.json`, `asphdex-static.json`), GUI Başlangıç & Rapor panellerinde tek tıkla açma düğmeleri
 - **Harici MITRE ATT&CK Kural Motoru:** `rules/default_rules.json` (20 gömülü/dıştan geçersiz kılınabilir Windows LOLBin, ransomware, persistence, credential access, evasion ve C2 kuralı)
 - **Ağ Derinliği:** `kinedex-network` içinde Wireshark uyumlu `network.pcap` yazıcısı (`PcapWriter`) ve TLS `ClientHello` SNI çıkarımı (`extract_tls_sni`)

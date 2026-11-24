@@ -1,15 +1,18 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use kinedex_analyzer::{
-    AnalysisReport, render_defanged_iocs, render_markdown_summary, render_stix_bundle,
+    AnalysisReport, Severity, render_defanged_iocs, render_markdown_summary, render_sigma_rule,
+    render_stix_bundle, render_yara_rule,
+    rules::{RuleDefinition, load_rules},
 };
 use kinedex_ecosystem::{VespDexCaptureV1, discover_ecosystem_tools, validate_vespdex_capture};
 use kinedex_network::NetworkMode;
 use kinedex_orchestrator::{AnalysisRequest, Orchestrator, OrchestratorEvent};
 use kinedex_protocol::ExecutionPolicy;
 use kinedex_vm::{VmBackendKind, VmConfig, probe_hypervisors};
+use std::collections::BTreeSet;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tokio::sync::broadcast;
 
 #[derive(Debug, Parser)]
@@ -78,7 +81,7 @@ enum Commands {
     Doctor,
     /// Validate a VespDex v1 capture.json file
     Validate { capture_file: PathBuf },
-    /// Export an analysis run as STIX 2.1 bundle, defanged IOCs, or Markdown summary
+    /// Export an analysis run as STIX 2.1 bundle, defanged IOCs, Markdown, YARA, or Sigma rule
     Export {
         /// Run output directory (containing kinedex-report.json) or direct JSON report path
         run_dir: PathBuf,
@@ -87,6 +90,33 @@ enum Commands {
         #[arg(long)]
         out: Option<PathBuf>,
     },
+    /// Compare two completed analysis runs (risk delta, ImpHash, added/removed MITRE rules & IOCs)
+    Diff { run_a: PathBuf, run_b: PathBuf },
+    /// Run sequential sandbox triage across multiple sample files or directories
+    Batch {
+        inputs: Vec<PathBuf>,
+        #[arg(long, value_enum, default_value_t = BackendArg::DryRun)]
+        backend: BackendArg,
+        #[arg(long, default_value = "kinedex-win11-sandbox")]
+        vm: String,
+        #[arg(long, default_value = "clean-base")]
+        snapshot: String,
+        #[arg(long, default_value_t = 30)]
+        timeout: u64,
+        #[arg(long, default_value = "./runs")]
+        out: PathBuf,
+        #[arg(long)]
+        no_network: bool,
+        #[arg(long)]
+        suite: bool,
+    },
+    /// List and optionally validate embedded + custom MITRE ATT&CK rules
+    Rules {
+        #[arg(long, default_value = "./rules")]
+        dir: PathBuf,
+        #[arg(long)]
+        validate: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -94,6 +124,8 @@ enum ExportFormat {
     Stix,
     Defanged,
     Markdown,
+    Yara,
+    Sigma,
 }
 
 #[tokio::main]
@@ -312,36 +344,351 @@ async fn main() -> Result<()> {
             format,
             out,
         } => {
-            let report_path = if run_dir.is_dir() {
-                run_dir.join("kinedex-report.json")
-            } else {
-                run_dir.clone()
-            };
-            let raw = std::fs::read_to_string(&report_path)
-                .with_context(|| format!("failed to read {}", report_path.display()))?;
-            let report: AnalysisReport = serde_json::from_str(&raw).with_context(|| {
-                format!("invalid AnalysisReport JSON in {}", report_path.display())
-            })?;
-
+            let (report, target_dir) = load_report_and_dir(&run_dir)?;
             let (default_name, rendered) = match format {
                 ExportFormat::Stix => ("stix-bundle.json", render_stix_bundle(&report)),
                 ExportFormat::Defanged => ("iocs-defanged.txt", render_defanged_iocs(&report)),
                 ExportFormat::Markdown => ("summary.md", render_markdown_summary(&report)),
-            };
-            let target_dir = if run_dir.is_dir() {
-                run_dir
-            } else {
-                report_path
-                    .parent()
-                    .unwrap_or_else(|| std::path::Path::new("."))
-                    .to_path_buf()
+                ExportFormat::Yara => ("rule.yar", render_yara_rule(&report)),
+                ExportFormat::Sigma => ("sigma-rule.yml", render_sigma_rule(&report)),
             };
             let out_path = out.unwrap_or_else(|| target_dir.join(default_name));
             std::fs::write(&out_path, rendered)
                 .with_context(|| format!("failed to write {}", out_path.display()))?;
             println!("EXPORTED: {}", out_path.display());
         }
+        Commands::Diff { run_a, run_b } => {
+            let (rep_a, _) = load_report_and_dir(&run_a)?;
+            let (rep_b, _) = load_report_and_dir(&run_b)?;
+            print_run_diff(&rep_a, &rep_b);
+        }
+        Commands::Batch {
+            inputs,
+            backend,
+            vm,
+            snapshot,
+            timeout,
+            out,
+            no_network,
+            suite,
+        } => {
+            let targets = collect_batch_targets(&inputs)?;
+            if targets.is_empty() {
+                anyhow::bail!("no input sample files found in provided paths");
+            }
+            std::fs::create_dir_all(&out)
+                .with_context(|| format!("failed to create {}", out.display()))?;
+
+            let mut summary_rows = Vec::with_capacity(targets.len());
+            println!(
+                "=== KineDex Batch Triage ({} samples, backend={:?}) ===",
+                targets.len(),
+                backend
+            );
+            println!(
+                "{:<32} | {:>7} | {:>8} | {:<18} | Case ID",
+                "Sample", "Risk", "Findings", "ImpHash"
+            );
+            println!("{}", "-".repeat(92));
+
+            let backend_kind: VmBackendKind = backend.into();
+            let network_mode = if no_network {
+                NetworkMode::Disabled
+            } else {
+                NetworkMode::HostOnlySinkhole
+            };
+
+            for sample_path in targets {
+                let name = sample_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("sample")
+                    .to_string();
+                let req = AnalysisRequest {
+                    sample_path: sample_path.clone(),
+                    case_id: None,
+                    backend: backend_kind,
+                    vm_config: VmConfig {
+                        vm_name: vm.clone(),
+                        snapshot_name: snapshot.clone(),
+                        ..Default::default()
+                    },
+                    network_mode,
+                    agent_listen_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+                    agent_connect_timeout_secs: 30,
+                    execution_policy: ExecutionPolicy {
+                        timeout_secs: timeout,
+                        args: Vec::new(),
+                        capture_screenshots: true,
+                    },
+                    output_dir: out.clone(),
+                    run_vespdex: suite,
+                    run_banshee: suite,
+                    run_asphdex_static: suite,
+                };
+                let outcome = Orchestrator::run(req, None).await?;
+                let imphash_short = outcome
+                    .report
+                    .static_pe
+                    .as_ref()
+                    .and_then(|p| p.import_hash.as_deref())
+                    .map(|h| h[..h.len().min(16)].to_string())
+                    .unwrap_or_else(|| "-".to_string());
+                println!(
+                    "{:<32} | {:>3}/100 | {:>8} | {:<18} | {}",
+                    truncate_col(&name, 32),
+                    outcome.report.risk_score,
+                    outcome.report.findings.len(),
+                    imphash_short,
+                    outcome.case_id
+                );
+                summary_rows.push(serde_json::json!({
+                    "sample": name,
+                    "path": sample_path,
+                    "caseId": outcome.case_id,
+                    "sha256": outcome.sample_sha256,
+                    "riskScore": outcome.report.risk_score,
+                    "verdict": outcome.report.verdict,
+                    "findingCount": outcome.report.findings.len(),
+                    "eventCount": outcome.event_count,
+                    "importHash": outcome.report.static_pe.as_ref().and_then(|p| p.import_hash.as_deref()),
+                    "htmlReport": outcome.html_report_path,
+                    "reportJson": outcome.report_json_path,
+                }));
+            }
+
+            let batch_path = out.join("batch-summary.json");
+            let doc = serde_json::json!({
+                "totalSamples": summary_rows.len(),
+                "results": summary_rows,
+            });
+            std::fs::write(&batch_path, serde_json::to_string_pretty(&doc)? + "\n")
+                .with_context(|| format!("failed to write {}", batch_path.display()))?;
+            println!("\nBATCH SUMMARY: {}", batch_path.display());
+        }
+        Commands::Rules { dir, validate } => {
+            if validate {
+                validate_rules_dir(&dir)?;
+            }
+            let loaded = load_rules(dir.is_dir().then_some(dir.as_path()));
+            let mut critical = 0usize;
+            let mut high = 0usize;
+            let mut medium = 0usize;
+            let mut low = 0usize;
+            for r in &loaded {
+                match r.severity {
+                    Severity::Critical => critical += 1,
+                    Severity::High => high += 1,
+                    Severity::Medium => medium += 1,
+                    Severity::Low | Severity::Info => low += 1,
+                }
+            }
+            println!(
+                "=== KineDex MITRE Kuralları ({} adet | CRITICAL={} HIGH={} MEDIUM={} LOW={}) ===",
+                loaded.len(),
+                critical,
+                high,
+                medium,
+                low
+            );
+            for r in &loaded {
+                println!(
+                    "- [{}] {:<12} | {:<45} | {}",
+                    r.severity.label(),
+                    r.id,
+                    r.mitre_technique,
+                    r.title
+                );
+            }
+        }
     }
 
     Ok(())
+}
+
+fn load_report_and_dir(path: &Path) -> Result<(AnalysisReport, PathBuf)> {
+    let report_path = if path.is_dir() {
+        path.join("kinedex-report.json")
+    } else {
+        path.to_path_buf()
+    };
+    let raw = std::fs::read_to_string(&report_path)
+        .with_context(|| format!("failed to read {}", report_path.display()))?;
+    let report: AnalysisReport = serde_json::from_str(&raw)
+        .with_context(|| format!("invalid AnalysisReport JSON in {}", report_path.display()))?;
+    let dir = if path.is_dir() {
+        path.to_path_buf()
+    } else {
+        report_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf()
+    };
+    Ok((report, dir))
+}
+
+fn print_run_diff(rep_a: &AnalysisReport, rep_b: &AnalysisReport) {
+    let delta = i16::from(rep_b.risk_score) - i16::from(rep_a.risk_score);
+    println!("=== KineDex Run Diff ===");
+    println!(
+        "A: {} ({}/100, {})\nB: {} ({}/100, {})\nRisk Delta: {delta:+}",
+        rep_a.case_id,
+        rep_a.risk_score,
+        rep_a.verdict,
+        rep_b.case_id,
+        rep_b.risk_score,
+        rep_b.verdict
+    );
+
+    if let (Some(ha), Some(hb)) = (
+        rep_a
+            .static_pe
+            .as_ref()
+            .and_then(|p| p.import_hash.as_deref()),
+        rep_b
+            .static_pe
+            .as_ref()
+            .and_then(|p| p.import_hash.as_deref()),
+    ) {
+        let state = if ha == hb { "MATCH" } else { "MISMATCH" };
+        println!("Import Hash: [{state}] A={ha} | B={hb}");
+    }
+
+    let rules_a: BTreeSet<String> = rep_a
+        .findings
+        .iter()
+        .map(|f| format!("{} ({})", f.rule_id, f.mitre_technique))
+        .collect();
+    let rules_b: BTreeSet<String> = rep_b
+        .findings
+        .iter()
+        .map(|f| format!("{} ({})", f.rule_id, f.mitre_technique))
+        .collect();
+    println!("\nRemoved rules (only in A):");
+    for r in rules_a.difference(&rules_b) {
+        println!("  - {r}");
+    }
+    println!("Added rules (only in B):");
+    for r in rules_b.difference(&rules_a) {
+        println!("  + {r}");
+    }
+
+    let dom_a: BTreeSet<&str> = rep_a.iocs.domains.iter().map(String::as_str).collect();
+    let new_doms: Vec<&str> = rep_b
+        .iocs
+        .domains
+        .iter()
+        .map(String::as_str)
+        .filter(|d| !dom_a.contains(d))
+        .collect();
+    if !new_doms.is_empty() {
+        println!("\nNew Domains in B: {}", new_doms.join(", "));
+    }
+
+    let files_a: BTreeSet<&str> = rep_a
+        .iocs
+        .dropped_files
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let new_files: Vec<&str> = rep_b
+        .iocs
+        .dropped_files
+        .iter()
+        .map(String::as_str)
+        .filter(|f| !files_a.contains(f))
+        .collect();
+    if !new_files.is_empty() {
+        println!("New Dropped Files in B: {}", new_files.join(", "));
+    }
+
+    let reg_a: BTreeSet<&str> = rep_a
+        .iocs
+        .registry_keys
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let new_reg: Vec<&str> = rep_b
+        .iocs
+        .registry_keys
+        .iter()
+        .map(String::as_str)
+        .filter(|r| !reg_a.contains(r))
+        .collect();
+    if !new_reg.is_empty() {
+        println!("New Registry Keys in B: {}", new_reg.join(", "));
+    }
+}
+
+fn collect_batch_targets(inputs: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    for path in inputs {
+        if path.is_dir() {
+            let mut children = Vec::new();
+            for entry in std::fs::read_dir(path)
+                .with_context(|| format!("failed to read directory {}", path.display()))?
+            {
+                let child = entry?.path();
+                if child.is_file() {
+                    children.push(child);
+                }
+            }
+            children.sort();
+            files.extend(children);
+        } else if path.is_file() {
+            files.push(path.clone());
+        } else {
+            anyhow::bail!("input path does not exist: {}", path.display());
+        }
+    }
+    Ok(files)
+}
+
+fn validate_rules_dir(dir: &Path) -> Result<()> {
+    if !dir.is_dir() {
+        anyhow::bail!("rules directory does not exist: {}", dir.display());
+    }
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)?
+        .filter_map(|e| e.ok().map(|x| x.path()))
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
+        .collect();
+    files.sort();
+    for path in files {
+        let raw = std::fs::read_to_string(&path)
+            .with_context(|| format!("failed to read {}", path.display()))?;
+        let rules: Vec<RuleDefinition> = serde_json::from_str(&raw)
+            .with_context(|| format!("invalid rule schema in {}", path.display()))?;
+        let mut seen = BTreeSet::new();
+        for rule in &rules {
+            if rule.id.trim().is_empty() {
+                anyhow::bail!("empty rule id in {}", path.display());
+            }
+            if !seen.insert(rule.id.as_str()) {
+                anyhow::bail!("duplicate rule id '{}' in {}", rule.id, path.display());
+            }
+        }
+        println!("[OK] {}: {} rules validated", path.display(), rules.len());
+    }
+    Ok(())
+}
+
+fn truncate_col(val: &str, max: usize) -> String {
+    if val.chars().count() <= max {
+        val.to_string()
+    } else {
+        let mut out: String = val.chars().take(max.saturating_sub(3)).collect();
+        out.push_str("...");
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_embedded_repo_rules_directory() {
+        let repo_rules = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rules");
+        validate_rules_dir(&repo_rules).expect("default_rules.json validates cleanly");
+    }
 }

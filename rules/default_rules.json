@@ -267,6 +267,148 @@
     ]
   },
   {
+    "id": "KDX-DYN-020",
+    "title": "Winlogon (Userinit / Shell) Kalıcılık Değişikliği",
+    "mitreTechnique": "T1547.004 (Winlogon Helper DLL)",
+    "severity": "critical",
+    "eventKinds": ["registry-write"],
+    "matchGroups": [
+      {
+        "all": ["\\winlogon\\"],
+        "any": ["userinit", "shell"]
+      }
+    ]
+  },
+  {
+    "id": "KDX-DYN-021",
+    "title": "IFEO Debugger Enjeksiyonu / Hijacking",
+    "mitreTechnique": "T1546.012 (Image File Execution Options Injection)",
+    "severity": "critical",
+    "eventKinds": ["registry-write"],
+    "matchGroups": [
+      {
+        "all": ["\\image file execution options\\", "debugger"],
+        "any": []
+      }
+    ]
+  },
+  {
+    "id": "KDX-DYN-022",
+    "title": "Zamanlanmış Görev XML Dosyası Oluşturma",
+    "mitreTechnique": "T1053.005 (Scheduled Task)",
+    "severity": "high",
+    "eventKinds": ["file-write"],
+    "matchGroups": [
+      {
+        "all": ["\\system32\\tasks\\"],
+        "any": []
+      }
+    ]
+  },
+  {
+    "id": "KDX-DYN-023",
+    "title": "WMIC ile Gölge Kopya (ShadowCopy) Silme",
+    "mitreTechnique": "T1490 (Inhibit System Recovery)",
+    "severity": "critical",
+    "eventKinds": ["process-start"],
+    "matchGroups": [
+      {
+        "all": ["wmic"],
+        "any": ["shadowcopy", "win32_shadowcopy"]
+      }
+    ]
+  },
+  {
+    "id": "KDX-DYN-024",
+    "title": "PowerShell / Curl ile Aşamalı Yük İndirme",
+    "mitreTechnique": "T1105 (Ingress Tool Transfer)",
+    "severity": "medium",
+    "eventKinds": ["process-start"],
+    "matchGroups": [
+      {
+        "all": ["http://"],
+        "any": ["invoke-webrequest", "downloadstring", "downloadfile", "curl.exe", "iwr "]
+      },
+      {
+        "all": ["https://"],
+        "any": ["invoke-webrequest", "downloadstring", "downloadfile", "curl.exe", "iwr "]
+      }
+    ]
+  },
+  {
+    "id": "KDX-DYN-025",
+    "title": "Dosya Gizleme veya ACL İzin Manipülasyonu",
+    "mitreTechnique": "T1564.001 (Hidden Files and Directories)",
+    "severity": "medium",
+    "eventKinds": ["process-start"],
+    "matchGroups": [
+      {
+        "all": ["attrib"],
+        "any": ["+h", "+s"]
+      },
+      {
+        "all": ["icacls"],
+        "any": ["/grant"]
+      }
+    ]
+  },
+  {
+    "id": "KDX-DYN-026",
+    "title": "SAM / SECURITY / NTDS Kimlik Kovası Dökümü",
+    "mitreTechnique": "T1003.002 (Security Account Manager)",
+    "severity": "critical",
+    "eventKinds": ["process-start"],
+    "matchGroups": [
+      {
+        "all": ["reg", "save"],
+        "any": ["hklm\\sam", "hklm\\system", "hklm\\security"]
+      },
+      {
+        "all": ["ntdsutil"],
+        "any": []
+      }
+    ]
+  },
+  {
+    "id": "KDX-DYN-027",
+    "title": "AMSI veya ETW Koruma Atlatma Girişimi",
+    "mitreTechnique": "T1562.001 (Disable or Modify Tools)",
+    "severity": "high",
+    "eventKinds": ["process-start"],
+    "matchGroups": [
+      {
+        "all": [],
+        "any": ["amsiutils", "amsiinitfailed", "etweventwrite"]
+      }
+    ]
+  },
+  {
+    "id": "KDX-DYN-028",
+    "title": "Uzak Paylaşım / Yanal Hareket (Lateral Movement)",
+    "mitreTechnique": "T1021.002 (SMB/Windows Admin Shares)",
+    "severity": "high",
+    "eventKinds": ["process-start"],
+    "matchGroups": [
+      {
+        "all": [],
+        "any": ["psexec", "net use \\\\", "winrm"]
+      }
+    ]
+  },
+  {
+    "id": "KDX-DYN-029",
+    "title": "Windows Hosts Dosyası Değişikliği",
+    "mitreTechnique": "T1565.001 (Stored Data Manipulation)",
+    "severity": "high",
+    "eventKinds": ["file-write"],
+    "matchGroups": [
+      {
+        "all": ["\\drivers\\etc\\hosts"],
+        "any": []
+      }
+    ]
+  },
+  {
     "id": "KDX-NET-001",
     "title": "Dış Ağ / DNS / TLS İletişim Girişimi (Sinkhole Yakaladı)",
     "mitreTechnique": "T1071 (Application Layer Protocol)",

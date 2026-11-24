@@ -119,7 +119,10 @@ mod tests {
     #[test]
     fn embedded_rules_parse_and_detect_ransomware_lolbins() {
         let rules = load_rules(None);
-        assert!(rules.len() >= 18);
+        assert!(rules.len() >= 30);
+        let unique_ids: std::collections::BTreeSet<&str> =
+            rules.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(unique_ids.len(), rules.len());
 
         let events = vec![
             TelemetryEvent::new_now(
@@ -142,6 +145,16 @@ mod tests {
                 "powershell.exe Set-MpPreference -DisableRealtimeMonitoring $true",
                 TelemetrySource::GuestAgent,
             ),
+            TelemetryEvent::new_now(
+                EventKind::RegistryWrite,
+                r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\Userinit = C:\Temp\evil.exe",
+                TelemetrySource::GuestAgent,
+            ),
+            TelemetryEvent::new_now(
+                EventKind::RegistryWrite,
+                r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\sethc.exe\Debugger = cmd.exe",
+                TelemetrySource::GuestAgent,
+            ),
         ];
 
         let findings = evaluate_dynamic_rules(&rules, &events);
@@ -150,5 +163,7 @@ mod tests {
         assert!(ids.contains(&"KDX-DYN-006"));
         assert!(ids.contains(&"KDX-DYN-012"));
         assert!(ids.contains(&"KDX-DYN-015"));
+        assert!(ids.contains(&"KDX-DYN-020"));
+        assert!(ids.contains(&"KDX-DYN-021"));
     }
 }

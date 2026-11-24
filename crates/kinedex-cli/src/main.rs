@@ -181,6 +181,9 @@ async fn main() -> Result<()> {
                                 outcome.html_report_path.display()
                             );
                         }
+                        OrchestratorEvent::Cancelled => {
+                            println!("[CANCELLED] Analiz kullanıcı tarafından iptal edildi");
+                        }
                         OrchestratorEvent::Failed(err) => {
                             eprintln!("[ERROR] {err}");
                         }

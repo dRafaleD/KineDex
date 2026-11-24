@@ -20,7 +20,7 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use tokio::io::BufReader;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, watch};
 
 #[derive(Debug, Error)]
 pub enum OrchestratorError {
@@ -38,6 +38,8 @@ pub enum OrchestratorError {
     Ecosystem(#[from] kinedex_ecosystem::EcosystemError),
     #[error("agent handshake timed out after {0}s")]
     AgentTimeout(u64),
+    #[error("analysis cancelled by user")]
+    Cancelled,
     #[error("output error: {0}")]
     Output(std::io::Error),
 }
@@ -142,7 +144,45 @@ pub enum OrchestratorEvent {
     },
     TelemetryReceived(TelemetryEvent),
     Completed(Box<AnalysisOutcome>),
+    Cancelled,
     Failed(String),
+}
+
+/// Handle used by GUI/CLI callers to request graceful analysis cancellation.
+#[derive(Debug, Clone)]
+pub struct CancellationHandle {
+    tx: watch::Sender<bool>,
+}
+
+impl CancellationHandle {
+    pub fn cancel(&self) {
+        let _ = self.tx.send(true);
+    }
+}
+
+pub fn cancellation_pair() -> (CancellationHandle, watch::Receiver<bool>) {
+    let (tx, rx) = watch::channel(false);
+    (CancellationHandle { tx }, rx)
+}
+
+fn is_cancelled(cancel_rx: &Option<watch::Receiver<bool>>) -> bool {
+    cancel_rx.as_ref().is_some_and(|rx| *rx.borrow())
+}
+
+async fn wait_cancelled(cancel_rx: &mut Option<watch::Receiver<bool>>) {
+    let Some(rx) = cancel_rx.as_mut() else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    loop {
+        if *rx.borrow() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+            return;
+        }
+    }
 }
 
 pub struct Orchestrator;
@@ -157,6 +197,14 @@ impl Orchestrator {
     pub async fn run(
         req: AnalysisRequest,
         live_tx: Option<broadcast::Sender<OrchestratorEvent>>,
+    ) -> Result<AnalysisOutcome, OrchestratorError> {
+        Self::run_cancellable(req, live_tx, None).await
+    }
+
+    pub async fn run_cancellable(
+        req: AnalysisRequest,
+        live_tx: Option<broadcast::Sender<OrchestratorEvent>>,
+        mut cancel_rx: Option<watch::Receiver<bool>>,
     ) -> Result<AnalysisOutcome, OrchestratorError> {
         emit_event(&live_tx, OrchestratorEvent::StageChanged(AnalysisStage::HashingSample));
         let sample_bytes = tokio::fs::read(&req.sample_path)
@@ -184,6 +232,11 @@ impl Orchestrator {
             },
         );
 
+        if is_cancelled(&cancel_rx) {
+            emit_event(&live_tx, OrchestratorEvent::Cancelled);
+            return Err(OrchestratorError::Cancelled);
+        }
+
         let backend = create_backend(req.backend);
         if req.vm_config.restore_before_run {
             emit_event(
@@ -191,6 +244,11 @@ impl Orchestrator {
                 OrchestratorEvent::StageChanged(AnalysisStage::RestoringSnapshot),
             );
             backend.restore_snapshot(&req.vm_config).await?;
+        }
+
+        if is_cancelled(&cancel_rx) {
+            emit_event(&live_tx, OrchestratorEvent::Cancelled);
+            return Err(OrchestratorError::Cancelled);
         }
 
         emit_event(
@@ -235,10 +293,11 @@ impl Orchestrator {
             &sample_bytes,
             &mut sink_rx,
             &live_tx,
+            &mut cancel_rx,
         )
         .await;
 
-        // Always stop VM & revert snapshot even if execution failed or timed out.
+        // Always stop VM & revert snapshot even if execution failed, timed out, or was cancelled.
         emit_event(
             &live_tx,
             OrchestratorEvent::StageChanged(AnalysisStage::StoppingVm),
@@ -251,6 +310,10 @@ impl Orchestrator {
 
         let (events, timed_out, exit_code) = match exec_result {
             Ok(res) => res,
+            Err(OrchestratorError::Cancelled) => {
+                emit_event(&live_tx, OrchestratorEvent::Cancelled);
+                return Err(OrchestratorError::Cancelled);
+            }
             Err(err) => {
                 emit_event(&live_tx, OrchestratorEvent::Failed(err.to_string()));
                 return Err(err);
@@ -333,6 +396,7 @@ async fn run_session_with_cleanup(
     sample_bytes: &[u8],
     sink_rx: &mut mpsc::Receiver<TelemetryEvent>,
     live_tx: &Option<broadcast::Sender<OrchestratorEvent>>,
+    cancel_rx: &mut Option<watch::Receiver<bool>>,
 ) -> Result<(Vec<TelemetryEvent>, bool, Option<i32>), OrchestratorError> {
     emit_event(
         live_tx,
@@ -340,17 +404,24 @@ async fn run_session_with_cleanup(
     );
 
     let accept_dur = std::time::Duration::from_secs(req.agent_connect_timeout_secs);
-    let (stream, _) = tokio::time::timeout(accept_dur, listener.accept())
-        .await
-        .map_err(|_| OrchestratorError::AgentTimeout(req.agent_connect_timeout_secs))?
-        .map_err(OrchestratorError::Ipc)?;
+    let stream = tokio::select! {
+        _ = wait_cancelled(cancel_rx) => return Err(OrchestratorError::Cancelled),
+        res = tokio::time::timeout(accept_dur, listener.accept()) => {
+            res.map_err(|_| OrchestratorError::AgentTimeout(req.agent_connect_timeout_secs))?
+                .map_err(OrchestratorError::Ipc)?
+                .0
+        }
+    };
 
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
 
-    let hello = tokio::time::timeout(accept_dur, read_frame(&mut reader))
-        .await
-        .map_err(|_| OrchestratorError::AgentTimeout(req.agent_connect_timeout_secs))??;
+    let hello = tokio::select! {
+        _ = wait_cancelled(cancel_rx) => return Err(OrchestratorError::Cancelled),
+        res = tokio::time::timeout(accept_dur, read_frame(&mut reader)) => {
+            res.map_err(|_| OrchestratorError::AgentTimeout(req.agent_connect_timeout_secs))??
+        }
+    };
     if let WireMessage::AgentHello {
         hostname, os_arch, ..
     } = hello
@@ -390,6 +461,10 @@ async fn run_session_with_cleanup(
 
     loop {
         tokio::select! {
+            _ = wait_cancelled(cancel_rx) => {
+                let _ = write_frame(&mut write_half, &WireMessage::TerminateExecution).await;
+                return Err(OrchestratorError::Cancelled);
+            }
             _ = tokio::time::sleep_until(deadline) => {
                 timed_out = true;
                 let _ = write_frame(&mut write_half, &WireMessage::TerminateExecution).await;
@@ -578,5 +653,28 @@ mod tests {
             }
         }
         assert!(saw_completed);
+    }
+
+    #[tokio::test]
+    async fn pre_cancelled_run_aborts_cleanly() {
+        let temp = tempfile::tempdir().unwrap();
+        let fake_sample = temp.path().join("cancelled.exe");
+        tokio::fs::write(&fake_sample, b"MZ-cancel-test").await.unwrap();
+
+        let (cancel_handle, cancel_rx) = cancellation_pair();
+        cancel_handle.cancel();
+
+        let (tx, mut rx) = broadcast::channel(32);
+        let req = AnalysisRequest::dry_run_default(fake_sample, temp.path().join("out"));
+        let res = Orchestrator::run_cancellable(req, Some(tx), Some(cancel_rx)).await;
+        assert!(matches!(res, Err(OrchestratorError::Cancelled)));
+
+        let mut saw_cancelled = false;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, OrchestratorEvent::Cancelled) {
+                saw_cancelled = true;
+            }
+        }
+        assert!(saw_cancelled);
     }
 }

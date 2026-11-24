@@ -57,7 +57,7 @@ pub fn render(app: &mut KineDexApp, ui: &mut egui::Ui, ctx: &egui::Context, hove
             );
             ui.add_space(14.0);
 
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let select_btn = egui::Button::new(
                     egui::RichText::new(t(
                         lang,
@@ -76,6 +76,14 @@ pub fn render(app: &mut KineDexApp, ui: &mut egui::Ui, ctx: &egui::Context, hove
                 }
 
                 if ui
+                    .button(t(lang, "ÇOKLU DOSYA EKLE", "ADD MULTIPLE FILES"))
+                    .clicked()
+                    && let Some(files) = rfd::FileDialog::new().pick_files()
+                {
+                    app.enqueue_files(files, ctx);
+                }
+
+                if ui
                     .add_enabled(
                         !app.running && app.sample_path.is_some(),
                         egui::Button::new(t(lang, "SEÇİLİ DOSYAYI ÇALIŞTIR", "RUN SELECTED FILE"))
@@ -86,6 +94,37 @@ pub fn render(app: &mut KineDexApp, ui: &mut egui::Ui, ctx: &egui::Context, hove
                     app.start_analysis(ctx);
                 }
             });
+            if !app.sample_queue.is_empty() {
+                ui.add_space(8.0);
+                let next_name = app
+                    .sample_queue
+                    .front()
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("...")
+                    .to_string();
+                let queue_len = app.sample_queue.len();
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{}: {} | {}: {}",
+                            t(lang, "Kuyruk", "Queue"),
+                            queue_len,
+                            t(lang, "Sıradaki", "Next"),
+                            next_name
+                        ))
+                        .monospace()
+                        .size(11.5)
+                        .color(pal.accent_soft),
+                    );
+                    if ui
+                        .small_button(t(lang, "KUYRUĞU TEMİZLE", "CLEAR QUEUE"))
+                        .clicked()
+                    {
+                        app.sample_queue.clear();
+                    }
+                });
+            }
             ui.add_space(12.0);
         });
     });
@@ -134,6 +173,7 @@ pub fn render(app: &mut KineDexApp, ui: &mut egui::Ui, ctx: &egui::Context, hove
                     .color(pal.accent_soft),
             );
             ui.add_space(4.0);
+            let mut changed = false;
             egui::ComboBox::from_id_salt("intake_backend")
                 .selected_text(app.backend.label())
                 .show_ui(ui, |ui| {
@@ -143,43 +183,67 @@ pub fn render(app: &mut KineDexApp, ui: &mut egui::Ui, ctx: &egui::Context, hove
                         VmBackendKind::Qemu,
                         VmBackendKind::VirtualBox,
                     ] {
-                        ui.selectable_value(&mut app.backend, kind, kind.label());
+                        if ui
+                            .selectable_value(&mut app.backend, kind, kind.label())
+                            .changed()
+                        {
+                            changed = true;
+                        }
                     }
                 });
             ui.add_space(6.0);
-            ui.checkbox(
-                &mut app.network_isolated,
-                t(
-                    lang,
-                    "İzole DNS/HTTP Sinkhole aktif",
-                    "Isolated DNS/HTTP Sinkhole enabled",
-                ),
-            );
-            ui.add_enabled(
-                app.ecosystem.vespdex.is_some(),
-                egui::Checkbox::new(
-                    &mut app.run_vespdex,
+            changed |= ui
+                .checkbox(
+                    &mut app.network_isolated,
                     t(
                         lang,
-                        "Otomatik VespDex behavior.json üret",
-                        "Auto-generate VespDex behavior.json",
+                        "İzole DNS/HTTP Sinkhole aktif",
+                        "Isolated DNS/HTTP Sinkhole enabled",
                     ),
-                ),
-            );
-            ui.add_enabled(
-                app.ecosystem.banshee.is_some(),
-                egui::Checkbox::new(
-                    &mut app.run_banshee,
-                    t(lang, "Banshee ile ağ IOC çıkar", "Extract network IOCs with Banshee"),
-                ),
-            );
-            ui.add_enabled(
-                app.ecosystem.asphdex_cli.is_some(),
-                egui::Checkbox::new(
-                    &mut app.run_asphdex_static,
-                    t(lang, "AsphDex statik korelasyon çalıştır", "Run AsphDex static correlation"),
-                ),
-            );
+                )
+                .changed();
+            changed |= ui
+                .add_enabled(
+                    app.ecosystem.vespdex.is_some(),
+                    egui::Checkbox::new(
+                        &mut app.run_vespdex,
+                        t(
+                            lang,
+                            "Otomatik VespDex behavior.json üret",
+                            "Auto-generate VespDex behavior.json",
+                        ),
+                    ),
+                )
+                .changed();
+            changed |= ui
+                .add_enabled(
+                    app.ecosystem.banshee.is_some(),
+                    egui::Checkbox::new(
+                        &mut app.run_banshee,
+                        t(
+                            lang,
+                            "Banshee ile ağ IOC çıkar",
+                            "Extract network IOCs with Banshee",
+                        ),
+                    ),
+                )
+                .changed();
+            changed |= ui
+                .add_enabled(
+                    app.ecosystem.asphdex_cli.is_some(),
+                    egui::Checkbox::new(
+                        &mut app.run_asphdex_static,
+                        t(
+                            lang,
+                            "AsphDex statik korelasyon çalıştır",
+                            "Run AsphDex static correlation",
+                        ),
+                    ),
+                )
+                .changed();
+            if changed {
+                app.save_config();
+            }
         });
     });
 }

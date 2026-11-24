@@ -319,6 +319,7 @@ pub fn render_settings(app: &mut KineDexApp, ui: &mut egui::Ui) {
             "VM & Runtime Settings",
         ));
         ui.add_space(6.0);
+        let mut changed = false;
         ui.horizontal(|ui| {
             ui.label(t(lang, "Sanallaştırma:", "Hypervisor:"));
             egui::ComboBox::from_id_salt("settings_backend")
@@ -330,60 +331,75 @@ pub fn render_settings(app: &mut KineDexApp, ui: &mut egui::Ui) {
                         VmBackendKind::Qemu,
                         VmBackendKind::VirtualBox,
                     ] {
-                        ui.selectable_value(&mut app.backend, kind, kind.label());
+                        if ui
+                            .selectable_value(&mut app.backend, kind, kind.label())
+                            .changed()
+                        {
+                            changed = true;
+                        }
                     }
                 });
         });
         ui.horizontal(|ui| {
             ui.label(t(lang, "VM Adı:", "VM Name:"));
-            ui.text_edit_singleline(&mut app.vm_name);
+            changed |= ui.text_edit_singleline(&mut app.vm_name).changed();
         });
         ui.horizontal(|ui| {
             ui.label("Snapshot:");
-            ui.text_edit_singleline(&mut app.snapshot_name);
+            changed |= ui.text_edit_singleline(&mut app.snapshot_name).changed();
         });
-        ui.add(egui::Slider::new(&mut app.timeout_secs, 5..=300).text("Timeout (sn)"));
-        ui.checkbox(
-            &mut app.network_isolated,
-            t(
-                lang,
-                "Host-Only DNS/HTTP Sinkhole Aktif",
-                "Host-Only DNS/HTTP Sinkhole Enabled",
-            ),
-        );
-        ui.add_enabled(
-            app.ecosystem.vespdex.is_some(),
-            egui::Checkbox::new(
-                &mut app.run_vespdex,
+        changed |= ui
+            .add(egui::Slider::new(&mut app.timeout_secs, 5..=300).text("Timeout (sn)"))
+            .changed();
+        changed |= ui
+            .checkbox(
+                &mut app.network_isolated,
                 t(
                     lang,
-                    "Otomatik VespDex behavior.json üret",
-                    "Auto-generate VespDex behavior.json",
+                    "Host-Only DNS/HTTP Sinkhole Aktif",
+                    "Host-Only DNS/HTTP Sinkhole Enabled",
                 ),
-            ),
-        );
-        ui.add_enabled(
-            app.ecosystem.banshee.is_some(),
-            egui::Checkbox::new(
-                &mut app.run_banshee,
-                t(
-                    lang,
-                    "Banshee ile ağ IOC çıkar",
-                    "Extract network IOCs with Banshee",
+            )
+            .changed();
+        changed |= ui
+            .add_enabled(
+                app.ecosystem.vespdex.is_some(),
+                egui::Checkbox::new(
+                    &mut app.run_vespdex,
+                    t(
+                        lang,
+                        "Otomatik VespDex behavior.json üret",
+                        "Auto-generate VespDex behavior.json",
+                    ),
                 ),
-            ),
-        );
-        ui.add_enabled(
-            app.ecosystem.asphdex_cli.is_some(),
-            egui::Checkbox::new(
-                &mut app.run_asphdex_static,
-                t(
-                    lang,
-                    "AsphDex statik korelasyon çalıştır",
-                    "Run AsphDex static correlation",
+            )
+            .changed();
+        changed |= ui
+            .add_enabled(
+                app.ecosystem.banshee.is_some(),
+                egui::Checkbox::new(
+                    &mut app.run_banshee,
+                    t(
+                        lang,
+                        "Banshee ile ağ IOC çıkar",
+                        "Extract network IOCs with Banshee",
+                    ),
                 ),
-            ),
-        );
+            )
+            .changed();
+        changed |= ui
+            .add_enabled(
+                app.ecosystem.asphdex_cli.is_some(),
+                egui::Checkbox::new(
+                    &mut app.run_asphdex_static,
+                    t(
+                        lang,
+                        "AsphDex statik korelasyon çalıştır",
+                        "Run AsphDex static correlation",
+                    ),
+                ),
+            )
+            .changed();
         ui.horizontal(|ui| {
             ui.label(t(lang, "Çıktı Klasörü:", "Output Folder:"));
             ui.monospace(app.output_dir.display().to_string());
@@ -392,8 +408,12 @@ pub fn render_settings(app: &mut KineDexApp, ui: &mut egui::Ui) {
             {
                 app.output_dir = dir;
                 app.history = scan_run_history(&app.output_dir);
+                changed = true;
             }
         });
+        if changed {
+            app.save_config();
+        }
     });
 
     ui.add_space(8.0);

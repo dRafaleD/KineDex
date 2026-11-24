@@ -451,7 +451,7 @@ pub fn analyze_telemetry(
     }
 }
 
-/// Render a self-contained single-file HTML report (all dynamic text HTML-escaped).
+/// Render a self-contained AsphDex-themed single-file HTML report (all dynamic text HTML-escaped).
 pub fn render_html_report(report: &AnalysisReport, events: &[TelemetryEvent]) -> String {
     let mut findings_html = String::new();
     if report.findings.is_empty() {
@@ -463,9 +463,15 @@ pub fn render_html_report(report: &AnalysisReport, events: &[TelemetryEvent]) ->
                 .iter()
                 .map(|e| format!("<li><code>{}</code></li>", escape_html(e)))
                 .collect();
+            let sev_cls = match f.severity {
+                Severity::Critical | Severity::High => "sev-high",
+                Severity::Medium => "sev-med",
+                _ => "sev-low",
+            };
             findings_html.push_str(&format!(
-                "<div class='card'><strong>[{}] {}</strong> <span class='tag'>{}</span><ul>{}</ul></div>",
+                "<div class='card'><div class='row'><span class='badge {sev_cls}'>{} · {}</span><strong>{}</strong><span class='tag'>{}</span></div><ul>{}</ul></div>",
                 escape_html(f.severity.label()),
+                escape_html(&f.rule_id),
                 escape_html(&f.title),
                 escape_html(&f.mitre_technique),
                 ev_list
@@ -473,12 +479,57 @@ pub fn render_html_report(report: &AnalysisReport, events: &[TelemetryEvent]) ->
         }
     }
 
+    let mut proc_items = String::new();
+    for ev in events.iter().filter(|e| e.kind == EventKind::ProcessStart) {
+        let indent = if ev.parent_process_guid.is_some() {
+            "└─ "
+        } else {
+            "● "
+        };
+        let guid = ev.process_guid.as_deref().unwrap_or("-");
+        proc_items.push_str(&format!(
+            "<li><code>{indent}{}</code> <span class='muted'>[{}]</span></li>",
+            escape_html(&ev.detail),
+            escape_html(guid)
+        ));
+    }
+    if proc_items.is_empty() {
+        proc_items.push_str("<li class='muted'>Process olayı kaydedilmedi.</li>");
+    }
+
+    let mut ioc_sections = String::new();
+    for (title, items) in [
+        ("Domain / DNS", &report.iocs.domains),
+        ("Ağ Bağlantıları", &report.iocs.network_endpoints),
+        ("Bırakılan Dosyalar", &report.iocs.dropped_files),
+        ("Registry Anahtarları", &report.iocs.registry_keys),
+    ] {
+        let joined = items.join("\n");
+        let list_html = if items.is_empty() {
+            "<li class='muted'>(yok)</li>".to_string()
+        } else {
+            items
+                .iter()
+                .map(|x| format!("<li><code>{}</code></li>", escape_html(x)))
+                .collect()
+        };
+        ioc_sections.push_str(&format!(
+            "<div class='card'><div class='row'><strong>{} ({})</strong><button class='btn' onclick='copyText(this)' data-copy='{}'>Kopyala</button></div><ul>{}</ul></div>",
+            escape_html(title),
+            items.len(),
+            escape_html(&joined),
+            list_html
+        ));
+    }
+
     let mut rows_html = String::new();
     for ev in events {
+        let kind_str = ev.kind.as_str();
         rows_html.push_str(&format!(
-            "<tr><td><code>{}</code></td><td><span class='tag'>{}</span></td><td><code>{}</code></td></tr>\n",
+            "<tr data-kind='{}'><td><code>{}</code></td><td><span class='tag'>{}</span></td><td><code>{}</code></td></tr>\n",
+            escape_html(kind_str),
             escape_html(&ev.timestamp),
-            escape_html(ev.kind.as_str()),
+            escape_html(kind_str),
             escape_html(&ev.detail)
         ));
     }
@@ -495,51 +546,103 @@ pub fn render_html_report(report: &AnalysisReport, events: &[TelemetryEvent]) ->
         None => "N/A".to_string(),
     };
 
+    // SVG semicircle arc length = PI * 80 = 251.3
+    let dash = ((report.risk_score.min(100) as f64) / 100.0) * 251.3;
+
     format!(
-        r#"<!doctype html>
+        r##"<!doctype html>
 <html lang="tr">
 <head>
 <meta charset="utf-8">
 <title>KineDex Raporu — {case_id}</title>
 <style>
-  body {{ font-family: system-ui, -apple-system, sans-serif; background:#0d1117; color:#e6edf3; margin:24px; }}
-  h1, h2 {{ color:#4ade80; }}
-  .card {{ background:#161b22; border:1px solid #30363d; border-radius:8px; padding:12px 16px; margin-bottom:12px; }}
-  .tag {{ background:#1f6feb33; color:#79c0ff; padding:2px 8px; border-radius:4px; font-size:12px; }}
-  .muted {{ color:#8b949e; }}
+  :root {{ --bg:#050806; --surface:#09100c; --line:#1b3324; --green:#28ff73; --text:#e5f4e9; --muted:#82998a; --red:#ff4867; --warn:#d9ff55; --info:#69b7ff; }}
+  body {{ font-family: system-ui, 'Segoe UI', sans-serif; background:var(--bg); color:var(--text); margin:24px auto; max-width:1160px; padding:0 16px; }}
+  h1, h2 {{ color:var(--green); font-weight:700; letter-spacing:0.02em; }}
+  .grid {{ display:grid; grid-template-columns:260px 1fr; gap:14px; margin-bottom:16px; }}
+  .card {{ background:var(--surface); border:1px solid var(--line); border-radius:3px; padding:14px 16px; margin-bottom:12px; }}
+  .row {{ display:flex; align-items:center; gap:10px; flex-wrap:wrap; }}
+  .badge {{ font-family:monospace; font-size:11px; padding:2px 8px; border-radius:2px; border:1px solid currentColor; }}
+  .sev-high {{ color:var(--red); }} .sev-med {{ color:var(--warn); }} .sev-low {{ color:var(--info); }}
+  .tag {{ background:#0d1611; border:1px solid var(--line); color:var(--info); padding:2px 8px; border-radius:2px; font-family:monospace; font-size:11px; }}
+  .muted {{ color:var(--muted); }}
+  .btn {{ margin-left:auto; background:#0d1611; color:var(--green); border:1px solid #2e6b40; padding:4px 10px; border-radius:2px; cursor:pointer; font-family:monospace; font-size:11px; }}
+  .btn.active, .btn:hover {{ background:#1b3324; }}
   table {{ width:100%; border-collapse:collapse; margin-top:8px; }}
-  th, td {{ border-bottom:1px solid #21262d; padding:8px; text-align:left; font-size:13px; }}
-  code {{ color:#a5d6ff; word-break:break-all; }}
+  th, td {{ border-bottom:1px solid var(--line); padding:8px; text-align:left; font-size:12.5px; }}
+  code {{ font-family:Consolas, monospace; color:#9effbb; word-break:break-all; }}
+  ul {{ margin:8px 0 0 18px; padding:0; }}
 </style>
 </head>
 <body>
-  <h1>KineDex Dinamik Analiz Raporu</h1>
-  <div class="card">
-    <div><strong>Case ID:</strong> <code>{case_id}</code></div>
-    <div><strong>SHA-256:</strong> <code>{sha256}</code> ({size} bayt)</div>
-    <div><strong>Statik PE:</strong> {pe_summary}</div>
-    <div><strong>Risk Skoru:</strong> {score}/100 — <strong>{verdict}</strong></div>
+  <h1>Kine<span style="color:#e5f4e9">Dex</span> Dinamik Analiz Raporu</h1>
+  <div class="grid">
+    <div class="card" style="text-align:center">
+      <svg viewBox="0 0 200 120" width="210">
+        <defs><linearGradient id="g" x1="0%" x2="100%"><stop offset="0%" stop-color="#24ff72"/><stop offset="55%" stop-color="#d7ff42"/><stop offset="100%" stop-color="#ff3d5e"/></linearGradient></defs>
+        <path d="M20 100 A80 80 0 0 1 180 100" fill="none" stroke="#17231c" stroke-width="12" stroke-linecap="round"/>
+        <path d="M20 100 A80 80 0 0 1 180 100" fill="none" stroke="url(#g)" stroke-width="12" stroke-linecap="round" stroke-dasharray="{dash:.1} 251.3"/>
+        <text x="100" y="84" text-anchor="middle" fill="#e5f4e9" font-family="monospace" font-size="28" font-weight="bold">{score}</text>
+        <text x="100" y="106" text-anchor="middle" fill="#82998a" font-size="11">/ 100</text>
+      </svg>
+      <div><strong>{verdict}</strong></div>
+    </div>
+    <div class="card">
+      <div><strong>Case ID:</strong> <code>{case_id}</code></div>
+      <div><strong>SHA-256:</strong> <code>{sha256}</code> ({size} bayt)</div>
+      <div><strong>Statik PE:</strong> {pe_summary}</div>
+      <div><strong>Toplam Olay:</strong> {total_events} · <strong>Bulgu:</strong> {finding_count}</div>
+    </div>
   </div>
   <h2>Bulgular ve MITRE ATT&amp;CK ({finding_count})</h2>
   {findings_html}
+  <h2>Process Ağacı</h2>
+  <div class="card"><ul>{proc_items}</ul></div>
+  <h2>IOC Özeti</h2>
+  {ioc_sections}
   <h2>Telemetri Zaman Çizelgesi ({total_events})</h2>
+  <div class="row" style="margin-bottom:8px">
+    <button class="btn active" onclick="filterKind('all', this)">Tümü</button>
+    <button class="btn" onclick="filterKind('process-start', this)">process-start</button>
+    <button class="btn" onclick="filterKind('file-write', this)">file-write</button>
+    <button class="btn" onclick="filterKind('registry-write', this)">registry-write</button>
+    <button class="btn" onclick="filterKind('network-connection', this)">network-connection</button>
+    <button class="btn" onclick="filterKind('dns-query', this)">dns-query</button>
+  </div>
   <table>
     <thead><tr><th>Zaman</th><th>Tür</th><th>Detay</th></tr></thead>
     <tbody>
       {rows_html}
     </tbody>
   </table>
+<script>
+function filterKind(kind, btn) {{
+  document.querySelectorAll('tbody tr').forEach(r => {{
+    r.style.display = (kind === 'all' || r.dataset.kind === kind) ? '' : 'none';
+  }});
+  btn.parentElement.querySelectorAll('.btn').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
+}}
+function copyText(btn) {{
+  if (navigator.clipboard) navigator.clipboard.writeText(btn.dataset.copy || '');
+  btn.textContent = 'Kopyalandı';
+  setTimeout(() => btn.textContent = 'Kopyala', 1500);
+}}
+</script>
 </body>
 </html>
-"#,
+"##,
         case_id = escape_html(&report.case_id),
         sha256 = escape_html(&report.sample_sha256),
         size = report.sample_size_bytes,
         pe_summary = pe_summary,
+        dash = dash,
         score = report.risk_score,
         verdict = escape_html(&report.verdict),
         finding_count = report.findings.len(),
         findings_html = findings_html,
+        proc_items = proc_items,
+        ioc_sections = ioc_sections,
         total_events = events.len(),
         rows_html = rows_html,
     )

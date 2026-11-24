@@ -17,6 +17,7 @@ kinedex-orchestrator = { workspace = true }
 kinedex-protocol = { workspace = true }
 kinedex-vm = { workspace = true }
 rfd = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true }

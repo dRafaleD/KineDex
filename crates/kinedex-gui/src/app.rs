@@ -1,3 +1,4 @@
+use crate::config::AppConfig;
 use crate::i18n::{Lang, t};
 use crate::panels;
 use crate::theme::{Palette, Theme};
@@ -18,6 +19,7 @@ use kinedex_orchestrator::{
 };
 use kinedex_protocol::{EventKind, ExecutionPolicy, TelemetryEvent, TelemetrySource};
 use kinedex_vm::{VmBackendKind, VmConfig, VmHealth, probe_hypervisors};
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -123,6 +125,7 @@ pub struct KineDexApp {
     hypervisor_rx: Option<tokio::sync::oneshot::Receiver<(Vec<VmHealth>, EcosystemTools)>>,
     pub hypervisors: Vec<VmHealth>,
     pub history: Vec<HistoryEntry>,
+    pub sample_queue: VecDeque<PathBuf>,
 }
 
 impl KineDexApp {
@@ -143,11 +146,11 @@ impl KineDexApp {
             let _ = hv_tx.send((probed, tools));
             ctx_clone.request_repaint();
         });
-        let output_dir = default_output_dir();
-        let history = scan_run_history(&output_dir);
+        let cfg = AppConfig::load();
+        let history = scan_run_history(&cfg.output_dir);
         Self {
             runtime,
-            lang: Lang::Tr,
+            lang: cfg.lang,
             theme,
             palette: theme.palette(),
             mask_tex,
@@ -162,16 +165,16 @@ impl KineDexApp {
             static_indicators: None,
             string_filter: String::new(),
             _demo_tempfile: None,
-            backend: VmBackendKind::DryRun,
-            vm_name: "kinedex-win11-sandbox".to_string(),
-            snapshot_name: "clean-base".to_string(),
-            timeout_secs: 30,
-            network_isolated: true,
-            run_vespdex: true,
-            run_banshee: true,
-            run_asphdex_static: true,
+            backend: cfg.backend,
+            vm_name: cfg.vm_name,
+            snapshot_name: cfg.snapshot_name,
+            timeout_secs: cfg.timeout_secs,
+            network_isolated: cfg.network_isolated,
+            run_vespdex: cfg.run_vespdex,
+            run_banshee: cfg.run_banshee,
+            run_asphdex_static: cfg.run_asphdex_static,
             ecosystem: EcosystemTools::default(),
-            output_dir,
+            output_dir: cfg.output_dir,
             running: false,
             started_at: None,
             stage: None,
@@ -189,6 +192,37 @@ impl KineDexApp {
             hypervisor_rx: Some(hv_rx),
             hypervisors: Vec::new(),
             history,
+            sample_queue: VecDeque::new(),
+        }
+    }
+
+    pub fn save_config(&self) {
+        AppConfig {
+            lang: self.lang,
+            backend: self.backend,
+            vm_name: self.vm_name.clone(),
+            snapshot_name: self.snapshot_name.clone(),
+            timeout_secs: self.timeout_secs,
+            network_isolated: self.network_isolated,
+            run_vespdex: self.run_vespdex,
+            run_banshee: self.run_banshee,
+            run_asphdex_static: self.run_asphdex_static,
+            output_dir: self.output_dir.clone(),
+        }
+        .save();
+    }
+
+    pub fn enqueue_files(&mut self, paths: Vec<PathBuf>, ctx: &egui::Context) {
+        for p in paths {
+            self.sample_queue.push_back(p);
+        }
+        if !self.running
+            && let Some(next) = self.sample_queue.pop_front()
+        {
+            self.set_sample(next);
+            if self.last_error.is_none() {
+                self.start_analysis(ctx);
+            }
         }
     }
 
@@ -477,6 +511,7 @@ impl KineDexApp {
             return;
         };
         let mut received_any = false;
+        let mut advance_queue = false;
         loop {
             match rx.try_recv() {
                 Ok(ev) => {
@@ -505,10 +540,13 @@ impl KineDexApp {
                             self.cancel_handle = None;
                             self.active_panel = NavPanel::Dashboard;
                             self.history = scan_run_history(&self.output_dir);
+                            advance_queue = true;
                         }
                         OrchestratorEvent::Cancelled => {
                             self.running = false;
                             self.cancel_handle = None;
+                            self.sample_queue.clear();
+                            advance_queue = false;
                             self.status_toast = Some(
                                 t(
                                     self.lang,
@@ -522,6 +560,7 @@ impl KineDexApp {
                             self.last_error = Some(err);
                             self.running = false;
                             self.cancel_handle = None;
+                            advance_queue = true;
                         }
                     }
                 }
@@ -532,6 +571,15 @@ impl KineDexApp {
                     self.cancel_handle = None;
                     break;
                 }
+            }
+        }
+        if advance_queue
+            && !self.running
+            && let Some(next) = self.sample_queue.pop_front()
+        {
+            self.set_sample(next);
+            if self.last_error.is_none() {
+                self.start_analysis(ctx);
             }
         }
         if received_any || self.running {
@@ -621,9 +669,11 @@ impl eframe::App for KineDexApp {
                         );
                         if ui.selectable_label(self.lang == Lang::En, "EN").clicked() {
                             self.lang = Lang::En;
+                            self.save_config();
                         }
                         if ui.selectable_label(self.lang == Lang::Tr, "TR").clicked() {
                             self.lang = Lang::Tr;
+                            self.save_config();
                         }
                         if ui.button(t(lang, "Rehber (F1)", "Guide (F1)")).clicked() {
                             self.show_guide = !self.show_guide;
@@ -1031,22 +1081,6 @@ fn csv_escape(val: &str) -> String {
     } else {
         val.to_string()
     }
-}
-
-fn default_output_dir() -> PathBuf {
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        let dir_str = dir.to_string_lossy().to_ascii_lowercase();
-        if !dir_str.contains("\\windows\\") {
-            return dir.join("runs");
-        }
-    }
-    #[cfg(windows)]
-    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        return PathBuf::from(local).join("KineDex").join("runs");
-    }
-    PathBuf::from("./runs")
 }
 
 pub fn open_with_os(path: &Path) {

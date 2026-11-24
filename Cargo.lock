@@ -1312,6 +1312,7 @@ dependencies = [
  "kinedex-protocol",
  "kinedex-vm",
  "rfd",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",

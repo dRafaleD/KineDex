@@ -32,6 +32,11 @@ pub fn render(app: &mut KineDexApp, ui: &mut egui::Ui) {
             {
                 return false;
             }
+            if let Some(origin) = app.filter_origin
+                && ev.origin != origin
+            {
+                return false;
+            }
             if let Some(pguid) = &app.filter_process_guid
                 && ev.process_guid.as_deref() != Some(pguid.as_str())
             {
@@ -96,6 +101,39 @@ pub fn render(app: &mut KineDexApp, ui: &mut egui::Ui) {
                     app.export_visible_csv();
                 }
             });
+        });
+
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(t(lang, "Kaynak:", "Origin:"));
+            if ui
+                .selectable_label(app.filter_origin.is_none(), t(lang, "Tümü", "All"))
+                .clicked()
+            {
+                app.filter_origin = None;
+            }
+            for src in [
+                TelemetrySource::GuestEtw,
+                TelemetrySource::GuestHook,
+                TelemetrySource::GuestAgent,
+                TelemetrySource::HostNetworkSink,
+                TelemetrySource::Simulator,
+            ] {
+                let (lbl, col) = origin_badge(src, pal);
+                if ui
+                    .selectable_label(
+                        app.filter_origin == Some(src),
+                        egui::RichText::new(lbl).monospace().color(col),
+                    )
+                    .clicked()
+                {
+                    app.filter_origin = if app.filter_origin == Some(src) {
+                        None
+                    } else {
+                        Some(src)
+                    };
+                }
+            }
         });
 
         if let Some(pguid) = app.filter_process_guid.clone() {

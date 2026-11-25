@@ -2,7 +2,9 @@ use crate::app::{KineDexApp, NavPanel, open_with_os, severity_color};
 use crate::i18n::{t, verdict_label};
 use crate::widgets::{card_frame, draw_threat_gauge, pill_badge};
 use eframe::egui;
-use kinedex_analyzer::{render_attack_navigator_layer, render_defanged_iocs, render_stix_bundle};
+use kinedex_analyzer::{
+    render_attack_navigator_layer, render_defanged_iocs, render_iocs_json, render_stix_bundle,
+};
 use std::collections::BTreeSet;
 
 pub fn render(app: &mut KineDexApp, ui: &mut egui::Ui) {
@@ -67,6 +69,13 @@ pub fn render(app: &mut KineDexApp, ui: &mut egui::Ui) {
                 "{}: {}",
                 t(lang, "Registry Yazımı", "Registry Writes"),
                 outcome.report.iocs.registry_keys.len()
+            ));
+            ui.label(format!(
+                "{}: {} | {}: {}",
+                t(lang, "Çözülen Base64", "Decoded B64"),
+                outcome.report.decoded_commands.len(),
+                t(lang, "Karantina", "Quarantined"),
+                outcome.quarantined_artifacts.len()
             ));
             ui.add_space(10.0);
             ui.horizontal_wrapped(|ui| {
@@ -138,6 +147,25 @@ pub fn render(app: &mut KineDexApp, ui: &mut egui::Ui) {
                                     "Saved ATT&CK Navigator layer"
                                 ),
                                 nav_path.display()
+                            ));
+                        }
+                        Err(err) => {
+                            app.last_error = Some(err.to_string());
+                        }
+                    }
+                }
+                if ui.button("IOC JSON").clicked() {
+                    let run_dir = outcome.html_report_path.parent().map_or_else(
+                        || app.output_dir.join(&outcome.case_id),
+                        std::path::Path::to_path_buf,
+                    );
+                    let iocs_path = run_dir.join("iocs.json");
+                    match std::fs::write(&iocs_path, render_iocs_json(&outcome.report)) {
+                        Ok(()) => {
+                            app.status_toast = Some(format!(
+                                "{}: {}",
+                                t(lang, "IOC JSON kaydedildi", "Saved IOC JSON"),
+                                iocs_path.display()
                             ));
                         }
                         Err(err) => {

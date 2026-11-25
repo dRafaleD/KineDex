@@ -2,8 +2,8 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use kinedex_analyzer::{
     AnalysisReport, Severity, render_attack_navigator_layer, render_defanged_iocs,
-    render_markdown_summary, render_misp_event, render_sigma_rule, render_stix_bundle,
-    render_yara_rule,
+    render_iocs_json, render_markdown_summary, render_misp_event, render_sigma_rule,
+    render_stix_bundle, render_yara_rule,
     rules::{RuleDefinition, load_rules},
 };
 use kinedex_ecosystem::{VespDexCaptureV1, discover_ecosystem_tools, validate_vespdex_capture};
@@ -149,6 +149,7 @@ enum ExportFormat {
     Sigma,
     Navigator,
     Misp,
+    Iocs,
 }
 
 #[tokio::main]
@@ -380,6 +381,7 @@ async fn main() -> Result<()> {
                     ("attack-layer.json", render_attack_navigator_layer(&report))
                 }
                 ExportFormat::Misp => ("misp-event.json", render_misp_event(&report)),
+                ExportFormat::Iocs => ("iocs.json", render_iocs_json(&report)),
             };
             let out_path = out.unwrap_or_else(|| target_dir.join(default_name));
             std::fs::write(&out_path, rendered)
@@ -480,6 +482,8 @@ async fn main() -> Result<()> {
                     "riskScore": outcome.report.risk_score,
                     "verdict": outcome.report.verdict,
                     "findingCount": outcome.report.findings.len(),
+                    "tags": outcome.report.tags,
+                    "killChainStages": outcome.report.kill_chain.len(),
                     "eventCount": outcome.event_count,
                     "importHash": outcome.report.static_pe.as_ref().and_then(|p| p.import_hash.as_deref()),
                     "htmlReport": outcome.html_report_path,

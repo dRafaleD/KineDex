@@ -125,6 +125,7 @@ pub struct KineDexApp {
 
     pub filter_text: String,
     pub filter_kind: Option<EventKind>,
+    pub filter_origin: Option<TelemetrySource>,
     pub filter_process_guid: Option<String>,
 
     cancel_handle: Option<CancellationHandle>,
@@ -215,6 +216,7 @@ impl KineDexApp {
             status_toast: None,
             filter_text: String::new(),
             filter_kind: None,
+            filter_origin: None,
             filter_process_guid: None,
             cancel_handle: None,
             rx: None,
@@ -384,6 +386,7 @@ impl KineDexApp {
         self.events.clear();
         self.screenshot_textures.clear();
         self.selected_event = None;
+        self.filter_origin = None;
         self.filter_process_guid = None;
         self.outcome = None;
         self.analyst_notes.clear();
@@ -492,6 +495,7 @@ impl KineDexApp {
             })
             .collect();
         self.selected_event = None;
+        self.filter_origin = None;
         self.filter_process_guid = None;
         self.sample_sha256 = Some(report.sample_sha256.clone());
         self.sample_size = Some(report.sample_size_bytes);
@@ -575,6 +579,11 @@ impl KineDexApp {
         for ev in &self.events {
             if let Some(kind) = self.filter_kind
                 && ev.kind != kind
+            {
+                continue;
+            }
+            if let Some(origin) = self.filter_origin
+                && ev.origin != origin
             {
                 continue;
             }

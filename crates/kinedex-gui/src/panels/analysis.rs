@@ -4,8 +4,8 @@ use crate::widgets::{card_frame, pill_badge};
 use eframe::egui;
 use kinedex_analyzer::{
     Severity, defang_indicator, format_pe_timestamp, render_attack_navigator_layer,
-    render_defanged_iocs, render_markdown_summary, render_misp_event, render_sigma_rule,
-    render_stix_bundle, render_yara_rule,
+    render_defanged_iocs, render_iocs_json, render_markdown_summary, render_misp_event,
+    render_sigma_rule, render_stix_bundle, render_yara_rule,
 };
 use std::collections::BTreeMap;
 
@@ -409,6 +409,26 @@ pub fn render_iocs(app: &mut KineDexApp, ui: &mut egui::Ui) {
                     }
                 }
             }
+            if ui
+                .button(t(lang, "IOC JSON Kaydet", "Save IOC JSON"))
+                .clicked()
+                && let Some(path) = rfd::FileDialog::new()
+                    .set_file_name("iocs.json")
+                    .save_file()
+            {
+                match std::fs::write(&path, render_iocs_json(&report)) {
+                    Ok(()) => {
+                        app.status_toast = Some(format!(
+                            "{}: {}",
+                            t(lang, "IOC JSON kaydedildi", "IOC JSON saved"),
+                            path.display()
+                        ));
+                    }
+                    Err(err) => {
+                        app.last_error = Some(format!("IOC JSON error: {err}"));
+                    }
+                }
+            }
         });
     });
     ui.add_space(6.0);
@@ -562,6 +582,9 @@ pub fn render_pe_and_strings(app: &mut KineDexApp, ui: &mut egui::Ui) {
                             "Present (Data Directory [9])"
                         )
                     ));
+                }
+                if pe.is_dotnet {
+                    ui.monospace("Runtime   : .NET CLR Managed Assembly");
                 }
             }
             if pe.high_entropy_packed_hint {

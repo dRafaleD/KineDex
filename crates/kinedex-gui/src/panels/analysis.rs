@@ -46,7 +46,11 @@ fn mitre_tactic(tech: &str) -> &'static str {
 pub fn render_findings(app: &mut KineDexApp, ui: &mut egui::Ui) {
     let pal = app.palette;
     let lang = app.lang;
-    let Some(findings) = app.outcome.as_ref().map(|o| o.report.findings.clone()) else {
+    let Some((findings, decoded_commands)) = app
+        .outcome
+        .as_ref()
+        .map(|o| (o.report.findings.clone(), o.report.decoded_commands.clone()))
+    else {
         card_frame(pal).show(ui, |ui| {
             ui.label(
                 egui::RichText::new(t(
@@ -59,6 +63,51 @@ pub fn render_findings(app: &mut KineDexApp, ui: &mut egui::Ui) {
         });
         return;
     };
+
+    if !decoded_commands.is_empty() {
+        card_frame(pal).show(ui, |ui| {
+            ui.strong(format!(
+                "{} ({})",
+                t(
+                    lang,
+                    "Çözülen Komutlar (Base64 / PowerShell)",
+                    "Decoded Commands (Base64 / PowerShell)"
+                ),
+                decoded_commands.len()
+            ));
+            ui.add_space(6.0);
+            for dec in &decoded_commands {
+                ui.horizontal_wrapped(|ui| {
+                    pill_badge(ui, &dec.source, pal.warn, pal.line_hot, pal.active);
+                    ui.label(
+                        egui::RichText::new(&dec.encoded_preview)
+                            .monospace()
+                            .size(11.0)
+                            .color(pal.muted),
+                    );
+                    if ui.small_button(t(lang, "Kopyala", "Copy")).clicked() {
+                        ui.ctx().copy_text(dec.decoded_text.clone());
+                        app.status_toast = Some(
+                            t(
+                                lang,
+                                "Çözülen komut panoya kopyalandı.",
+                                "Decoded command copied to clipboard.",
+                            )
+                            .to_string(),
+                        );
+                    }
+                });
+                ui.label(
+                    egui::RichText::new(&dec.decoded_text)
+                        .monospace()
+                        .size(12.0)
+                        .color(pal.accent_soft),
+                );
+                ui.add_space(4.0);
+            }
+        });
+        ui.add_space(6.0);
+    }
 
     if findings.is_empty() {
         card_frame(pal).show(ui, |ui| {
@@ -470,6 +519,36 @@ pub fn render_pe_and_strings(app: &mut KineDexApp, ui: &mut egui::Ui) {
                     ),
                 );
             }
+            if pe.has_tls_callbacks {
+                ui.colored_label(
+                    pal.warn,
+                    t(
+                        lang,
+                        "Uyarı: PE TLS Callback dizisi tespit edildi (EntryPoint öncesi yürütme riski).",
+                        "Warning: PE TLS Callbacks detected (pre-EntryPoint execution risk).",
+                    ),
+                );
+            }
+            if !pe.packer_sections.is_empty() {
+                ui.colored_label(
+                    pal.warn,
+                    format!(
+                        "{}: {}",
+                        t(
+                            lang,
+                            "Bilinen Packer Section İsimleri",
+                            "Known Packer Sections"
+                        ),
+                        pe.packer_sections.join(", ")
+                    ),
+                );
+            }
+            if let Some(hint) = &pe.timestomp_hint {
+                ui.colored_label(
+                    pal.warn,
+                    format!("{}: {hint}", t(lang, "Timestomp Şüphesi", "Timestomp Anomaly")),
+                );
+            }
         });
         if !pe.rich_entries.is_empty() {
             ui.add_space(8.0);
@@ -617,6 +696,45 @@ pub fn render_pe_and_strings(app: &mut KineDexApp, ui: &mut egui::Ui) {
                 ui.monospace(format!("URL: {url}"));
             }
         });
+
+        if !ind.decoded_payloads.is_empty() {
+            ui.add_space(8.0);
+            card_frame(pal).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.strong(format!(
+                        "{} ({})",
+                        t(
+                            lang,
+                            "Çözülen Statik Base64 Yükleri",
+                            "Decoded Static Base64 Payloads"
+                        ),
+                        ind.decoded_payloads.len()
+                    ));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button(t(lang, "Kopyala", "Copy")).clicked() {
+                            ui.ctx().copy_text(ind.decoded_payloads.join("\n"));
+                            app.status_toast = Some(
+                                t(
+                                    lang,
+                                    "Statik çözülmüş Base64 yükleri panoya kopyalandı.",
+                                    "Static decoded Base64 payloads copied to clipboard.",
+                                )
+                                .to_string(),
+                            );
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                for decoded in &ind.decoded_payloads {
+                    ui.label(
+                        egui::RichText::new(format!("• {decoded}"))
+                            .monospace()
+                            .size(11.5)
+                            .color(pal.accent_soft),
+                    );
+                }
+            });
+        }
 
         ui.add_space(8.0);
         card_frame(pal).show(ui, |ui| {

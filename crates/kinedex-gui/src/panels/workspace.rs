@@ -244,6 +244,120 @@ pub fn render_reports(app: &mut KineDexApp, ui: &mut egui::Ui) {
         });
     }
 
+    if !outcome.quarantined_artifacts.is_empty() {
+        let artifacts_dir = outcome
+            .capture_path
+            .parent()
+            .unwrap_or(&app.output_dir)
+            .join("artifacts");
+        ui.add_space(8.0);
+        card_frame(pal).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.strong(format!(
+                    "{} ({})",
+                    t(
+                        lang,
+                        "Karantinaya Alınan Bırakılan Dosyalar",
+                        "Quarantined Dropped Artifacts"
+                    ),
+                    outcome.quarantined_artifacts.len()
+                ));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .small_button(t(lang, "Karantina Klasörünü Aç", "Open Quarantine Folder"))
+                        .clicked()
+                    {
+                        open_with_os(&artifacts_dir);
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            for art in &outcome.quarantined_artifacts {
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong(&art.file_name);
+                    ui.label(
+                        egui::RichText::new(format!("({} B)", art.size_bytes))
+                            .monospace()
+                            .color(pal.muted),
+                    );
+                    if ui
+                        .small_button(t(lang, "SHA-256 Kopyala", "Copy SHA-256"))
+                        .clicked()
+                    {
+                        ui.ctx().copy_text(art.sha256.clone());
+                        app.status_toast = Some(
+                            t(
+                                lang,
+                                "Artifact SHA-256 özeti panoya kopyalandı.",
+                                "Artifact SHA-256 copied to clipboard.",
+                            )
+                            .to_string(),
+                        );
+                    }
+                });
+                ui.label(
+                    egui::RichText::new(format!("  Guest Path : {}", art.guest_path))
+                        .monospace()
+                        .size(11.0)
+                        .color(pal.muted),
+                );
+                ui.monospace(format!("  SHA-256    : {}", art.sha256));
+                ui.label(
+                    egui::RichText::new(format!("  Quarantine : {}", art.quarantine_rel_path))
+                        .monospace()
+                        .size(11.0)
+                        .color(pal.accent_soft),
+                );
+                ui.add_space(4.0);
+            }
+        });
+    }
+
+    let notes_run_dir = outcome
+        .capture_path
+        .parent()
+        .unwrap_or(&app.output_dir)
+        .to_path_buf();
+    let notes_path = notes_run_dir.join("analyst-notes.md");
+    ui.add_space(8.0);
+    card_frame(pal).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.strong(t(lang, "Analist Notları", "Analyst Notes"));
+            ui.label(
+                egui::RichText::new(format!("({})", notes_path.display()))
+                    .monospace()
+                    .size(11.0)
+                    .color(pal.muted),
+            );
+        });
+        ui.add_space(4.0);
+        ui.add(
+            egui::TextEdit::multiline(&mut app.analyst_notes)
+                .desired_rows(4)
+                .desired_width(f32::INFINITY)
+                .hint_text(t(
+                    lang,
+                    "Bu vaka için inceleme notlarınızı yazın (Markdown)...",
+                    "Write case investigation notes (Markdown)...",
+                )),
+        );
+        ui.add_space(6.0);
+        if ui.button(t(lang, "Notu Kaydet", "Save Note")).clicked() {
+            match std::fs::write(&notes_path, &app.analyst_notes) {
+                Ok(()) => {
+                    app.status_toast = Some(format!(
+                        "{}: {}",
+                        t(lang, "Analist notu kaydedildi", "Analyst note saved"),
+                        notes_path.display()
+                    ));
+                }
+                Err(err) => {
+                    app.last_error = Some(format!("Analyst notes error: {err}"));
+                }
+            }
+        }
+    });
+
     ui.add_space(8.0);
     card_frame(pal).show(ui, |ui| {
         ui.strong(t(

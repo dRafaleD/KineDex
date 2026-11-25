@@ -146,6 +146,7 @@ pub struct KineDexApp {
     pub new_rule_kind: EventKind,
     pub new_rule_all: String,
     pub new_rule_any: String,
+    pub analyst_notes: String,
 }
 
 impl KineDexApp {
@@ -234,6 +235,7 @@ impl KineDexApp {
             new_rule_kind: EventKind::ProcessStart,
             new_rule_all: String::new(),
             new_rule_any: String::new(),
+            analyst_notes: String::new(),
         }
     }
 
@@ -379,6 +381,7 @@ impl KineDexApp {
         self.selected_event = None;
         self.filter_process_guid = None;
         self.outcome = None;
+        self.analyst_notes.clear();
         self.last_error = None;
         self.status_toast = None;
         self.agent_info = None;
@@ -517,6 +520,8 @@ impl KineDexApp {
         self.lightbox_screenshot_idx = None;
         self.findings_severity_filter = None;
         self.findings_tactic_filter = None;
+        self.analyst_notes =
+            std::fs::read_to_string(run_dir.join("analyst-notes.md")).unwrap_or_default();
         self.outcome = Some(AnalysisOutcome {
             case_id: report.case_id.clone(),
             sample_sha256: report.sample_sha256.clone(),
@@ -642,6 +647,13 @@ impl KineDexApp {
                             self.events.push(t);
                         }
                         OrchestratorEvent::Completed(outcome) => {
+                            let notes_path = outcome
+                                .html_report_path
+                                .parent()
+                                .map(|d| d.join("analyst-notes.md"));
+                            self.analyst_notes = notes_path
+                                .and_then(|p| std::fs::read_to_string(p).ok())
+                                .unwrap_or_default();
                             self.outcome = Some(*outcome);
                             self.running = false;
                             self.cancel_handle = None;

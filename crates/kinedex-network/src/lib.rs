@@ -1,7 +1,8 @@
 pub mod pcap;
 
 use kinedex_protocol::{EventKind, TelemetryEvent, TelemetrySource};
-use pcap::{PcapWriter, extract_tls_sni};
+use pcap::PcapWriter;
+pub use pcap::{HttpRequestInfo, TlsClientHelloInfo, parse_http_request, parse_tls_client_hello};
 use serde::{Deserialize, Serialize};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
@@ -148,19 +149,49 @@ pub async fn start_sinkhole(
                         if let Some(w) = &writer && n > 0 {
                             w.write_tcp_packet(peer, http_addr, slice);
                         }
-                        if let Some(sni) = extract_tls_sni(slice) {
-                            let dns_ev = TelemetryEvent::new_now(
-                                EventKind::DnsQuery,
-                                sni.clone(),
-                                TelemetrySource::HostNetworkSink,
-                            );
-                            let _ = tx.send(dns_ev).await;
+                        if let Some(tls) = parse_tls_client_hello(slice) {
+                            if let Some(sni) = &tls.sni {
+                                let dns_ev = TelemetryEvent::new_now(
+                                    EventKind::DnsQuery,
+                                    sni.clone(),
+                                    TelemetrySource::HostNetworkSink,
+                                );
+                                let _ = tx.send(dns_ev).await;
+                            }
                             let conn_ev = TelemetryEvent::new_now(
                                 EventKind::NetworkConnection,
-                                format!("tls-sni:{sni} ({peer})"),
+                                format!(
+                                    "tls-sni:{} [ver=0x{:04x} ciphers={} ja3={}] ({peer})",
+                                    tls.sni.as_deref().unwrap_or("unknown"),
+                                    tls.tls_version,
+                                    tls.cipher_count,
+                                    tls.ja3_string
+                                ),
                                 TelemetrySource::HostNetworkSink,
                             );
                             let _ = tx.send(conn_ev).await;
+                        } else if let Some(http) = parse_http_request(slice) {
+                            if let Some(host) = &http.host {
+                                let host_only = host.split(':').next().unwrap_or(host).trim();
+                                if !host_only.is_empty()
+                                    && host_only.parse::<std::net::IpAddr>().is_err()
+                                {
+                                    let dns_ev = TelemetryEvent::new_now(
+                                        EventKind::DnsQuery,
+                                        host_only.to_string(),
+                                        TelemetrySource::HostNetworkSink,
+                                    );
+                                    let _ = tx.send(dns_ev).await;
+                                }
+                            }
+                            let ua = http.user_agent.as_deref().unwrap_or("-");
+                            let host = http.host.as_deref().unwrap_or("-");
+                            let ev = TelemetryEvent::new_now(
+                                EventKind::NetworkConnection,
+                                format!("http {} {}{} [ua={ua}] ({peer})", http.method, host, http.path),
+                                TelemetrySource::HostNetworkSink,
+                            );
+                            let _ = tx.send(ev).await;
                         } else {
                             let req_line = String::from_utf8_lossy(slice)
                                 .lines()

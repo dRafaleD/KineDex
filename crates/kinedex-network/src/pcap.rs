@@ -138,8 +138,36 @@ fn build_ethernet_ipv4_tcp(src: SocketAddr, dst: SocketAddr, payload: &[u8]) -> 
     out
 }
 
-/// Safely extract the Server Name Indication (SNI) hostname from a TLS ClientHello packet.
-pub fn extract_tls_sni(buf: &[u8]) -> Option<String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TlsClientHelloInfo {
+    pub sni: Option<String>,
+    pub tls_version: u16,
+    pub cipher_count: usize,
+    pub extension_ids: Vec<u16>,
+    pub ja3_string: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpRequestInfo {
+    pub method: String,
+    pub path: String,
+    pub host: Option<String>,
+    pub user_agent: Option<String>,
+}
+
+fn is_tls_grease(val: u16) -> bool {
+    (val & 0x0f0f) == 0x0a0a
+}
+
+fn join_u16_dash(vals: &[u16]) -> String {
+    vals.iter()
+        .map(u16::to_string)
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
+/// Safely parse TLS ClientHello metadata (version, SNI, extensions, and JA3 CSV fingerprint).
+pub fn parse_tls_client_hello(buf: &[u8]) -> Option<TlsClientHelloInfo> {
     // TLS record header: ContentType=0x16 (Handshake), Version (2), Length (2)
     if buf.len() < 43 || buf[0] != 0x16 {
         return None;
@@ -151,6 +179,7 @@ pub fn extract_tls_sni(buf: &[u8]) -> Option<String> {
     if record.len() < 38 || record[0] != 0x01 {
         return None;
     }
+    let tls_version = u16::from_be_bytes([record[4], record[5]]);
     // ClientHello: Version(2) + Random(32) = offset 38
     let mut idx = 38usize;
     let sid_len = *record.get(idx)? as usize;
@@ -159,39 +188,153 @@ pub fn extract_tls_sni(buf: &[u8]) -> Option<String> {
     let cs_hi = *record.get(idx)? as usize;
     let cs_lo = *record.get(idx + 1)? as usize;
     let cs_len = (cs_hi << 8) | cs_lo;
-    idx = idx.checked_add(2 + cs_len)?;
+    let cs_start = idx + 2;
+    let cs_end = cs_start.checked_add(cs_len)?;
+    let cs_bytes = record.get(cs_start..cs_end)?;
+    let cipher_count = cs_len / 2;
+    let mut ciphers = Vec::with_capacity(cipher_count);
+    for pair in cs_bytes.as_chunks::<2>().0 {
+        let code = u16::from_be_bytes([pair[0], pair[1]]);
+        if !is_tls_grease(code) {
+            ciphers.push(code);
+        }
+    }
+    idx = cs_end;
 
     let comp_len = *record.get(idx)? as usize;
     idx = idx.checked_add(1 + comp_len)?;
 
-    let ext_hi = *record.get(idx)? as usize;
-    let ext_lo = *record.get(idx + 1)? as usize;
-    let ext_total = (ext_hi << 8) | ext_lo;
-    idx += 2;
+    let mut sni = None;
+    let mut extension_ids = Vec::new();
+    let mut curves = Vec::new();
+    let mut ec_points = Vec::new();
 
-    let ext_end = idx.checked_add(ext_total)?.min(record.len());
-    while idx + 4 <= ext_end {
-        let ext_type = u16::from_be_bytes([record[idx], record[idx + 1]]);
-        let ext_len = u16::from_be_bytes([record[idx + 2], record[idx + 3]]) as usize;
-        idx += 4;
-        if idx + ext_len > ext_end {
-            break;
-        }
-        if ext_type == 0x0000 && ext_len >= 5 {
-            // ServerNameList: list_len(2), name_type(1)==0 (host_name), name_len(2), name
+    if let (Some(&ext_hi), Some(&ext_lo)) = (record.get(idx), record.get(idx + 1)) {
+        let ext_total = ((ext_hi as usize) << 8) | (ext_lo as usize);
+        idx += 2;
+        let ext_end = idx.checked_add(ext_total)?.min(record.len());
+        while idx + 4 <= ext_end {
+            let ext_type = u16::from_be_bytes([record[idx], record[idx + 1]]);
+            let ext_len = u16::from_be_bytes([record[idx + 2], record[idx + 3]]) as usize;
+            idx += 4;
+            if idx + ext_len > ext_end {
+                break;
+            }
+            if !is_tls_grease(ext_type) {
+                extension_ids.push(ext_type);
+            }
             let ext_body = &record[idx..idx + ext_len];
-            if ext_body[2] == 0x00 {
+            if ext_type == 0x0000 && ext_len >= 5 && ext_body[2] == 0x00 {
                 let name_len = u16::from_be_bytes([ext_body[3], ext_body[4]]) as usize;
-                let host_bytes = ext_body.get(5..5 + name_len)?;
-                let host = std::str::from_utf8(host_bytes).ok()?.trim();
-                if !host.is_empty() && !host.chars().any(char::is_control) {
-                    return Some(host.to_string());
+                if let Some(host_bytes) = ext_body.get(5..5 + name_len)
+                    && let Ok(raw_host) = std::str::from_utf8(host_bytes)
+                {
+                    let host = raw_host.trim();
+                    if !host.is_empty() && !host.chars().any(char::is_control) {
+                        sni = Some(host.to_string());
+                    }
+                }
+            } else if ext_type == 0x000a && ext_len >= 2 {
+                let groups_len = u16::from_be_bytes([ext_body[0], ext_body[1]]) as usize;
+                if let Some(groups) = ext_body.get(2..2 + groups_len.min(ext_len - 2)) {
+                    for pair in groups.as_chunks::<2>().0 {
+                        let g = u16::from_be_bytes([pair[0], pair[1]]);
+                        if !is_tls_grease(g) {
+                            curves.push(g);
+                        }
+                    }
+                }
+            } else if ext_type == 0x000b && ext_len >= 1 {
+                let pts_len = ext_body[0] as usize;
+                if let Some(pts) = ext_body.get(1..1 + pts_len.min(ext_len - 1)) {
+                    for &pt in pts {
+                        ec_points.push(u16::from(pt));
+                    }
                 }
             }
+            idx += ext_len;
         }
-        idx += ext_len;
     }
-    None
+
+    let ja3_string = format!(
+        "{tls_version},{},{},{},{}",
+        join_u16_dash(&ciphers),
+        join_u16_dash(&extension_ids),
+        join_u16_dash(&curves),
+        join_u16_dash(&ec_points),
+    );
+
+    Some(TlsClientHelloInfo {
+        sni,
+        tls_version,
+        cipher_count,
+        extension_ids,
+        ja3_string,
+    })
+}
+
+/// Safely extract the Server Name Indication (SNI) hostname from a TLS ClientHello packet.
+pub fn extract_tls_sni(buf: &[u8]) -> Option<String> {
+    parse_tls_client_hello(buf).and_then(|info| info.sni)
+}
+
+fn clean_http_field(raw: &str, max_chars: usize) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control())
+        .take(max_chars)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// Parse an HTTP/1.x request head cleanly (method, path, Host, User-Agent).
+pub fn parse_http_request(buf: &[u8]) -> Option<HttpRequestInfo> {
+    const METHODS: &[&str] = &[
+        "GET", "POST", "PUT", "HEAD", "DELETE", "OPTIONS", "PATCH", "CONNECT",
+    ];
+    let head_end = buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|pos| pos + 4)
+        .unwrap_or_else(|| buf.len().min(4096));
+    let head_text = std::str::from_utf8(&buf[..head_end]).ok()?;
+    let mut lines = head_text.lines();
+    let req_line = lines.next()?.trim();
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next()?;
+    let raw_path = parts.next()?;
+    let version = parts.next()?;
+    if !METHODS.contains(&method) || !version.starts_with("HTTP/") {
+        return None;
+    }
+
+    let mut host = None;
+    let mut user_agent = None;
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((name, val)) = trimmed.split_once(':') {
+            let lower = name.trim().to_ascii_lowercase();
+            let cleaned = clean_http_field(val, 160);
+            if cleaned.is_empty() {
+                continue;
+            }
+            if lower == "host" && host.is_none() {
+                host = Some(clean_http_field(&cleaned, 128));
+            } else if lower == "user-agent" && user_agent.is_none() {
+                user_agent = Some(cleaned);
+            }
+        }
+    }
+
+    Some(HttpRequestInfo {
+        method: method.to_string(),
+        path: clean_http_field(raw_path, 256),
+        host,
+        user_agent,
+    })
 }
 
 #[cfg(test)]
@@ -213,12 +356,22 @@ mod tests {
         extensions.extend_from_slice(&0x0000u16.to_be_bytes()); // server_name
         extensions.extend_from_slice(&(sni_ext.len() as u16).to_be_bytes());
         extensions.extend_from_slice(&sni_ext);
+        // Supported groups (0x000a): list_len=2, x25519 (29)
+        extensions.extend_from_slice(&0x000au16.to_be_bytes());
+        extensions.extend_from_slice(&4u16.to_be_bytes());
+        extensions.extend_from_slice(&2u16.to_be_bytes());
+        extensions.extend_from_slice(&29u16.to_be_bytes());
+        // EC point formats (0x000b): len=1, uncompressed (0)
+        extensions.extend_from_slice(&0x000bu16.to_be_bytes());
+        extensions.extend_from_slice(&2u16.to_be_bytes());
+        extensions.push(1);
+        extensions.push(0);
 
         let mut body = Vec::new();
         body.extend_from_slice(&[0x03, 0x03]); // TLS 1.2
         body.extend_from_slice(&[0x11; 32]); // Random
         body.push(0x00); // Session ID len 0
-        body.extend_from_slice(&[0x00, 0x02, 0x13, 0x01]); // 1 cipher suite
+        body.extend_from_slice(&[0x00, 0x04, 0x0a, 0x0a, 0x13, 0x01]); // GREASE + TLS_AES_128_GCM_SHA256
         body.extend_from_slice(&[0x01, 0x00]); // 1 compression method (null)
         body.extend_from_slice(&(extensions.len() as u16).to_be_bytes());
         body.extend_from_slice(&extensions);
@@ -238,6 +391,21 @@ mod tests {
             extract_tls_sni(&record).as_deref(),
             Some("c2.tls-beacon.test")
         );
+        let info = parse_tls_client_hello(&record).expect("valid TLS ClientHello");
+        assert_eq!(info.tls_version, 0x0303);
+        assert_eq!(info.cipher_count, 2);
+        assert_eq!(info.ja3_string, "771,4865,0-10-11,29,0");
+    }
+
+    #[test]
+    fn parses_http_request_host_and_user_agent() {
+        let req = b"GET /stage2.bin HTTP/1.1\r\nHost: c2.evil.local:8443\r\nUser-Agent: KineDexTest/1.0\r\n\r\n";
+        let info = parse_http_request(req).expect("valid HTTP request");
+        assert_eq!(info.method, "GET");
+        assert_eq!(info.path, "/stage2.bin");
+        assert_eq!(info.host.as_deref(), Some("c2.evil.local:8443"));
+        assert_eq!(info.user_agent.as_deref(), Some("KineDexTest/1.0"));
+        assert!(parse_http_request(b"\x16\x03\x01binary").is_none());
     }
 
     #[test]

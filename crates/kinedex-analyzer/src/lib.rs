@@ -1089,6 +1089,51 @@ pub fn analyze_telemetry(
     let loaded_rules = rules::load_rules(extra_rules_dir.is_dir().then_some(extra_rules_dir));
     findings.extend(rules::evaluate_dynamic_rules(&loaded_rules, events));
 
+    let dga_hits: Vec<String> = domains
+        .iter()
+        .filter(|d| is_likely_dga_domain(d))
+        .cloned()
+        .collect();
+    if !dga_hits.is_empty() {
+        findings.push(BehavioralFinding {
+            rule_id: "KDX-NET-002".to_string(),
+            title: "Algoritmik (DGA) Alan Adı İletişim Girişimi".to_string(),
+            mitre_technique: "T1568.002 (Domain Generation Algorithms)".to_string(),
+            severity: Severity::High,
+            evidence: dga_hits,
+        });
+    }
+
+    let mut net_total = 0usize;
+    let mut net_counts: std::collections::BTreeMap<(bool, &str), usize> =
+        std::collections::BTreeMap::new();
+    for ev in events {
+        if matches!(ev.kind, EventKind::DnsQuery | EventKind::NetworkConnection) {
+            net_total += 1;
+            let is_dns = ev.kind == EventKind::DnsQuery;
+            *net_counts.entry((is_dns, ev.detail.as_str())).or_insert(0) += 1;
+        }
+    }
+    if net_total >= 5 {
+        let repeated: Vec<String> = net_counts
+            .into_iter()
+            .filter(|(_, count)| *count >= 3)
+            .map(|((is_dns, detail), count)| {
+                let prefix = if is_dns { "DNS" } else { "NET" };
+                format!("{prefix}: {detail} (x{count})")
+            })
+            .collect();
+        if !repeated.is_empty() {
+            findings.push(BehavioralFinding {
+                rule_id: "KDX-NET-003".to_string(),
+                title: "Tekrarlayan C2 Beaconing / Periyodik Ağ İletişimi".to_string(),
+                mitre_technique: "T1071 (Application Layer Protocol)".to_string(),
+                severity: Severity::Medium,
+                evidence: repeated,
+            });
+        }
+    }
+
     let raw_score: u16 = findings.iter().map(|f| f.severity.weight() as u16).sum();
     let risk_score = raw_score.min(100) as u8;
     let verdict = verdict_for_score(risk_score);
@@ -1112,6 +1157,26 @@ pub fn analyze_telemetry(
         suite_correlation: None,
         screenshots: Vec::new(),
     }
+}
+
+fn is_likely_dga_domain(domain: &str) -> bool {
+    let left = domain.trim().split('.').next().unwrap_or("");
+    if left.len() < 14 || left.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let lower = left.to_ascii_lowercase();
+    if shannon_entropy(lower.as_bytes()) < 3.6 {
+        return false;
+    }
+    let has_digit = lower.bytes().any(|b| b.is_ascii_digit());
+    let distinct_consonants = lower
+        .bytes()
+        .filter(|b| {
+            b.is_ascii_alphabetic() && !matches!(b, b'a' | b'e' | b'i' | b'o' | b'u' | b'y')
+        })
+        .collect::<BTreeSet<_>>()
+        .len();
+    has_digit || distinct_consonants >= 5
 }
 
 /// Render a self-contained AsphDex-themed single-file HTML report (all dynamic text HTML-escaped).
@@ -1773,6 +1838,43 @@ mod tests {
         assert!(html.contains("PE Dışa Aktarma Tablosu (EAT)"));
         assert!(html.contains("ReflectiveLoader"));
         assert!(html.contains("İmzalı"));
+    }
+
+    #[test]
+    fn detects_dga_domain_and_c2_beaconing() {
+        let mut events = Vec::new();
+        for _ in 0..4 {
+            events.push(TelemetryEvent::new_now(
+                EventKind::DnsQuery,
+                "xk9q4m2p8v1z7r3a.example.invalid",
+                TelemetrySource::HostNetworkSink,
+            ));
+        }
+        events.push(TelemetryEvent::new_now(
+            EventKind::DnsQuery,
+            "updates.example.com",
+            TelemetrySource::HostNetworkSink,
+        ));
+
+        let report = analyze_telemetry("case-net", &"d".repeat(64), b"plain", &events);
+        let ids: Vec<&str> = report.findings.iter().map(|f| f.rule_id.as_str()).collect();
+        assert!(
+            ids.contains(&"KDX-NET-002"),
+            "expected DGA finding: {ids:?}"
+        );
+        assert!(
+            ids.contains(&"KDX-NET-003"),
+            "expected beaconing finding: {ids:?}"
+        );
+        let dga = report
+            .findings
+            .iter()
+            .find(|f| f.rule_id == "KDX-NET-002")
+            .unwrap();
+        assert_eq!(
+            dga.evidence,
+            vec!["xk9q4m2p8v1z7r3a.example.invalid".to_string()]
+        );
     }
 
     #[test]

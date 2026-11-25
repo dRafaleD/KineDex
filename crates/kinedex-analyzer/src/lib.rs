@@ -72,6 +72,12 @@ pub struct PeMetadata {
     pub rich_hash: Option<String>,
     #[serde(default)]
     pub rich_entries: Vec<PeRichEntry>,
+    #[serde(default)]
+    pub has_tls_callbacks: bool,
+    #[serde(default)]
+    pub packer_sections: Vec<String>,
+    #[serde(default)]
+    pub timestomp_hint: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -132,6 +138,26 @@ pub struct StaticIndicators {
     pub suspicious_apis: Vec<String>,
     pub urls: Vec<String>,
     pub notable_strings: Vec<String>,
+    #[serde(default)]
+    pub decoded_payloads: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DecodedPayload {
+    pub source: String,
+    pub encoded_preview: String,
+    pub decoded_text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuarantinedArtifact {
+    pub file_name: String,
+    pub guest_path: String,
+    pub sha256: String,
+    pub size_bytes: u64,
+    pub quarantine_rel_path: String,
 }
 
 const SUSPICIOUS_API_KEYWORDS: &[&str] = &[
@@ -264,6 +290,7 @@ struct IndicatorCollector {
     urls: BTreeSet<String>,
     priority_strings: BTreeSet<String>,
     general_strings: BTreeSet<String>,
+    decoded_payloads: BTreeSet<String>,
 }
 
 impl IndicatorCollector {
@@ -273,6 +300,7 @@ impl IndicatorCollector {
             urls: BTreeSet::new(),
             priority_strings: BTreeSet::new(),
             general_strings: BTreeSet::new(),
+            decoded_payloads: BTreeSet::new(),
         }
     }
 
@@ -302,6 +330,41 @@ impl IndicatorCollector {
                 }
             }
         }
+        if self.decoded_payloads.len() < 16 {
+            for token in s.split(|c: char| {
+                c.is_whitespace() || matches!(c, '"' | '\'' | ';' | ',' | ')' | '(')
+            }) {
+                if token.len() >= 24
+                    && token.len() <= 256
+                    && token
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+                    && let Some(raw) = decode_base64(token)
+                    && let Some(decoded) = decode_utf16le_or_utf8_text(&raw)
+                {
+                    let lower = decoded.to_ascii_lowercase();
+                    const B64_HINTS: &[&str] = &[
+                        "http://",
+                        "https://",
+                        "powershell",
+                        "cmd.exe",
+                        "iex",
+                        "invoke-",
+                        "download",
+                        "virtualalloc",
+                    ];
+                    if B64_HINTS.iter().any(|h| lower.contains(h)) {
+                        is_priority = true;
+                        let preview = &token[..token.len().min(32)];
+                        self.decoded_payloads
+                            .insert(format!("{preview} -> {decoded}"));
+                        if self.decoded_payloads.len() >= 16 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         if !is_priority {
             is_priority = PRIORITY_KEYWORDS
                 .iter()
@@ -317,6 +380,137 @@ impl IndicatorCollector {
             self.general_strings.insert(s.to_string());
         }
     }
+}
+
+/// Safe pure-Rust RFC 4648 Base64 decoder (ignores ASCII whitespace, capped at 16 KiB input).
+pub fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    let filtered: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .take(16_385)
+        .collect();
+    if filtered.is_empty() || filtered.len() > 16_384 || !filtered.len().is_multiple_of(4) {
+        return None;
+    }
+    let val = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let chunks = filtered.as_chunks::<4>().0;
+    let total_chunks = chunks.len();
+    let mut out = Vec::with_capacity(total_chunks * 3);
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let is_last = idx + 1 == total_chunks;
+        let pad = chunk.iter().filter(|&&b| b == b'=').count();
+        if pad > 0 && (!is_last || pad > 2) {
+            return None;
+        }
+        if !is_last && chunk.contains(&b'=') {
+            return None;
+        }
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        let c = if chunk[2] == b'=' {
+            if chunk[3] != b'=' {
+                return None;
+            }
+            0
+        } else {
+            val(chunk[2])?
+        };
+        let d = if chunk[3] == b'=' { 0 } else { val(chunk[3])? };
+        let triple =
+            (u32::from(a) << 18) | (u32::from(b) << 12) | (u32::from(c) << 6) | u32::from(d);
+        out.push(((triple >> 16) & 0xff) as u8);
+        if chunk[2] != b'=' {
+            out.push(((triple >> 8) & 0xff) as u8);
+        }
+        if chunk[3] != b'=' {
+            out.push((triple & 0xff) as u8);
+        }
+    }
+    Some(out)
+}
+
+fn decode_utf16le_or_utf8_text(bytes: &[u8]) -> Option<String> {
+    let raw = if bytes.len() >= 4 && bytes.len().is_multiple_of(2) {
+        let zeros = bytes.iter().skip(1).step_by(2).filter(|&&b| b == 0).count();
+        let pairs = bytes.len() / 2;
+        if zeros * 2 >= pairs {
+            let units: Vec<u16> = bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|p| u16::from_le_bytes(*p))
+                .collect();
+            String::from_utf16(&units).ok()?
+        } else {
+            std::str::from_utf8(bytes).ok()?.to_string()
+        }
+    } else {
+        std::str::from_utf8(bytes).ok()?.to_string()
+    };
+
+    let cleaned = raw
+        .trim_matches(|c: char| c.is_whitespace() || c == '\0')
+        .replace(['\r', '\n', '\0'], " ");
+    let trimmed = cleaned.trim();
+    let total = trimmed.chars().count();
+    if total < 3 {
+        return None;
+    }
+    let printable = trimmed
+        .chars()
+        .filter(|&c| !c.is_control() || c == '\t')
+        .count();
+    if printable * 100 < total * 85 {
+        return None;
+    }
+    Some(trimmed.chars().take(240).collect())
+}
+
+/// Automatically decode Base64-encoded PowerShell `-EncodedCommand` / `-enc` payloads from telemetry.
+pub fn decode_encoded_commands(events: &[TelemetryEvent]) -> Vec<DecodedPayload> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for ev in events {
+        if ev.kind != EventKind::ProcessStart {
+            continue;
+        }
+        let tokens: Vec<&str> = ev.detail.split_whitespace().collect();
+        for pair in tokens.windows(2) {
+            let flag = pair[0].to_ascii_lowercase();
+            let flag_match = matches!(
+                flag.as_str(),
+                "-encodedcommand" | "/encodedcommand" | "-enc" | "-ec" | "-e"
+            );
+            if !flag_match {
+                continue;
+            }
+            let payload = pair[1].trim_matches(|c: char| matches!(c, '"' | '\''));
+            if payload.len() < 8 {
+                continue;
+            }
+            if let Some(raw) = decode_base64(payload)
+                && let Some(decoded_text) = decode_utf16le_or_utf8_text(&raw)
+                && seen.insert((payload.to_string(), decoded_text.clone()))
+            {
+                let encoded_preview: String = payload.chars().take(48).collect();
+                out.push(DecodedPayload {
+                    source: "powershell-encoded-command".to_string(),
+                    encoded_preview,
+                    decoded_text,
+                });
+            }
+        }
+    }
+    out
 }
 
 fn find_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> Option<usize> {
@@ -393,6 +587,7 @@ pub fn extract_static_indicators(bytes: &[u8]) -> StaticIndicators {
         suspicious_apis: collector.suspicious_apis.into_iter().collect(),
         urls: collector.urls.into_iter().collect(),
         notable_strings,
+        decoded_payloads: collector.decoded_payloads.into_iter().collect(),
     }
 }
 
@@ -425,6 +620,10 @@ pub struct AnalysisReport {
     pub suite_correlation: Option<SuiteCorrelation>,
     #[serde(default)]
     pub screenshots: Vec<String>,
+    #[serde(default)]
+    pub decoded_commands: Vec<DecodedPayload>,
+    #[serde(default)]
+    pub quarantined_artifacts: Vec<QuarantinedArtifact>,
 }
 
 pub fn verdict_for_score(score: u8) -> String {
@@ -523,6 +722,9 @@ pub fn inspect_pe_bytes(bytes: &[u8]) -> PeMetadata {
         overlay_entropy: 0.0,
         rich_hash: None,
         rich_entries: Vec::new(),
+        has_tls_callbacks: false,
+        packer_sections: Vec::new(),
+        timestomp_hint: None,
     };
 
     if bytes.len() < 64 || &bytes[0..2] != b"MZ" {
@@ -701,6 +903,49 @@ pub fn inspect_pe_bytes(bytes: &[u8]) -> PeMetadata {
         file_entropy >= 7.2 || sections.iter().any(|s| s.executable && s.entropy >= 7.2);
     let import_hash = compute_import_hash(&imports);
     let (rich_hash, rich_entries) = parse_rich_header(bytes, pe_off);
+    let has_tls_callbacks = if let Some((dd_base, num_dd)) = dd_layout
+        && num_dd >= 10
+        && dd_base + 80 <= opt_end
+    {
+        let tls_rva = read_u32_le(bytes, dd_base + 72).unwrap_or(0);
+        let tls_size = read_u32_le(bytes, dd_base + 76).unwrap_or(0);
+        tls_rva != 0 && tls_size > 0
+    } else {
+        false
+    };
+    const PACKER_SECTIONS: &[&str] = &[
+        "upx",
+        ".aspack",
+        ".adata",
+        ".themida",
+        ".vmp",
+        ".mpress",
+        ".enigma",
+        ".petite",
+        ".nsp",
+        ".fsg",
+        ".mew",
+        ".pecompact",
+    ];
+    let packer_sections: Vec<String> = sections
+        .iter()
+        .filter(|s| {
+            let lower = s.name.trim().to_ascii_lowercase();
+            !lower.is_empty() && PACKER_SECTIONS.iter().any(|p| lower.starts_with(p))
+        })
+        .map(|s| s.name.clone())
+        .collect();
+    let timestomp_hint = compile_timestamp.and_then(|ts| {
+        if ts == 0x2a42_5e19 {
+            Some("Delphi classic forged timestamp (0x2a425e19)".to_string())
+        } else if ts < 788_918_400 {
+            Some(format!("Pre-1995 suspicious timestamp ({ts})"))
+        } else if ts > 2_051_222_400 {
+            Some(format!("Future (>2035) forged timestamp ({ts})"))
+        } else {
+            None
+        }
+    });
 
     PeMetadata {
         is_pe: true,
@@ -721,6 +966,9 @@ pub fn inspect_pe_bytes(bytes: &[u8]) -> PeMetadata {
         overlay_entropy,
         rich_hash,
         rich_entries,
+        has_tls_callbacks,
+        packer_sections,
+        timestomp_hint,
     }
 }
 
@@ -1202,11 +1450,62 @@ pub fn analyze_telemetry(
                 evidence: evasion_hits.into_iter().collect(),
             });
         }
+
+        let mut pe_anomalies = Vec::new();
+        if pe.has_tls_callbacks {
+            pe_anomalies.push("TLS Callback Directory present".to_string());
+        }
+        if !pe.packer_sections.is_empty() {
+            pe_anomalies.push(format!(
+                "packer sections: {}",
+                pe.packer_sections.join(", ")
+            ));
+        }
+        if let Some(hint) = &pe.timestomp_hint {
+            pe_anomalies.push(hint.clone());
+        }
+        if !pe_anomalies.is_empty() {
+            findings.push(BehavioralFinding {
+                rule_id: "KDX-STAT-007".to_string(),
+                title: "PE Anomalisi: TLS Callback / Packer / Timestomp".to_string(),
+                mitre_technique: "T1027 (Obfuscated Files or Information)".to_string(),
+                severity: Severity::Medium,
+                evidence: pe_anomalies,
+            });
+        }
     }
 
     let extra_rules_dir = Path::new("rules");
     let loaded_rules = rules::load_rules(extra_rules_dir.is_dir().then_some(extra_rules_dir));
     findings.extend(rules::evaluate_dynamic_rules(&loaded_rules, events));
+
+    let decoded_commands = decode_encoded_commands(events);
+    if !decoded_commands.is_empty() {
+        let synthetic_events: Vec<TelemetryEvent> = decoded_commands
+            .iter()
+            .map(|dc| {
+                TelemetryEvent::new_now(
+                    EventKind::ProcessStart,
+                    dc.decoded_text.clone(),
+                    kinedex_protocol::TelemetrySource::GuestAgent,
+                )
+            })
+            .collect();
+        for decoded_finding in rules::evaluate_dynamic_rules(&loaded_rules, &synthetic_events) {
+            if let Some(existing) = findings
+                .iter_mut()
+                .find(|f| f.rule_id == decoded_finding.rule_id)
+            {
+                for item in decoded_finding.evidence {
+                    if !existing.evidence.contains(&item) {
+                        existing.evidence.push(item);
+                    }
+                }
+            } else {
+                findings.push(decoded_finding);
+            }
+        }
+    }
 
     let dga_hits: Vec<String> = domains
         .iter()
@@ -1275,6 +1574,8 @@ pub fn analyze_telemetry(
         total_events: events.len(),
         suite_correlation: None,
         screenshots: Vec::new(),
+        decoded_commands,
+        quarantined_artifacts: Vec::new(),
     }
 }
 
@@ -1433,6 +1734,23 @@ pub fn render_html_report(report: &AnalysisReport, events: &[TelemetryEvent]) ->
                     pe.overlay_bytes, pe.overlay_entropy
                 ));
             }
+            if pe.has_tls_callbacks || !pe.packer_sections.is_empty() || pe.timestomp_hint.is_some()
+            {
+                let mut anom = Vec::new();
+                if pe.has_tls_callbacks {
+                    anom.push("TLS Callbacks".to_string());
+                }
+                if !pe.packer_sections.is_empty() {
+                    anom.push(format!("Packer: {}", pe.packer_sections.join(", ")));
+                }
+                if let Some(ts_hint) = &pe.timestomp_hint {
+                    anom.push(ts_hint.clone());
+                }
+                base.push_str(&format!(
+                    "<br><strong>PE Anomalileri:</strong> <code>{}</code>",
+                    escape_html(&anom.join(" | "))
+                ));
+            }
             base
         }
         Some(pe) => format!("Non-PE | Entropy: {:.2}", pe.file_entropy),
@@ -1440,6 +1758,38 @@ pub fn render_html_report(report: &AnalysisReport, events: &[TelemetryEvent]) ->
     };
 
     let mut iat_section = String::new();
+    if !report.decoded_commands.is_empty() {
+        let mut items = String::new();
+        for dc in &report.decoded_commands {
+            items.push_str(&format!(
+                "<li><strong>{}</strong>: <code>{}</code> &rarr; <code>{}</code></li>",
+                escape_html(&dc.source),
+                escape_html(&dc.encoded_preview),
+                escape_html(&dc.decoded_text)
+            ));
+        }
+        iat_section.push_str(&format!(
+            "<h2>Çözülen Komutlar (Base64 / PowerShell) ({})</h2><div class='card'><ul>{items}</ul></div>",
+            report.decoded_commands.len()
+        ));
+    }
+    if !report.quarantined_artifacts.is_empty() {
+        let mut rows = String::new();
+        for qa in &report.quarantined_artifacts {
+            rows.push_str(&format!(
+                "<tr><td><strong>{}</strong></td><td>{} B</td><td><code>{}</code></td><td><code>{}</code></td><td><code>{}</code></td></tr>",
+                escape_html(&qa.file_name),
+                qa.size_bytes,
+                escape_html(&qa.guest_path),
+                escape_html(&qa.sha256),
+                escape_html(&qa.quarantine_rel_path),
+            ));
+        }
+        iat_section.push_str(&format!(
+            "<h2>Karantinaya Alınan Bırakılan Dosyalar ({})</h2><div class='card'><table><thead><tr><th>Dosya</th><th>Boyut</th><th>Guest Yolu</th><th>SHA-256</th><th>Karantina</th></tr></thead><tbody>{rows}</tbody></table></div>",
+            report.quarantined_artifacts.len()
+        ));
+    }
     if let Some(pe) = &report.static_pe {
         if !pe.imports.is_empty() {
             let mut items = String::new();
@@ -2094,6 +2444,77 @@ mod tests {
         let html = render_html_report(&report, &[]);
         assert!(html.contains("Rich Hash"));
         assert!(html.contains("downloadArtifact"));
+    }
+
+    #[test]
+    fn detects_tls_callback_packer_section_and_timestomp() {
+        let mut pe = vec![0u8; 0x600];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
+        pe[0x86..0x88].copy_from_slice(&1u16.to_le_bytes());
+        pe[0x88..0x8c].copy_from_slice(&0x2a42_5e19u32.to_le_bytes()); // Delphi forged timestamp
+        pe[0x94..0x96].copy_from_slice(&0xf0u16.to_le_bytes());
+        pe[0x98..0x9a].copy_from_slice(&0x020bu16.to_le_bytes());
+        pe[0x98 + 108..0x98 + 112].copy_from_slice(&16u32.to_le_bytes());
+        // TLS Directory [9] at dd_base + 72 (RVA + Size)
+        pe[0x98 + 112 + 72..0x98 + 112 + 76].copy_from_slice(&0x2000u32.to_le_bytes());
+        pe[0x98 + 112 + 76..0x98 + 112 + 80].copy_from_slice(&40u32.to_le_bytes());
+
+        let sec_off = 0x98 + 0xf0;
+        pe[sec_off..sec_off + 4].copy_from_slice(b"UPX0");
+        pe[sec_off + 36..sec_off + 40].copy_from_slice(&0x6000_0020u32.to_le_bytes());
+
+        let report = analyze_telemetry("case-anom", &"f".repeat(64), &pe, &[]);
+        let meta = report.static_pe.as_ref().expect("static_pe");
+        assert!(meta.has_tls_callbacks);
+        assert_eq!(meta.packer_sections, vec!["UPX0".to_string()]);
+        assert!(meta.timestomp_hint.is_some());
+        assert!(
+            report.findings.iter().any(|f| f.rule_id == "KDX-STAT-007"),
+            "expected KDX-STAT-007 PE anomaly finding"
+        );
+        let html = render_html_report(&report, &[]);
+        assert!(html.contains("PE Anomalileri"));
+    }
+
+    #[test]
+    fn decodes_powershell_utf16le_encoded_command() {
+        let events = vec![
+            TelemetryEvent::new_now(
+                EventKind::ProcessStart,
+                "powershell.exe -NoProfile -EncodedCommand SQBFAFgA",
+                kinedex_protocol::TelemetrySource::GuestAgent,
+            ),
+            // UTF-16LE base64 for "vssadmin delete shadows"
+            TelemetryEvent::new_now(
+                EventKind::ProcessStart,
+                "powershell -enc dgBzAHMAYQBkAG0AaQBuACAAZABlAGwAZQB0AGUAIABzAGgAYQBkAG8AdwBzAA==",
+                kinedex_protocol::TelemetrySource::GuestAgent,
+            ),
+        ];
+
+        let report = analyze_telemetry("case-b64", &"a".repeat(64), b"plain-bytes", &events);
+        assert_eq!(report.decoded_commands.len(), 2);
+        assert!(
+            report
+                .decoded_commands
+                .iter()
+                .any(|d| d.decoded_text == "IEX")
+        );
+        assert!(
+            report
+                .decoded_commands
+                .iter()
+                .any(|d| d.decoded_text.contains("vssadmin delete shadows"))
+        );
+        assert!(
+            report.findings.iter().any(|f| f.rule_id == "KDX-DYN-004"),
+            "decoded Base64 PowerShell should trigger KDX-DYN-004"
+        );
+        let html = render_html_report(&report, &events);
+        assert!(html.contains("vssadmin delete shadows"));
     }
 
     #[test]

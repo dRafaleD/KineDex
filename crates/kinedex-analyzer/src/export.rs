@@ -694,6 +694,8 @@ mod tests {
             total_events: 5,
             suite_correlation: None,
             screenshots: Vec::new(),
+            decoded_commands: Vec::new(),
+            quarantined_artifacts: Vec::new(),
         }
     }
 
@@ -750,6 +752,9 @@ mod tests {
             overlay_entropy: 0.0,
             rich_hash: None,
             rich_entries: Vec::new(),
+            has_tls_callbacks: false,
+            packer_sections: Vec::new(),
+            timestomp_hint: None,
         });
 
         let yara = render_yara_rule(&rep);

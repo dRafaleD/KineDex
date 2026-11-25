@@ -1,69 +1,106 @@
+<p align="center">
+  <img src="assets/kinedex-banner.jpg" alt="KineDex — Dynamic Malware Analysis" width="100%">
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/Rust-2024_Edition-000000?style=flat-square&logo=rust&logoColor=white" alt="Rust 2024">
+  <img src="https://img.shields.io/badge/Platform-Windows_x64-0078D6?style=flat-square&logo=windows&logoColor=white" alt="Windows x64">
+  <img src="https://img.shields.io/badge/Version-0.8.0-28ff73?style=flat-square" alt="Version 0.8.0">
+  <img src="https://img.shields.io/badge/License-ISC-blue?style=flat-square" alt="License: ISC">
+</p>
+
 # KineDex
 
-**KineDex**, Windows PE zararlı yazılımlarını izole sanal makineler (Hyper-V, QEMU, VirtualBox) içinde çalıştırarak dinamik telemetri toplayan, Rust ile yazılmış açık kaynaklı bir sandbox orkestratörüdür.
+**KineDex**, Windows PE zararlı yazılımlarını izole sanal makineler (Hyper-V, QEMU, VirtualBox) içinde çalıştırarak gerçek zamanlı davranışsal telemetri, ağ yakalaması, karantina artifact toplaması ve MITRE ATT&CK tespiti üreten, Rust ile geliştirilmiş modüler bir dinamik zararlı yazılım analiz sandbox orkestratörüdür.
 
-**Dex Ekosistemi** içindeki yeri:
-- **AsphDex** (`MalScannerDesktop`): Statik analiz ve davranış raporu birleştirme
-- **KineDex** (`malactivescan`): İzole VM orkestrasyonu, canlı çalıştırma, ağ sinkhole ve telemetri toplama + GUI
+**Dex Ekosistemi** içindeki konumu:
+- **AsphDex**: Statik PE/YARA analizi ve davranış raporu korelasyonu
+- **KineDex**: İzole VM orkestrasyonu, canlı çalıştırma, ağ sinkhole, karantina toplama, tespit motoru & GUI/CLI
 - **VespDex**: Toplanan v1 telemetri yakalamalarını (`capture.json`) zaman çizelgesi, process ağacı ve `asphdex-behavior-report` v1 çıktısına dönüştürme
 - **Banshee**: DNS ve ağ olaylarından IOC (domain/IP) çıkarımı
+
+---
 
 ## Workspace Mimarisi
 
 ```text
 crates/
-├── kinedex-protocol     # Host <-> Guest IPC çerçeveleri, ortak olay şemaları ve RGB24 BMP ekran karesi
-├── kinedex-ecosystem    # VespDex v1 Capture doğrulama ve Dex Ekosistemi uyumluluk köprüsü
-├── kinedex-analyzer     # Statik PE IAT/EAT/Overlay/ImpHash, 30 MITRE kuralı, STIX 2.1, YARA/Sigma, HTML rapor
-├── kinedex-vm           # VmBackend trait'i (Hyper-V, QEMU, VirtualBox, DryRun)
-├── kinedex-network      # İzole ağ politikası, PCAP/TLS SNI ve Host-side DNS/HTTP sinkhole
-├── kinedex-orchestrator # Analiz yaşam döngüsü, SHA-256/ekran görüntüsü yönetimi, canlı event bus
-├── kinedex-guest-agent  # Windows VM içinde ETW, Win32 Job, Startup/Tasks/registry/ekran yakalama ajanı
-├── kinedex-cli          # Komut satırı arayüzü (`kinedex`: `analyze`, `batch`, `diff`, `rules`, `export`, `doctor`)
-└── kinedex-gui          # Native masaüstü kontrol paneli (`eframe` + `wgpu` DX12, TR/EN)
+├── kinedex-protocol     # Host <-> Guest IPC çerçeveleri, olay şemaları, BMP kare ve DroppedArtifact aktarımı
+├── kinedex-ecosystem    # VespDex v1 Capture doğrulama ve Dex Ekosistemi (`AsphDex` / `Banshee`) köprüsü
+├── kinedex-analyzer     # Saf Rust PE derin analiz, Base64/PS dekoder, 30 MITRE kuralı, STIX/Navigator/MISP/YARA/Sigma, HTML rapor
+├── kinedex-vm           # VmBackend trait'i (Hyper-V, QEMU, VirtualBox, DryRun) ve snapshot yaşam döngüsü
+├── kinedex-network      # İzole ağ politikası, PCAP, TLS JA3/SNI, HTTP ayrıştırıcı ve DNS/TCP sinkhole
+├── kinedex-orchestrator # Analiz yaşam döngüsü, SHA-256 karantina yönetimi (`manifest.json`), canlı event bus & iptal
+├── kinedex-guest-agent  # Windows VM içinde ETW, Win32 Job, kalıcılık/hosts izleyici, ekran & artifact ajanı
+├── kinedex-cli          # Tehdit avı ve otomasyon CLI (`analyze`, `batch`, `search`, `diff`, `export`, `rules`, `doctor`)
+└── kinedex-gui          # Native DX12 masaüstü kontrol paneli (`eframe` + `wgpu`, TR/EN, 4 tema)
 ```
 
-## Öne Çıkan Özellikler (`v0.5.0`)
+---
 
-- **Gerçek Zamanlı Windows ETW + Win32 İzleme:** `Kernel-Process`, `Kernel-File`, `Kernel-Registry`, `Kernel-Network`, `DNS-Client`, Startup/`System32\Tasks`/`hosts` izleme ve bırakılan ikili/betik (`.exe`, `.ps1`, `.lnk`, `.hta` vb.) SHA-256 özeti + `Winlogon`/`IFEO` kalıcılık izleme.
-- **VM Periyodik Ekran Görüntüleri & Lightbox:** Guest masaüstü kareleri (`runs/<case_id>/screenshots/frame_NNN.bmp`), HTML galerisi ve GUI tam boy Lightbox modalı.
-- **Saf Rust PE Derin Analiz:** `#![forbid(unsafe_code)]` ile IAT/EAT tabloları, COFF derleme zamanı, `RSDS` `.pdb` yolu, Authenticode imza kontrolü, Overlay entropi (`KDX-STAT-005`), normalize `Import Hash` ve `KDX-STAT-003` çapraz denetimi.
-- **Dex Suite Korelasyonu & Dışa Aktarım:** Tek komutta `--suite` (`AsphDex` + `Banshee` + `KineDex`), toplu triyaj (`kinedex batch`), çalıştırma karşılaştırma (`kinedex diff`), kural doğrulama (`kinedex rules --validate`), Wireshark `.pcap`, `STIX 2.1`, `YARA`, `Sigma YAML`, defanged IOC ve Markdown dışa aktarımı (`kinedex export`).
+## Öne Çıkan Özellikler (`v0.8.0`)
+
+- **Gerçek Zamanlı Windows ETW + Win32 & Kalıcılık İzleme:** `Kernel-Process`, `Kernel-File`, `Kernel-Registry`, `Kernel-Network`, `DNS-Client` ETW sağlayıcıları (admin olmayan ortamlarda zarif geri düşüş), Startup klasörleri, `System32\Tasks`, `drivers\etc\hosts`, `Winlogon`/`IFEO` registry anahtarları ve bırakılan dosya (`.exe`, `.dll`, `.ps1`, `.lnk`, `.hta`, `.wsf`, `.jse` vb.) SHA-256 özeti.
+- **Karantinaya Alınan Artifact Toplama (`manifest.json`):** Guest VM içinde bırakılan şüpheli dosyalar boyut ve sayı sınırlarıyla (`MAX_ARTIFACT_BYTES = 2 MiB`, `MAX_ARTIFACTS_PER_RUN = 8`) Host'a aktarılır, SHA-256 doğrulamasından sonra çalıştırılamaz `.kinedex-quarantine` uzantısıyla `runs/<case_id>/artifacts/` altına kaydedilir.
+- **VM Periyodik Ekran Görüntüleri & Lightbox + Kalıcı Analist Notları:** Guest masaüstü kareleri (`runs/<case_id>/screenshots/frame_NNN.bmp`), HTML/GUI galeri, tam boy Lightbox modalı ve vaka klasörüne kaydedilen kalıcı Markdown analist notları (`analyst-notes.md`).
+- **Saf Rust PE Derin Analiz (`#![forbid(unsafe_code)]`):** IAT/EAT tabloları, COFF `TimeDateStamp` & `Timestomp` anomalileri, Data Directory `[9]` TLS Directory, bilinen packer section imzaları (`KDX-STAT-007`), `DanS..Rich` Rich Header (`rich_hash`), `RSDS` `.pdb` yolu, `VS_VERSION_INFO` (`PeVersionInfo`), Authenticode imza kontrolü, Overlay entropi (`KDX-STAT-005`), Anti-VM/Anti-Debug (`KDX-STAT-006`) ve normalize `Import Hash` (`KDX-STAT-003`).
+- **Otomatik Base64 & PowerShell `-EncodedCommand` Çözücü:** Çalışma zamanı `-enc` / `-EncodedCommand` (UTF-16LE & ASCII) parametrelerini ve statik string Base64 yüklerini otomatik çözüp MITRE kurallarıyla tekrar eşleştirir.
+- **Ağ Derinliği (`kinedex-network`):** Wireshark uyumlu `network.pcap`, TLS `ClientHello` **JA3** & SNI çıkarımı, HTTP `Host`/`User-Agent` ayrıştırması, Shannon entropi tabanlı **DGA** (`KDX-NET-002`) ve tekrarlayan **C2 Beaconing** (`KDX-NET-003`) tespiti.
+- **Davranışsal Etiketler, MITRE Kill-Chain & SOC Dışa Aktarımı:** Otomatik yetenek etiketleri (`ransomware`, `dropper`, `c2-network`, `persistence`, `obfuscation` vb.), MITRE Kill-Chain özeti, **ATT&CK Navigator v4.5** (`attack-layer.json`), **MISP Event JSON** (`misp-event.json`), **STIX 2.1**, **YARA**, **Sigma YAML**, Defanged IOC, Markdown ve tek dosyada hızlı indirme düğmeli etkileşimli `report.html`.
+- **Tehdit Avı CLI & GUI Power-User Araçları:** `analyze --arg`, `batch`, `search`, `diff`, `rules --validate`, `export`, `doctor` komutları; GUI'de etkileşimli MITRE Taktik Matrisi, özel kural oluşturucu (`rules/custom_rules.json`), çoklu dosya kuyruğu ve **Run Diff** karşılaştırması.
+
+---
 
 ## Hızlı Başlangıç
 
-> **Güvenlik Notu:** Varsayılan backend `dry-run` olarak ayarlıdır. Hiçbir örnek dosya Host işletim sisteminde çalıştırılmaz. Gerçek zararlı analizi yalnızca izole edilmiş bir VM snapshot'ı üzerinde çalıştırılmalıdır.
+> **Güvenlik Notu:** Varsayılan backend `dry-run` olarak ayarlıdır. Hiçbir örnek dosya Host işletim sisteminde çalıştırılmaz. Gerçek zararlı yazılım analizi yalnızca izole edilmiş bir VM snapshot'ı üzerinde çalıştırılmalıdır.
 
 ```powershell
-# Tüm workspace testlerini ve derlemeyi doğrula
-cargo test --workspace
+# Tüm workspace testlerini, Clippy denetimini ve release derlemesini çalıştır
+cargo test --workspace; if ($LASTEXITCODE -eq 0) { cargo build --release --workspace }
 
-# Ortam, hypervisor ve MITRE kurallarını doğrula
-cargo run -p kinedex-cli -- doctor
-cargo run -p kinedex-cli -- rules --validate
+# Ortam, hypervisor ve 30 gömülü MITRE kuralını doğrula
+.\target\release\kinedex.exe doctor
+.\target\release\kinedex.exe rules --validate
 
-# Dry-run simülasyonu ile VespDex uyumlu capture.json, HTML rapor ve Dex Suite çıktıları üret
-cargo run -p kinedex-cli -- analyze .\Cargo.toml --backend dry-run --suite --out .\runs
+# Tek bir örneği özel argümanlarla dry-run simülasyonunda analiz et (--suite ile Dex Suite korelasyonu dahil)
+.\target\release\kinedex.exe analyze .\Cargo.toml --arg /silent --backend dry-run --suite --out .\runs
 
-# Bir klasördeki tüm örnekleri sırayla tara (batch-summary.json üretir)
-cargo run -p kinedex-cli -- batch .\target\test-samples --backend dry-run --suite --out .\runs
+# Bir klasördeki tüm örnekleri toplu tara (batch-summary.json üretir)
+.\target\release\kinedex.exe batch .\target\test-samples --backend dry-run --suite --out .\runs
 
-# Tamamlanmış bir analizi STIX 2.1, YARA, Sigma, Defanged IOC veya Markdown olarak dışa aktar
-cargo run -p kinedex-cli -- export .\runs\<case_id> --format yara
-cargo run -p kinedex-cli -- export .\runs\<case_id> --format sigma
+# Arşivlenmiş analizler arasında tehdit avı araması yap
+.\target\release\kinedex.exe search .\runs --tag dropper --min-risk 50
 
-# İki analiz çıktısını karşılaştır
-cargo run -p kinedex-cli -- diff .\runs\<case_a> .\runs\<case_b>
+# Tamamlanmış bir vakayı STIX 2.1, ATT&CK Navigator, MISP, YARA, Sigma, Defanged veya Markdown olarak dışa aktar
+.\target\release\kinedex.exe export .\runs\<case_id> --format navigator
+.\target\release\kinedex.exe export .\runs\<case_id> --format misp
+.\target\release\kinedex.exe export .\runs\<case_id> --format yara
+.\target\release\kinedex.exe export .\runs\<case_id> --format sigma
+
+# İki analiz çıktısını karşılaştır (risk farkı, ImpHash, yeni kural ve IOC'ler)
+.\target\release\kinedex.exe diff .\runs\<case_a> .\runs\<case_b>
 
 # Hyper-V izole switch / snapshot hazırlığını önizle
 powershell -ExecutionPolicy Bypass -File .\scripts\setup-hyperv-sandbox.ps1 -DryRun
 
 # Masaüstü GUI'yi başlat
-cargo run -p kinedex-gui
+.\target\release\kinedex-gui.exe
 
-# Tek parça taşınabilir Windows .exe paketi üret (target/dist/KineDex-0.5.0-windows-x64.zip)
-cargo build --release --workspace
+# Taşınabilir Windows x64 release arşivi üret (target/dist/KineDex-0.8.0-windows-x64.zip)
 powershell -ExecutionPolicy Bypass -File .\scripts\package-windows.ps1
 ```
 
-Detaylı mimari tasarım için [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), Hyper-V izole VM kurulumu için [docs/VM_SETUP.md](docs/VM_SETUP.md) dosyasına bakın.
+---
+
+## Ek Belgeler
+
+- Mimari Tasarım & IPC Protokolü: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+- İzole Hyper-V VM Kurulumu: [docs/VM_SETUP.md](docs/VM_SETUP.md)
+- Yol Haritası & Sürüm Geçmişi: [ROADMAP.md](ROADMAP.md) · [CHANGELOG.md](CHANGELOG.md)
+- Güvenlik Politikası: [SECURITY.md](SECURITY.md)
+
+## Lisans
+
+Bu proje **ISC License** kapsamında lisanslanmıştır. Ayrıntılar için [LICENSE](LICENSE) dosyasına bakın.  
+`Copyright (c) 2026 Eren Erdoğan (dRafaleD)`

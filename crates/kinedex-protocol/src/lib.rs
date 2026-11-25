@@ -16,6 +16,12 @@ pub const MAX_SCREENSHOT_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum screenshots captured and stored per sandbox run.
 pub const MAX_SCREENSHOTS_PER_RUN: usize = 12;
 
+/// Hard cap on a single quarantined dropped artifact transferred from Guest to Host (2 MiB).
+pub const MAX_ARTIFACT_BYTES: usize = 2 * 1024 * 1024;
+
+/// Maximum dropped artifacts collected and quarantined per sandbox run.
+pub const MAX_ARTIFACTS_PER_RUN: usize = 8;
+
 #[derive(Debug, Error)]
 pub enum ProtocolError {
     #[error("IPC frame exceeded maximum size of {MAX_IPC_FRAME_BYTES} bytes")]
@@ -111,6 +117,12 @@ pub struct ExecutionPolicy {
     pub args: Vec<String>,
     #[serde(default)]
     pub capture_screenshots: bool,
+    #[serde(default = "default_true")]
+    pub collect_artifacts: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for ExecutionPolicy {
@@ -119,6 +131,7 @@ impl Default for ExecutionPolicy {
             timeout_secs: 60,
             args: Vec::new(),
             capture_screenshots: true,
+            collect_artifacts: true,
         }
     }
 }
@@ -154,6 +167,13 @@ pub enum WireMessage {
         width: u32,
         height: u32,
         mime_type: String,
+        data_hex: String,
+    },
+    DroppedArtifact {
+        file_name: String,
+        guest_path: String,
+        sha256: String,
+        size_bytes: u64,
         data_hex: String,
     },
     ExecutionFinished {
@@ -376,5 +396,17 @@ mod tests {
         let mut reader = BufReader::new(&pipe[..]);
         let decoded = read_frame(&mut reader).await.unwrap();
         assert_eq!(decoded, msg);
+
+        let art = WireMessage::DroppedArtifact {
+            file_name: "stage2.dll".into(),
+            guest_path: r"C:\Temp\stage2.dll".into(),
+            sha256: "a".repeat(64),
+            size_bytes: 5,
+            data_hex: encode_hex(b"hello"),
+        };
+        let mut art_pipe = Vec::new();
+        write_frame(&mut art_pipe, &art).await.unwrap();
+        let mut art_reader = BufReader::new(&art_pipe[..]);
+        assert_eq!(read_frame(&mut art_reader).await.unwrap(), art);
     }
 }

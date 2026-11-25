@@ -58,6 +58,14 @@ impl ProcessTreeTracker {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CollectedArtifact {
+    pub file_name: String,
+    pub guest_path: String,
+    pub sha256: String,
+    pub bytes: Vec<u8>,
+}
+
 /// Diffs watched directories to detect newly created or modified files without invasive kernel drivers.
 pub struct DirectoryWriteTracker {
     dirs: Vec<PathBuf>,
@@ -80,25 +88,44 @@ impl DirectoryWriteTracker {
         }
     }
 
+    #[allow(dead_code)]
     pub fn poll_changes(&mut self) -> Vec<TelemetryEvent> {
+        self.poll_changes_with_artifacts(false, 0, 0).0
+    }
+
+    pub fn poll_changes_with_artifacts(
+        &mut self,
+        collect: bool,
+        max_bytes: usize,
+        remaining_budget: usize,
+    ) -> (Vec<TelemetryEvent>, Vec<CollectedArtifact>) {
         let mut current = HashMap::new();
         for dir in &self.dirs {
             Self::scan_dir(dir, 2, &mut current);
         }
 
         let mut events = Vec::new();
+        let mut artifacts = Vec::new();
         for (path, meta) in &current {
             if self.seen.get(path) != Some(meta) {
-                let detail = format_file_write_detail(path, meta.0);
+                let (detail, artifact) = inspect_dropped_file(
+                    path,
+                    meta.0,
+                    collect && artifacts.len() < remaining_budget,
+                    max_bytes,
+                );
                 events.push(TelemetryEvent::new_now(
                     EventKind::FileWrite,
                     detail,
                     TelemetrySource::GuestAgent,
                 ));
+                if let Some(art) = artifact {
+                    artifacts.push(art);
+                }
             }
         }
         self.seen = current;
-        events
+        (events, artifacts)
     }
 
     fn scan_dir(dir: &Path, depth: usize, out: &mut HashMap<PathBuf, (u64, Option<SystemTime>)>) {
@@ -120,7 +147,12 @@ impl DirectoryWriteTracker {
     }
 }
 
-fn format_file_write_detail(path: &Path, size_bytes: u64) -> String {
+fn inspect_dropped_file(
+    path: &Path,
+    size_bytes: u64,
+    collect_bytes: bool,
+    max_collect_bytes: usize,
+) -> (String, Option<CollectedArtifact>) {
     const HASH_EXTENSIONS: &[&str] = &[
         "exe", "dll", "ps1", "bat", "vbs", "js", "jse", "wsf", "hta", "lnk", "scr", "msi", "cmd",
     ];
@@ -136,9 +168,25 @@ fn format_file_write_detail(path: &Path, size_bytes: u64) -> String {
         let mut hasher = Sha256::new();
         hasher.update(&bytes);
         let digest = encode_hex(&hasher.finalize());
-        return format!("{} [sha256={digest} size={}B]", path.display(), bytes.len());
+        let detail = format!("{} [sha256={digest} size={}B]", path.display(), bytes.len());
+        let artifact = if collect_bytes && !bytes.is_empty() && bytes.len() <= max_collect_bytes {
+            let file_name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("dropped.bin")
+                .to_string();
+            Some(CollectedArtifact {
+                file_name,
+                guest_path: path.display().to_string(),
+                sha256: digest,
+                bytes,
+            })
+        } else {
+            None
+        };
+        return (detail, artifact);
     }
-    path.display().to_string()
+    (path.display().to_string(), None)
 }
 
 /// Diffs Windows Run / RunOnce persistence keys safely.

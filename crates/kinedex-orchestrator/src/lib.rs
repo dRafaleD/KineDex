@@ -1,5 +1,5 @@
 use kinedex_analyzer::{
-    AnalysisReport, PeMetadata, analyze_telemetry, bytes_contain_ascii_ci,
+    AnalysisReport, PeMetadata, QuarantinedArtifact, analyze_telemetry, bytes_contain_ascii_ci,
     compute_suite_correlation, extract_static_indicators, extract_url_host, inspect_pe_bytes,
     is_benign_toolchain_url, render_defanged_iocs, render_html_report,
 };
@@ -10,9 +10,9 @@ use kinedex_ecosystem::{
 };
 use kinedex_network::{NetworkMode, SinkholeConfig, start_sinkhole};
 use kinedex_protocol::{
-    EventKind, ExecutionPolicy, MAX_BATCH_EVENTS, MAX_SCREENSHOT_BYTES, MAX_SCREENSHOTS_PER_RUN,
-    TelemetryEvent, TelemetrySource, WireMessage, decode_hex, encode_hex, encode_rgb24_bmp,
-    read_frame, write_frame,
+    EventKind, ExecutionPolicy, MAX_ARTIFACT_BYTES, MAX_ARTIFACTS_PER_RUN, MAX_BATCH_EVENTS,
+    MAX_SCREENSHOT_BYTES, MAX_SCREENSHOTS_PER_RUN, TelemetryEvent, TelemetrySource, WireMessage,
+    decode_hex, encode_hex, encode_rgb24_bmp, read_frame, write_frame,
 };
 use kinedex_vm::{VmBackendKind, VmConfig, create_backend};
 use serde::{Deserialize, Serialize};
@@ -113,6 +113,7 @@ impl AnalysisRequest {
                 timeout_secs: 15,
                 args: Vec::new(),
                 capture_screenshots: true,
+                collect_artifacts: true,
             },
             output_dir,
             run_vespdex: false,
@@ -145,6 +146,8 @@ pub struct AnalysisOutcome {
     pub pcap_path: Option<PathBuf>,
     #[serde(default)]
     pub screenshots: Vec<PathBuf>,
+    #[serde(default)]
+    pub quarantined_artifacts: Vec<QuarantinedArtifact>,
     pub capture: VespDexCaptureV1,
     pub report: AnalysisReport,
     pub timed_out: bool,
@@ -345,7 +348,7 @@ impl Orchestrator {
             let _ = backend.restore_snapshot(&req.vm_config).await;
         }
 
-        let (events, screenshots, timed_out, exit_code) = match exec_result {
+        let (events, screenshots, quarantined_artifacts, timed_out, exit_code) = match exec_result {
             Ok(res) => res,
             Err(OrchestratorError::Cancelled) => {
                 emit_event(&live_tx, OrchestratorEvent::Cancelled);
@@ -372,6 +375,18 @@ impl Orchestrator {
                     .map(|n| format!("screenshots/{n}"))
             })
             .collect();
+        if !quarantined_artifacts.is_empty() {
+            let art_dir = run_dir.join("artifacts");
+            tokio::fs::create_dir_all(&art_dir)
+                .await
+                .map_err(OrchestratorError::Output)?;
+            let manifest = serde_json::to_string_pretty(&quarantined_artifacts)
+                .map_err(|e| OrchestratorError::Output(std::io::Error::other(e)))?;
+            tokio::fs::write(art_dir.join("manifest.json"), format!("{manifest}\n"))
+                .await
+                .map_err(OrchestratorError::Output)?;
+        }
+        report.quarantined_artifacts = quarantined_artifacts.clone();
 
         let capture_path = run_dir.join("capture.json");
         let serialized_capture = serialize_vespdex_capture(&capture)?;
@@ -476,6 +491,7 @@ impl Orchestrator {
             asphdex_summary,
             pcap_path: pcap_path.filter(|p| p.is_file()),
             screenshots,
+            quarantined_artifacts,
             capture,
             report,
             timed_out,
@@ -506,7 +522,16 @@ async fn run_session_with_cleanup(
     sink_rx: &mut mpsc::Receiver<TelemetryEvent>,
     live_tx: &Option<broadcast::Sender<OrchestratorEvent>>,
     cancel_rx: &mut Option<watch::Receiver<bool>>,
-) -> Result<(Vec<TelemetryEvent>, Vec<PathBuf>, bool, Option<i32>), OrchestratorError> {
+) -> Result<
+    (
+        Vec<TelemetryEvent>,
+        Vec<PathBuf>,
+        Vec<QuarantinedArtifact>,
+        bool,
+        Option<i32>,
+    ),
+    OrchestratorError,
+> {
     emit_event(
         live_tx,
         OrchestratorEvent::StageChanged(AnalysisStage::WaitingForAgent),
@@ -567,6 +592,7 @@ async fn run_session_with_cleanup(
 
     let mut collected = Vec::new();
     let mut screenshots = Vec::new();
+    let mut quarantined: Vec<QuarantinedArtifact> = Vec::new();
     let mut timed_out = false;
     let mut exit_code = None;
     let deadline = tokio::time::Instant::now()
@@ -614,6 +640,47 @@ async fn run_session_with_cleanup(
                             }
                         }
                     }
+                    Ok(WireMessage::DroppedArtifact {
+                        file_name,
+                        guest_path,
+                        sha256,
+                        size_bytes: _,
+                        data_hex,
+                    }) => {
+                        if req.execution_policy.collect_artifacts
+                            && quarantined.len() < MAX_ARTIFACTS_PER_RUN
+                            && data_hex.len() <= MAX_ARTIFACT_BYTES * 2
+                            && let Ok(bytes) = decode_hex(&data_hex)
+                            && !bytes.is_empty()
+                            && bytes.len() <= MAX_ARTIFACT_BYTES
+                        {
+                            let actual_sha = compute_sha256_hex(&bytes);
+                            if actual_sha.eq_ignore_ascii_case(&sha256)
+                                && !quarantined
+                                    .iter()
+                                    .any(|q| q.sha256.eq_ignore_ascii_case(&actual_sha))
+                            {
+                                let art_dir = run_dir.join("artifacts");
+                                if tokio::fs::create_dir_all(&art_dir).await.is_ok() {
+                                    let safe_name = sanitize_quarantine_name(&file_name);
+                                    let sha_prefix = &actual_sha[..actual_sha.len().min(12)];
+                                    let q_name =
+                                        format!("{sha_prefix}_{safe_name}.kinedex-quarantine");
+                                    let q_path = art_dir.join(&q_name);
+                                    let size_u64 = bytes.len() as u64;
+                                    if tokio::fs::write(&q_path, bytes).await.is_ok() {
+                                        quarantined.push(QuarantinedArtifact {
+                                            file_name: safe_name,
+                                            guest_path,
+                                            sha256: actual_sha,
+                                            size_bytes: size_u64,
+                                            quarantine_rel_path: format!("artifacts/{q_name}"),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
                     Ok(WireMessage::ExecutionFinished { exit_code: code, timed_out: guest_to, .. }) => {
                         exit_code = code;
                         timed_out |= guest_to;
@@ -632,7 +699,31 @@ async fn run_session_with_cleanup(
         collected.push(ev);
     }
 
-    Ok((collected, screenshots, timed_out, exit_code))
+    Ok((collected, screenshots, quarantined, timed_out, exit_code))
+}
+
+fn sanitize_quarantine_name(raw: &str) -> String {
+    let base = Path::new(raw)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("dropped.bin");
+    let cleaned: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(64)
+        .collect();
+    let trimmed = cleaned.trim_matches('.');
+    if trimmed.is_empty() {
+        "dropped.bin".to_string()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 async fn run_simulated_guest(
@@ -873,6 +964,10 @@ async fn run_simulated_guest(
         }
     }
 
+    let has_dropped_dll = events
+        .iter()
+        .any(|e| e.kind == EventKind::FileWrite && e.detail.contains("payload_stage2.dll"));
+
     write_frame(&mut write_half, &WireMessage::TelemetryBatch { events }).await?;
 
     // Exercise the real Host-side UDP DNS sinkhole only for domains triggered by this sample.
@@ -887,6 +982,21 @@ async fn run_simulated_guest(
             }
         }
         tokio::time::sleep(std::time::Duration::from_millis(90)).await;
+    }
+
+    if policy.collect_artifacts && has_dropped_dll {
+        let stub = b"KINEDEX-DRYRUN-QUARANTINE-STUB";
+        write_frame(
+            &mut write_half,
+            &WireMessage::DroppedArtifact {
+                file_name: "payload_stage2.dll".to_string(),
+                guest_path: r"C:\Users\Public\AppData\Local\Temp\payload_stage2.dll".to_string(),
+                sha256: compute_sha256_hex(stub),
+                size_bytes: stub.len() as u64,
+                data_hex: encode_hex(stub),
+            },
+        )
+        .await?;
     }
 
     if policy.capture_screenshots {
@@ -1000,6 +1110,14 @@ mod tests {
         assert!(outcome.event_count >= 4);
         assert!(!outcome.screenshots.is_empty());
         assert!(outcome.screenshots[0].is_file());
+        assert!(!outcome.quarantined_artifacts.is_empty());
+        let run_dir = outcome.html_report_path.parent().unwrap();
+        assert!(run_dir.join("artifacts").join("manifest.json").is_file());
+        assert!(
+            run_dir
+                .join(&outcome.quarantined_artifacts[0].quarantine_rel_path)
+                .is_file()
+        );
         validate_vespdex_capture(&outcome.capture).unwrap();
 
         let mut saw_completed = false;

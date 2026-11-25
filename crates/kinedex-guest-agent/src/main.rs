@@ -5,8 +5,8 @@ mod win_monitor;
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use kinedex_protocol::{
-    EventKind, ExecutionPolicy, TelemetryEvent, TelemetrySource, WireMessage, decode_hex,
-    encode_hex, read_frame, write_frame,
+    EventKind, ExecutionPolicy, MAX_ARTIFACT_BYTES, MAX_ARTIFACTS_PER_RUN, TelemetryEvent,
+    TelemetrySource, WireMessage, decode_hex, encode_hex, read_frame, write_frame,
 };
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -237,12 +237,14 @@ async fn execute_staged_sample(
     let mut poll_tick = tokio::time::interval(std::time::Duration::from_millis(200));
     let mut screen_tick = tokio::time::interval(std::time::Duration::from_secs(3));
     let mut screenshot_seq = 0u32;
+    let mut artifacts_sent = 0usize;
 
     loop {
         tokio::select! {
             status = child.wait() => {
                 // Capture final flush of process/file/registry writes after exit.
-                flush_monitors(&mut proc_tracker, &mut dir_tracker, &mut reg_tracker, &tracked_pids, &ev_tx).await;
+                let sink = policy.collect_artifacts.then_some((&frame_tx, &mut artifacts_sent));
+                flush_monitors(&mut proc_tracker, &mut dir_tracker, &mut reg_tracker, &tracked_pids, &ev_tx, sink).await;
                 if policy.capture_screenshots && screenshot_seq == 0 {
                     send_desktop_screenshot(&frame_tx, &mut screenshot_seq).await;
                 }
@@ -252,7 +254,8 @@ async fn execute_staged_sample(
                 };
             }
             _ = poll_tick.tick() => {
-                flush_monitors(&mut proc_tracker, &mut dir_tracker, &mut reg_tracker, &tracked_pids, &ev_tx).await;
+                let sink = policy.collect_artifacts.then_some((&frame_tx, &mut artifacts_sent));
+                flush_monitors(&mut proc_tracker, &mut dir_tracker, &mut reg_tracker, &tracked_pids, &ev_tx, sink).await;
             }
             _ = screen_tick.tick(), if policy.capture_screenshots && screenshot_seq < 6 => {
                 send_desktop_screenshot(&frame_tx, &mut screenshot_seq).await;
@@ -262,7 +265,8 @@ async fn execute_staged_sample(
                     j.terminate_tree();
                 }
                 let _ = child.kill().await;
-                flush_monitors(&mut proc_tracker, &mut dir_tracker, &mut reg_tracker, &tracked_pids, &ev_tx).await;
+                let sink = policy.collect_artifacts.then_some((&frame_tx, &mut artifacts_sent));
+                flush_monitors(&mut proc_tracker, &mut dir_tracker, &mut reg_tracker, &tracked_pids, &ev_tx, sink).await;
                 break (None, true, None);
             }
             frame = read_frame(reader) => {
@@ -307,6 +311,7 @@ async fn flush_monitors(
     reg_tracker: &mut RegistryRunTracker,
     tracked_pids: &Arc<Mutex<HashSet<u32>>>,
     ev_tx: &mpsc::Sender<TelemetryEvent>,
+    artifact_tx: Option<(&mpsc::Sender<WireMessage>, &mut usize)>,
 ) {
     let procs = snapshot_processes();
     for ev in proc_tracker.ingest_snapshot(&procs) {
@@ -317,8 +322,30 @@ async fn flush_monitors(
         }
         let _ = ev_tx.send(ev).await;
     }
-    for ev in dir_tracker.poll_changes() {
+    let remaining = artifact_tx
+        .as_ref()
+        .map_or(0, |(_, sent)| MAX_ARTIFACTS_PER_RUN.saturating_sub(**sent));
+    let (dir_events, dropped_artifacts) =
+        dir_tracker.poll_changes_with_artifacts(remaining > 0, MAX_ARTIFACT_BYTES, remaining);
+    for ev in dir_events {
         let _ = ev_tx.send(ev).await;
+    }
+    if let Some((tx, sent)) = artifact_tx {
+        for art in dropped_artifacts {
+            if *sent >= MAX_ARTIFACTS_PER_RUN {
+                break;
+            }
+            let msg = WireMessage::DroppedArtifact {
+                file_name: art.file_name,
+                guest_path: art.guest_path,
+                sha256: art.sha256,
+                size_bytes: art.bytes.len() as u64,
+                data_hex: encode_hex(&art.bytes),
+            };
+            if tx.send(msg).await.is_ok() {
+                *sent += 1;
+            }
+        }
     }
     for ev in reg_tracker.poll_changes() {
         let _ = ev_tx.send(ev).await;

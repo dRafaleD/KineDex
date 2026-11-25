@@ -413,6 +413,7 @@ impl KineDexApp {
                     .map(str::to_string)
                     .collect(),
                 capture_screenshots: self.capture_screenshots,
+                collect_artifacts: true,
             },
             output_dir: self.output_dir.clone(),
             run_vespdex: self.run_vespdex && self.ecosystem.vespdex.is_some(),
@@ -534,6 +535,7 @@ impl KineDexApp {
                 .is_file()
                 .then(|| run_dir.join("network.pcap")),
             screenshots,
+            quarantined_artifacts: report.quarantined_artifacts.clone(),
             capture,
             report,
             timed_out: false,

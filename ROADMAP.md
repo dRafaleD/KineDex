@@ -43,3 +43,9 @@ KineDex, **Dex Ekosistemi** (AsphDex · KineDex · VespDex · Banshee) içinde d
 - [x] DGA alan adı entropi sezgisi (`KDX-NET-002` — `T1568.002`) ve tekrarlayan C2 Beaconing tespiti (`KDX-NET-003` — `T1071`)
 - [x] Saf Rust **PE Rich Header** ayrıştırıcısı (`DanS..Rich` XOR çözümü + SHA-256 `rich_hash`), Anti-VM/Anti-Debug statik kuralı (`KDX-STAT-006`) ve tek-dosya HTML hızlı indirme düğmeleri
 - [x] CLI `--arg` ve GUI **Intake** özel argüman girişi + GUI **VM & Ayarlar** etkileşimli özel MITRE kural oluşturucu (`rules/custom_rules.json`) + **PE Rich Header** tablosu
+
+## Sprint 6 — Base64/PowerShell Çözücü, Karantina Artifact Toplama, PE Anomalileri & Analist Notları (`v0.7.0`)
+- [x] Saf Rust PE **TLS Callback** (`Data Directory [9]`), bilinen **Packer Section** (`.upx`, `.aspack`, `.vmp`, `.themida`, vb.) ve **Timestomp** anomalisi tespiti (`KDX-STAT-007`) + GUI `PE & Stringler` uyarıları
+- [x] Bağımlılıksız Base64 + PowerShell `-EncodedCommand` (UTF-16LE / ASCII) otomatik dekoderi (`decode_base64`, `decode_encoded_commands`, `StaticIndicators.decoded_payloads`, `AnalysisReport.decoded_commands`) + HTML & GUI **Çözülen Komutlar** kartı
+- [x] Sınırlandırılmış karantina dosya aktarımı (`WireMessage::DroppedArtifact`, maks. 2 MiB / 8 dosya), SHA-256 doğrulamalı `artifacts/*.kinedex-quarantine` + `artifacts/manifest.json` ve kuru çalıştırma (`DryRun`) simülasyon örneği
+- [x] `kinedex-gui` **Rapor & Ekosistem** sekmesinde **Karantinaya Alınan Bırakılan Dosyalar** kartı (SHA-256 kopyala + karantina klasörü aç) ve vaka başına kalıcı **Analist Notları** (`analyst-notes.md`)

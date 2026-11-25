@@ -15,7 +15,8 @@
 2. `ExecuteSample`: Host örnek baytlarını (veya staging adını), SHA-256 doğrulamasını ve `ExecutionPolicy` (timeout, gizli pencere, `--arg` argümanları) bilgilerini gönderir.
 3. `TelemetryBatch`: Guest çalışma süresince yakaladığı `TelemetryEvent` kayıtlarını periyodik olarak Host'a akıtır.
 4. `ScreenshotFrame`: Guest GDI masaüstü yakalamasından üretilen RGB24 BMP karelerini sınırlandırılmış boyutta Host'a (`runs/<case_id>/screenshots/frame_NNN.bmp`) aktarır.
-5. `ExecutionFinished` / `Heartbeat`: Örnek sonlandığında veya timeout dolduğunda durum bildirir.
+5. `DroppedArtifact`: Guest içinde bırakılan yürütülebilir/betik dosyaların ham baytlarını boyut ve sayı sınırları (`MAX_ARTIFACT_BYTES = 2 MiB`, `MAX_ARTIFACTS_PER_RUN = 8`) içinde SHA-256 özetiyle Host'a aktarır. Host SHA-256 doğrulamasından sonra dosyayı çalıştırılamaz `.kinedex-quarantine` uzantısıyla `runs/<case_id>/artifacts/` altına yazar ve `artifacts/manifest.json` listesini günceller.
+6. `ExecutionFinished` / `Heartbeat`: Örnek sonlandığında veya timeout dolduğunda durum bildirir.
 
 ## 3. VespDex & AsphDex Ekosistem Uyumu (`kinedex-ecosystem`)
 
@@ -36,7 +37,7 @@ Bu sayede KineDex'in ürettiği `capture.json` doğrudan:
 
 ## 4. Statik PE Derin Analizi & Tespit Dışa Aktarımı (`kinedex-analyzer`)
 
-`#![forbid(unsafe_code)]` güvencesiyle Data Directory `[0]` Export Table (EAT), Data Directory `[1]` Import Table (`PE32` / `PE32+`), Data Directory `[4]` Authenticode Sertifika Tablosu, COFF `TimeDateStamp`, CodeView `RSDS` `.pdb` yolu, `DanS..Rich` **PE Rich Header** (`rich_hash`, `rich_entries`), Overlay boyutu/entropisi (`KDX-STAT-005`), Anti-VM/Anti-Debug izleri (`KDX-STAT-006`) ve normalize edilmiş `dll_stem.func` dizisinden `SHA-256` **Import Hash** (`import_hash`) üretilir; IAT API listesi `KDX-STAT-003` kuralıyla çapraz denetlenir. Dinamik kural motoru 30 yerleşik MITRE ATT&CK kuralı (`rules/default_rules.json`), GUI Rule Builder ile yönetilen `rules/custom_rules.json`, **DGA** (`KDX-NET-002`) ve **C2 Beaconing** (`KDX-NET-003`) sezgiselleriyle çalışır; `STIX 2.1`, **YARA** (`rule.yar`), **Sigma YAML** (`sigma-rule.yml`), Defanged IOC, Markdown ve yerleşik hızlı indirme düğmeli `report.html` üretir.
+`#![forbid(unsafe_code)]` güvencesiyle Data Directory `[0]` Export Table (EAT), Data Directory `[1]` Import Table (`PE32` / `PE32+`), Data Directory `[4]` Authenticode Sertifika Tablosu, Data Directory `[9]` TLS Callback tablosu, bilinen packer section imzaları ve COFF `TimeDateStamp` timestomp sezgisi (`KDX-STAT-007`), CodeView `RSDS` `.pdb` yolu, `DanS..Rich` **PE Rich Header** (`rich_hash`, `rich_entries`), Overlay boyutu/entropisi (`KDX-STAT-005`), Anti-VM/Anti-Debug izleri (`KDX-STAT-006`) ve normalize edilmiş `dll_stem.func` dizisinden `SHA-256` **Import Hash** (`import_hash`) üretilir; IAT API listesi `KDX-STAT-003` kuralıyla çapraz denetlenir. Saf Rust RFC 4648 Base64 dekoderi hem statik stringler içindeki gizli yükleri (`StaticIndicators.decoded_payloads`) hem de PowerShell `-EncodedCommand` UTF-16LE/ASCII komutlarını (`AnalysisReport.decoded_commands`) otomatik çözer. Dinamik kural motoru 30 yerleşik MITRE ATT&CK kuralı (`rules/default_rules.json`), GUI Rule Builder ile yönetilen `rules/custom_rules.json`, **DGA** (`KDX-NET-002`) ve **C2 Beaconing** (`KDX-NET-003`) sezgiselleriyle çalışır; `STIX 2.1`, **YARA** (`rule.yar`), **Sigma YAML** (`sigma-rule.yml`), Defanged IOC, Markdown ve yerleşik hızlı indirme düğmeli `report.html` üretir. Ayrıca `kinedex-gui`, her vaka klasöründe (`runs/<case_id>/analyst-notes.md`) kalıcı analist inceleme notları tutar.
 
 ## 5. Aşamalı Guest Telemetri Mimarisi (`kinedex-guest-agent`)
 

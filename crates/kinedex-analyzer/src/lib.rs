@@ -1452,9 +1452,6 @@ pub fn analyze_telemetry(
         }
 
         let mut pe_anomalies = Vec::new();
-        if pe.has_tls_callbacks {
-            pe_anomalies.push("TLS Callback Directory present".to_string());
-        }
         if !pe.packer_sections.is_empty() {
             pe_anomalies.push(format!(
                 "packer sections: {}",
@@ -1463,6 +1460,14 @@ pub fn analyze_telemetry(
         }
         if let Some(hint) = &pe.timestomp_hint {
             pe_anomalies.push(hint.clone());
+        }
+        if pe.has_tls_callbacks
+            && (pe.high_entropy_packed_hint
+                || !pe.packer_sections.is_empty()
+                || pe.timestomp_hint.is_some())
+        {
+            pe_anomalies
+                .push("TLS Callback Directory present alongside packed/anomalous PE".to_string());
         }
         if !pe_anomalies.is_empty() {
             findings.push(BehavioralFinding {
@@ -1734,11 +1739,16 @@ pub fn render_html_report(report: &AnalysisReport, events: &[TelemetryEvent]) ->
                     pe.overlay_bytes, pe.overlay_entropy
                 ));
             }
-            if pe.has_tls_callbacks || !pe.packer_sections.is_empty() || pe.timestomp_hint.is_some()
+            if pe.has_tls_callbacks {
+                base.push_str(" · <strong>TLS Dir:</strong> Present");
+            }
+            if !pe.packer_sections.is_empty()
+                || pe.timestomp_hint.is_some()
+                || (pe.has_tls_callbacks && pe.high_entropy_packed_hint)
             {
                 let mut anom = Vec::new();
-                if pe.has_tls_callbacks {
-                    anom.push("TLS Callbacks".to_string());
+                if pe.has_tls_callbacks && pe.high_entropy_packed_hint {
+                    anom.push("TLS Callbacks (packed PE)".to_string());
                 }
                 if !pe.packer_sections.is_empty() {
                     anom.push(format!("Packer: {}", pe.packer_sections.join(", ")));
@@ -2477,6 +2487,35 @@ mod tests {
         );
         let html = render_html_report(&report, &[]);
         assert!(html.contains("PE Anomalileri"));
+    }
+
+    #[test]
+    fn benign_crt_tls_directory_does_not_trigger_kdx_stat_007() {
+        let mut pe = vec![0u8; 0x600];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
+        pe[0x86..0x88].copy_from_slice(&1u16.to_le_bytes());
+        pe[0x88..0x8c].copy_from_slice(&1_750_000_000u32.to_le_bytes());
+        pe[0x94..0x96].copy_from_slice(&0xf0u16.to_le_bytes());
+        pe[0x98..0x9a].copy_from_slice(&0x020bu16.to_le_bytes());
+        pe[0x98 + 108..0x98 + 112].copy_from_slice(&16u32.to_le_bytes());
+        pe[0x98 + 112 + 72..0x98 + 112 + 76].copy_from_slice(&0x2000u32.to_le_bytes());
+        pe[0x98 + 112 + 76..0x98 + 112 + 80].copy_from_slice(&40u32.to_le_bytes());
+
+        let sec_off = 0x98 + 0xf0;
+        pe[sec_off..sec_off + 5].copy_from_slice(b".text");
+        pe[sec_off + 36..sec_off + 40].copy_from_slice(&0x6000_0020u32.to_le_bytes());
+
+        let report = analyze_telemetry("case-crt-tls", &"e".repeat(64), &pe, &[]);
+        let meta = report.static_pe.as_ref().expect("static_pe");
+        assert!(meta.has_tls_callbacks);
+        assert_eq!(report.risk_score, 0);
+        assert!(
+            !report.findings.iter().any(|f| f.rule_id == "KDX-STAT-007"),
+            "benign CRT TLS directory must not trigger KDX-STAT-007"
+        );
     }
 
     #[test]

@@ -2,6 +2,13 @@
 
 Tüm önemli KineDex değişiklikleri bu dosyada belgelenir.
 
+## [0.7.0] - 2026-11-25
+### Added
+- **PE TLS Callback, Packer Section & Timestomp (`KDX-STAT-007`):** `#![forbid(unsafe_code)]` altında Data Directory `[9]` TLS callback tespiti (`has_tls_callbacks`), bilinen packer/crypter section imzaları (`.upx`, `.aspack`, `.vmp`, `.themida`, `.enigma`, vb. → `packer_sections`) ve sahte/gelecek/milattan eski COFF derleme zamanı tespiti (`timestomp_hint`) + GUI `PE & Stringler` ve `report.html` uyarıları
+- **Otomatik Base64 & PowerShell `-EncodedCommand` Çözücü (`kinedex-analyzer`):** Saf Rust RFC 4648 Base64 çözücü (`decode_base64`), çalışma zamanı PowerShell `-enc`/`-EncodedCommand` UTF-16LE/ASCII çözümleyici (`decode_encoded_commands`), statik string Base64 tarayıcısı (`StaticIndicators.decoded_payloads`), `kinedex-report.json` içinde `decodedCommands`, `report.html` tabloları ve GUI **Çözülen Komutlar** / **Çözülen Statik Base64 Yükleri** kartları
+- **Karantinaya Alınan Bırakılan Artifact Transferi (`kinedex-protocol`, `kinedex-guest-agent`, `kinedex-orchestrator`):** Guest VM'den Host'a güvenli sınırlarla (`MAX_ARTIFACT_BYTES = 2 MiB`, `MAX_ARTIFACTS_PER_RUN = 8`) ham bayt transferi (`WireMessage::DroppedArtifact`), Host tarafında SHA-256 bütünlük doğrulaması, çalıştırılamaz `.kinedex-quarantine` uzantısıyla `runs/<case_id>/artifacts/` altına kayıt, `artifacts/manifest.json` dökümü ve `DryRun` simülasyon desteği
+- **Karantina Görüntüleyici & Kalıcı Analist Notları (`kinedex-gui`):** `Rapor & Ekosistem` panelinde **Karantinaya Alınan Bırakılan Dosyalar** kartı (SHA-256 kopyalama + karantina klasörü açma) ve her analiz klasöründe (`analyst-notes.md`) kalıcı olarak saklanan/yüklenen çok satırlı Markdown **Analist Notları** düzenleyicisi
+
 ## [0.6.0] - 2026-11-25
 ### Added
 - **Ağ Derinliği (`kinedex-network`):** TLS `ClientHello` **JA3** parmak izi (`parse_tls_client_hello`: TLS sürümü, şifre sayısı, uzantılar, eliptik eğriler, GREASE filtreleme) ve **HTTP** istek ayrıştırıcısı (`parse_http_request`: metot, yol, `Host` → otomatik `DnsQuery` IOC, `User-Agent`)

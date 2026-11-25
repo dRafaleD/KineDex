@@ -508,6 +508,16 @@ pub fn render_pe_and_strings(app: &mut KineDexApp, ui: &mut egui::Ui) {
                         pe.overlay_bytes, pe.overlay_entropy
                     ));
                 }
+                if pe.has_tls_callbacks {
+                    ui.monospace(format!(
+                        "TLS Dir   : {}",
+                        t(
+                            lang,
+                            "Mevcut (Data Directory [9])",
+                            "Present (Data Directory [9])"
+                        )
+                    ));
+                }
             }
             if pe.high_entropy_packed_hint {
                 ui.colored_label(
@@ -519,13 +529,17 @@ pub fn render_pe_and_strings(app: &mut KineDexApp, ui: &mut egui::Ui) {
                     ),
                 );
             }
-            if pe.has_tls_callbacks {
+            if pe.has_tls_callbacks
+                && (pe.high_entropy_packed_hint
+                    || !pe.packer_sections.is_empty()
+                    || pe.timestomp_hint.is_some())
+            {
                 ui.colored_label(
                     pal.warn,
                     t(
                         lang,
-                        "Uyarı: PE TLS Callback dizisi tespit edildi (EntryPoint öncesi yürütme riski).",
-                        "Warning: PE TLS Callbacks detected (pre-EntryPoint execution risk).",
+                        "Uyarı: Pakelenmiş/anomalili PE içinde TLS Callback dizisi tespit edildi.",
+                        "Warning: PE TLS Callbacks detected alongside packed/anomalous PE.",
                     ),
                 );
             }
@@ -546,7 +560,10 @@ pub fn render_pe_and_strings(app: &mut KineDexApp, ui: &mut egui::Ui) {
             if let Some(hint) = &pe.timestomp_hint {
                 ui.colored_label(
                     pal.warn,
-                    format!("{}: {hint}", t(lang, "Timestomp Şüphesi", "Timestomp Anomaly")),
+                    format!(
+                        "{}: {hint}",
+                        t(lang, "Timestomp Şüphesi", "Timestomp Anomaly")
+                    ),
                 );
             }
         });

@@ -69,12 +69,17 @@ impl NavPanel {
     }
 }
 
+#[derive(Clone)]
 pub struct HistoryEntry {
     pub case_id: String,
+    pub sample_sha256: String,
     pub risk_score: u8,
     pub verdict: String,
     pub event_count: usize,
     pub run_dir: PathBuf,
+    pub tags: Vec<String>,
+    pub imphash: Option<String>,
+    pub mitre_ids: Vec<String>,
 }
 
 pub struct KineDexApp {
@@ -1231,12 +1236,25 @@ pub fn scan_run_history(output_dir: &Path) -> Vec<HistoryEntry> {
             continue;
         };
         if let Ok(rep) = serde_json::from_str::<AnalysisReport>(&raw) {
+            let mut mitre_set = std::collections::BTreeSet::new();
+            for f in &rep.findings {
+                if let Some(code) = f.mitre_technique.split_whitespace().next()
+                    && !code.is_empty()
+                {
+                    mitre_set.insert(code.to_string());
+                }
+            }
+            let imphash = rep.static_pe.as_ref().and_then(|pe| pe.import_hash.clone());
             out.push(HistoryEntry {
                 case_id: rep.case_id,
+                sample_sha256: rep.sample_sha256,
                 risk_score: rep.risk_score,
                 verdict: rep.verdict,
                 event_count: rep.total_events,
                 run_dir: dir,
+                tags: rep.tags,
+                imphash,
+                mitre_ids: mitre_set.into_iter().collect(),
             });
         }
     }

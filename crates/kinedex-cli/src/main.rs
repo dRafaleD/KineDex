@@ -1,8 +1,9 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use kinedex_analyzer::{
-    AnalysisReport, Severity, render_defanged_iocs, render_markdown_summary, render_sigma_rule,
-    render_stix_bundle, render_yara_rule,
+    AnalysisReport, Severity, render_attack_navigator_layer, render_defanged_iocs,
+    render_markdown_summary, render_misp_event, render_sigma_rule, render_stix_bundle,
+    render_yara_rule,
     rules::{RuleDefinition, load_rules},
 };
 use kinedex_ecosystem::{VespDexCaptureV1, discover_ecosystem_tools, validate_vespdex_capture};
@@ -120,6 +121,23 @@ enum Commands {
         #[arg(long)]
         validate: bool,
     },
+    /// Search archived KineDex runs by query, MITRE ID, behavioral tag, ImpHash, or minimum risk
+    Search {
+        #[arg(default_value = "./runs")]
+        runs_dir: PathBuf,
+        #[arg(long)]
+        query: Option<String>,
+        #[arg(long)]
+        mitre: Option<String>,
+        #[arg(long)]
+        tag: Option<String>,
+        #[arg(long)]
+        imphash: Option<String>,
+        #[arg(long, default_value_t = 0)]
+        min_risk: u8,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -129,6 +147,8 @@ enum ExportFormat {
     Markdown,
     Yara,
     Sigma,
+    Navigator,
+    Misp,
 }
 
 #[tokio::main]
@@ -356,6 +376,10 @@ async fn main() -> Result<()> {
                 ExportFormat::Markdown => ("summary.md", render_markdown_summary(&report)),
                 ExportFormat::Yara => ("rule.yar", render_yara_rule(&report)),
                 ExportFormat::Sigma => ("sigma-rule.yml", render_sigma_rule(&report)),
+                ExportFormat::Navigator => {
+                    ("attack-layer.json", render_attack_navigator_layer(&report))
+                }
+                ExportFormat::Misp => ("misp-event.json", render_misp_event(&report)),
             };
             let out_path = out.unwrap_or_else(|| target_dir.join(default_name));
             std::fs::write(&out_path, rendered)
@@ -505,6 +529,43 @@ async fn main() -> Result<()> {
                     r.mitre_technique,
                     r.title
                 );
+            }
+        }
+        Commands::Search {
+            runs_dir,
+            query,
+            mitre,
+            tag,
+            imphash,
+            min_risk,
+            json,
+        } => {
+            let filters = SearchFilters {
+                query,
+                mitre,
+                tag,
+                imphash,
+                min_risk,
+            };
+            let matches = search_reports_in_dir(&runs_dir, &filters)?;
+            if json {
+                let rows: Vec<serde_json::Value> = matches
+                    .iter()
+                    .map(|rep| {
+                        serde_json::json!({
+                            "caseId": rep.case_id,
+                            "sha256": rep.sample_sha256,
+                            "riskScore": rep.risk_score,
+                            "verdict": rep.verdict,
+                            "tags": rep.tags,
+                            "importHash": rep.static_pe.as_ref().and_then(|p| p.import_hash.as_deref()),
+                            "findingCount": rep.findings.len(),
+                        })
+                    })
+                    .collect();
+                println!("{}", serde_json::to_string_pretty(&rows)?);
+            } else {
+                print_search_results(&matches);
             }
         }
     }
@@ -688,13 +749,262 @@ fn truncate_col(val: &str, max: usize) -> String {
     }
 }
 
+#[derive(Debug, Default)]
+struct SearchFilters {
+    query: Option<String>,
+    mitre: Option<String>,
+    tag: Option<String>,
+    imphash: Option<String>,
+    min_risk: u8,
+}
+
+fn report_matches_query(rep: &AnalysisReport, q_lower: &str) -> bool {
+    if rep.case_id.to_ascii_lowercase().contains(q_lower)
+        || rep.sample_sha256.to_ascii_lowercase().contains(q_lower)
+        || rep.verdict.to_ascii_lowercase().contains(q_lower)
+        || rep
+            .tags
+            .iter()
+            .any(|t| t.to_ascii_lowercase().contains(q_lower))
+    {
+        return true;
+    }
+    if let Some(pe) = &rep.static_pe
+        && (pe
+            .import_hash
+            .as_deref()
+            .is_some_and(|h| h.to_ascii_lowercase().contains(q_lower))
+            || pe
+                .rich_hash
+                .as_deref()
+                .is_some_and(|h| h.to_ascii_lowercase().contains(q_lower))
+            || pe
+                .pdb_path
+                .as_deref()
+                .is_some_and(|p| p.to_ascii_lowercase().contains(q_lower)))
+    {
+        return true;
+    }
+    if rep.findings.iter().any(|f| {
+        f.rule_id.to_ascii_lowercase().contains(q_lower)
+            || f.title.to_ascii_lowercase().contains(q_lower)
+            || f.mitre_technique.to_ascii_lowercase().contains(q_lower)
+            || f.evidence
+                .iter()
+                .any(|e| e.to_ascii_lowercase().contains(q_lower))
+    }) {
+        return true;
+    }
+    if rep
+        .decoded_commands
+        .iter()
+        .any(|d| d.decoded_text.to_ascii_lowercase().contains(q_lower))
+    {
+        return true;
+    }
+    rep.iocs
+        .domains
+        .iter()
+        .chain(rep.iocs.network_endpoints.iter())
+        .chain(rep.iocs.dropped_files.iter())
+        .chain(rep.iocs.registry_keys.iter())
+        .chain(rep.iocs.commands.iter())
+        .any(|s| s.to_ascii_lowercase().contains(q_lower))
+}
+
+fn search_reports_in_dir(runs_dir: &Path, filters: &SearchFilters) -> Result<Vec<AnalysisReport>> {
+    if !runs_dir.is_dir() {
+        anyhow::bail!("runs directory does not exist: {}", runs_dir.display());
+    }
+    let q_lower = filters.query.as_deref().map(str::to_ascii_lowercase);
+    let m_lower = filters.mitre.as_deref().map(str::to_ascii_lowercase);
+    let t_lower = filters.tag.as_deref().map(str::to_ascii_lowercase);
+    let i_lower = filters.imphash.as_deref().map(str::to_ascii_lowercase);
+
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(runs_dir)
+        .with_context(|| format!("failed to read runs directory {}", runs_dir.display()))?
+    {
+        let dir = entry?.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let report_path = dir.join("kinedex-report.json");
+        let Ok(raw) = std::fs::read_to_string(&report_path) else {
+            continue;
+        };
+        let Ok(rep) = serde_json::from_str::<AnalysisReport>(&raw) else {
+            continue;
+        };
+        if rep.risk_score < filters.min_risk {
+            continue;
+        }
+        if let Some(tag) = &t_lower
+            && !rep
+                .tags
+                .iter()
+                .any(|t| t.to_ascii_lowercase().contains(tag))
+        {
+            continue;
+        }
+        if let Some(mitre) = &m_lower
+            && !rep
+                .findings
+                .iter()
+                .any(|f| f.mitre_technique.to_ascii_lowercase().contains(mitre))
+        {
+            continue;
+        }
+        if let Some(imph) = &i_lower
+            && !rep
+                .static_pe
+                .as_ref()
+                .and_then(|p| p.import_hash.as_deref())
+                .is_some_and(|h| h.to_ascii_lowercase().contains(imph))
+        {
+            continue;
+        }
+        if let Some(q) = &q_lower
+            && !report_matches_query(&rep, q)
+        {
+            continue;
+        }
+        out.push(rep);
+    }
+    out.sort_by(|a, b| {
+        b.risk_score
+            .cmp(&a.risk_score)
+            .then_with(|| a.case_id.cmp(&b.case_id))
+    });
+    Ok(out)
+}
+
+fn print_search_results(matches: &[AnalysisReport]) {
+    println!(
+        "=== KineDex Threat-Hunt Search ({} match) ===",
+        matches.len()
+    );
+    if matches.is_empty() {
+        println!("(eşleşen analiz kaydı bulunamadı)");
+        return;
+    }
+    println!(
+        "{:<22} | {:>7} | {:<28} | {:<18} | SHA-256",
+        "Case ID", "Risk", "Tags", "MITRE"
+    );
+    println!("{}", "-".repeat(102));
+    for rep in matches {
+        let tags_str = if rep.tags.is_empty() {
+            "-".to_string()
+        } else {
+            rep.tags.join(",")
+        };
+        let mitre_set: BTreeSet<&str> = rep
+            .findings
+            .iter()
+            .filter_map(|f| f.mitre_technique.split_whitespace().next())
+            .collect();
+        let mitre_str = if mitre_set.is_empty() {
+            "-".to_string()
+        } else {
+            mitre_set.into_iter().collect::<Vec<_>>().join(",")
+        };
+        let sha_short = &rep.sample_sha256[..rep.sample_sha256.len().min(16)];
+        println!(
+            "{:<22} | {:>3}/100 | {:<28} | {:<18} | {}...",
+            truncate_col(&rep.case_id, 22),
+            rep.risk_score,
+            truncate_col(&tags_str, 28),
+            truncate_col(&mitre_str, 18),
+            sha_short
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kinedex_analyzer::{BehavioralFinding, ExtractedIocs};
 
     #[test]
     fn validates_embedded_repo_rules_directory() {
         let repo_rules = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rules");
         validate_rules_dir(&repo_rules).expect("default_rules.json validates cleanly");
+    }
+
+    #[test]
+    fn search_reports_filters_by_tag_mitre_and_min_risk() {
+        let root =
+            std::env::temp_dir().join(format!("kinedex-cli-search-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let run_a = root.join("kinedex-clean");
+        let run_b = root.join("kinedex-dropper");
+        std::fs::create_dir_all(&run_a).unwrap();
+        std::fs::create_dir_all(&run_b).unwrap();
+
+        let clean = AnalysisReport {
+            case_id: "kinedex-clean".to_string(),
+            sample_sha256: "0".repeat(64),
+            sample_size_bytes: 100,
+            risk_score: 0,
+            verdict: "Clean".to_string(),
+            static_pe: None,
+            findings: Vec::new(),
+            iocs: ExtractedIocs::default(),
+            total_events: 0,
+            suite_correlation: None,
+            screenshots: Vec::new(),
+            decoded_commands: Vec::new(),
+            quarantined_artifacts: Vec::new(),
+            tags: Vec::new(),
+            kill_chain: Vec::new(),
+        };
+        let dropper = AnalysisReport {
+            case_id: "kinedex-dropper".to_string(),
+            sample_sha256: "f".repeat(64),
+            sample_size_bytes: 2048,
+            risk_score: 90,
+            verdict: "High Risk".to_string(),
+            static_pe: None,
+            findings: vec![BehavioralFinding {
+                rule_id: "KDX-DYN-003".to_string(),
+                title: "Dropper".to_string(),
+                mitre_technique: "T1105 (Ingress Tool Transfer)".to_string(),
+                severity: Severity::High,
+                evidence: vec![r"C:\Temp\drop.dll".to_string()],
+            }],
+            iocs: ExtractedIocs::default(),
+            total_events: 4,
+            suite_correlation: None,
+            screenshots: Vec::new(),
+            decoded_commands: Vec::new(),
+            quarantined_artifacts: Vec::new(),
+            tags: vec!["dropper".to_string()],
+            kill_chain: Vec::new(),
+        };
+        std::fs::write(
+            run_a.join("kinedex-report.json"),
+            serde_json::to_string(&clean).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            run_b.join("kinedex-report.json"),
+            serde_json::to_string(&dropper).unwrap(),
+        )
+        .unwrap();
+
+        let found = search_reports_in_dir(
+            &root,
+            &SearchFilters {
+                tag: Some("dropper".to_string()),
+                mitre: Some("T1105".to_string()),
+                min_risk: 50,
+                ..Default::default()
+            },
+        )
+        .expect("search");
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].case_id, "kinedex-dropper");
     }
 }

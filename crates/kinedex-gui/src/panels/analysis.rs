@@ -3,8 +3,9 @@ use crate::i18n::t;
 use crate::widgets::{card_frame, pill_badge};
 use eframe::egui;
 use kinedex_analyzer::{
-    Severity, defang_indicator, format_pe_timestamp, render_defanged_iocs, render_markdown_summary,
-    render_sigma_rule, render_stix_bundle, render_yara_rule,
+    Severity, defang_indicator, format_pe_timestamp, render_attack_navigator_layer,
+    render_defanged_iocs, render_markdown_summary, render_misp_event, render_sigma_rule,
+    render_stix_bundle, render_yara_rule,
 };
 use std::collections::BTreeMap;
 
@@ -364,6 +365,50 @@ pub fn render_iocs(app: &mut KineDexApp, ui: &mut egui::Ui) {
                     .to_string(),
                 );
             }
+            if ui
+                .button(t(lang, "ATT&CK Navigator Kaydet", "Save ATT&CK Navigator"))
+                .clicked()
+                && let Some(path) = rfd::FileDialog::new()
+                    .set_file_name("attack-layer.json")
+                    .save_file()
+            {
+                match std::fs::write(&path, render_attack_navigator_layer(&report)) {
+                    Ok(()) => {
+                        app.status_toast = Some(format!(
+                            "{}: {}",
+                            t(
+                                lang,
+                                "ATT&CK Navigator kaydedildi",
+                                "ATT&CK Navigator saved"
+                            ),
+                            path.display()
+                        ));
+                    }
+                    Err(err) => {
+                        app.last_error = Some(format!("Navigator error: {err}"));
+                    }
+                }
+            }
+            if ui
+                .button(t(lang, "MISP JSON Kaydet", "Save MISP JSON"))
+                .clicked()
+                && let Some(path) = rfd::FileDialog::new()
+                    .set_file_name("misp-event.json")
+                    .save_file()
+            {
+                match std::fs::write(&path, render_misp_event(&report)) {
+                    Ok(()) => {
+                        app.status_toast = Some(format!(
+                            "{}: {}",
+                            t(lang, "MISP JSON kaydedildi", "MISP JSON saved"),
+                            path.display()
+                        ));
+                    }
+                    Err(err) => {
+                        app.last_error = Some(format!("MISP error: {err}"));
+                    }
+                }
+            }
         });
     });
     ui.add_space(6.0);
@@ -567,6 +612,34 @@ pub fn render_pe_and_strings(app: &mut KineDexApp, ui: &mut egui::Ui) {
                 );
             }
         });
+        if let Some(vi) = &pe.version_info
+            && !vi.is_empty()
+        {
+            ui.add_space(8.0);
+            card_frame(pal).show(ui, |ui| {
+                ui.strong(t(
+                    lang,
+                    "PE Sürüm Bilgisi (Version Info)",
+                    "PE Version Info (VS_VERSION_INFO)",
+                ));
+                ui.add_space(4.0);
+                if let Some(v) = &vi.company_name {
+                    ui.monospace(format!("CompanyName      : {v}"));
+                }
+                if let Some(v) = &vi.original_filename {
+                    ui.monospace(format!("OriginalFilename : {v}"));
+                }
+                if let Some(v) = &vi.file_description {
+                    ui.monospace(format!("FileDescription  : {v}"));
+                }
+                if let Some(v) = &vi.product_name {
+                    ui.monospace(format!("ProductName      : {v}"));
+                }
+                if let Some(v) = &vi.file_version {
+                    ui.monospace(format!("FileVersion      : {v}"));
+                }
+            });
+        }
         if !pe.rich_entries.is_empty() {
             ui.add_space(8.0);
             card_frame(pal).show(ui, |ui| {

@@ -11,7 +11,7 @@ use kinedex_ecosystem::{
 use kinedex_protocol::EventKind;
 use kinedex_vm::VmBackendKind;
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 pub fn render_reports(app: &mut KineDexApp, ui: &mut egui::Ui) {
     app.sync_screenshot_textures(ui.ctx());
@@ -411,8 +411,8 @@ pub fn render_history(app: &mut KineDexApp, ui: &mut egui::Ui) {
             ui.label(t(lang, "Ara:", "Search:"));
             ui.add(
                 egui::TextEdit::singleline(&mut app.history_search)
-                    .desired_width(180.0)
-                    .hint_text("case / sha / verdict"),
+                    .desired_width(210.0)
+                    .hint_text("case / sha / tag / mitre / imphash"),
             );
             if !app.history_search.is_empty() && ui.small_button("×").clicked() {
                 app.history_search.clear();
@@ -445,26 +445,14 @@ pub fn render_history(app: &mut KineDexApp, ui: &mut egui::Ui) {
         return;
     }
 
-    let entries: Vec<(String, u8, String, usize, PathBuf)> = app
-        .history
-        .iter()
-        .map(|h| {
-            (
-                h.case_id.clone(),
-                h.risk_score,
-                h.verdict.clone(),
-                h.event_count,
-                h.run_dir.clone(),
-            )
-        })
-        .collect();
+    let entries = app.history.clone();
 
     if let (Some(a_idx), Some(b_idx)) = (app.compare_run_a, app.compare_run_b)
         && a_idx != b_idx
         && let (Some(entry_a), Some(entry_b)) = (entries.get(a_idx), entries.get(b_idx))
         && let (Ok(raw_a), Ok(raw_b)) = (
-            std::fs::read_to_string(entry_a.4.join("kinedex-report.json")),
-            std::fs::read_to_string(entry_b.4.join("kinedex-report.json")),
+            std::fs::read_to_string(entry_a.run_dir.join("kinedex-report.json")),
+            std::fs::read_to_string(entry_b.run_dir.join("kinedex-report.json")),
         )
         && let (Ok(rep_a), Ok(rep_b)) = (
             serde_json::from_str::<AnalysisReport>(&raw_a),
@@ -586,7 +574,8 @@ pub fn render_history(app: &mut KineDexApp, ui: &mut egui::Ui) {
 
     let query = app.history_search.trim().to_ascii_lowercase();
     let mut shown = 0usize;
-    for (idx, (case_id, risk, verdict, ev_count, dir)) in entries.into_iter().enumerate() {
+    for (idx, entry) in entries.into_iter().enumerate() {
+        let risk = entry.risk_score;
         let verdict_ok = match app.history_verdict_filter {
             1 => risk >= 70,
             2 => (35..70).contains(&risk),
@@ -596,20 +585,34 @@ pub fn render_history(app: &mut KineDexApp, ui: &mut egui::Ui) {
         if !verdict_ok {
             continue;
         }
-        if !query.is_empty()
-            && !case_id.to_ascii_lowercase().contains(&query)
-            && !verdict.to_ascii_lowercase().contains(&query)
-            && !dir
+        let query_matches = query.is_empty()
+            || entry.case_id.to_ascii_lowercase().contains(&query)
+            || entry.verdict.to_ascii_lowercase().contains(&query)
+            || entry.sample_sha256.to_ascii_lowercase().contains(&query)
+            || entry
+                .imphash
+                .as_deref()
+                .is_some_and(|h| h.to_ascii_lowercase().contains(&query))
+            || entry
+                .tags
+                .iter()
+                .any(|tg| tg.to_ascii_lowercase().contains(&query))
+            || entry
+                .mitre_ids
+                .iter()
+                .any(|id| id.to_ascii_lowercase().contains(&query))
+            || entry
+                .run_dir
                 .display()
                 .to_string()
                 .to_ascii_lowercase()
-                .contains(&query)
-        {
+                .contains(&query);
+        if !query_matches {
             continue;
         }
         shown += 1;
         card_frame(pal).show(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let score_col = if risk >= 70 {
                     pal.error
                 } else if risk >= 35 {
@@ -618,20 +621,25 @@ pub fn render_history(app: &mut KineDexApp, ui: &mut egui::Ui) {
                     pal.accent
                 };
                 pill_badge(ui, &format!("{risk}/100"), score_col, score_col, pal.active);
-                ui.strong(&case_id);
+                ui.strong(&entry.case_id);
                 ui.label(
                     egui::RichText::new(format!(
-                        "{ev_count} {} · {verdict}",
-                        t(lang, "olay", "events")
+                        "{} {} · {}",
+                        entry.event_count,
+                        t(lang, "olay", "events"),
+                        entry.verdict
                     ))
                     .color(pal.muted),
                 );
+                for tg in entry.tags.iter().take(5) {
+                    pill_badge(ui, tg, pal.info, pal.line, pal.surface);
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button(t(lang, "İncele ↗", "Inspect ↗")).clicked() {
-                        app.load_history_run(&dir);
+                        app.load_history_run(&entry.run_dir);
                     }
                     if ui.button(t(lang, "Klasör", "Folder")).clicked() {
-                        crate::app::open_with_os(&dir);
+                        crate::app::open_with_os(&entry.run_dir);
                     }
                     let sel_b = app.compare_run_b == Some(idx);
                     if ui.selectable_label(sel_b, "B").clicked() {

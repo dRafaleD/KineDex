@@ -1,8 +1,8 @@
-use crate::app::{KineDexApp, NavPanel, open_with_os};
+use crate::app::{KineDexApp, NavPanel, open_with_os, severity_color};
 use crate::i18n::{t, verdict_label};
 use crate::widgets::{card_frame, draw_threat_gauge, pill_badge};
 use eframe::egui;
-use kinedex_analyzer::{render_defanged_iocs, render_stix_bundle};
+use kinedex_analyzer::{render_attack_navigator_layer, render_defanged_iocs, render_stix_bundle};
 use std::collections::BTreeSet;
 
 pub fn render(app: &mut KineDexApp, ui: &mut egui::Ui) {
@@ -121,6 +121,30 @@ pub fn render(app: &mut KineDexApp, ui: &mut egui::Ui) {
                         .to_string(),
                     );
                 }
+                if ui.button("ATT&CK Navigator").clicked() {
+                    let run_dir = outcome.html_report_path.parent().map_or_else(
+                        || app.output_dir.join(&outcome.case_id),
+                        std::path::Path::to_path_buf,
+                    );
+                    let nav_path = run_dir.join("attack-layer.json");
+                    match std::fs::write(&nav_path, render_attack_navigator_layer(&outcome.report))
+                    {
+                        Ok(()) => {
+                            app.status_toast = Some(format!(
+                                "{}: {}",
+                                t(
+                                    lang,
+                                    "ATT&CK Navigator katmanı kaydedildi",
+                                    "Saved ATT&CK Navigator layer"
+                                ),
+                                nav_path.display()
+                            ));
+                        }
+                        Err(err) => {
+                            app.last_error = Some(err.to_string());
+                        }
+                    }
+                }
                 if ui.button(t(lang, "Klasör Aç", "Open Folder")).clicked() {
                     if let Some(dir) = outcome.html_report_path.parent() {
                         open_with_os(dir);
@@ -131,6 +155,50 @@ pub fn render(app: &mut KineDexApp, ui: &mut egui::Ui) {
             });
         });
     });
+
+    if !outcome.report.tags.is_empty() {
+        ui.add_space(10.0);
+        card_frame(pal).show(ui, |ui| {
+            ui.strong(t(
+                lang,
+                "Davranışsal Yetenek Etiketleri",
+                "Behavioral Capability Tags",
+            ));
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                for tag in &outcome.report.tags {
+                    pill_badge(ui, tag, pal.warn, pal.line_hot, pal.active);
+                }
+            });
+        });
+    }
+
+    if !outcome.report.kill_chain.is_empty() {
+        ui.add_space(10.0);
+        card_frame(pal).show(ui, |ui| {
+            ui.strong(t(
+                lang,
+                "MITRE ATT&CK Kill-Chain Özeti",
+                "MITRE ATT&CK Kill-Chain Summary",
+            ));
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                for (idx, stage) in outcome.report.kill_chain.iter().enumerate() {
+                    if idx > 0 {
+                        ui.label(egui::RichText::new("→").monospace().color(pal.muted));
+                    }
+                    let col = severity_color(stage.max_severity, pal);
+                    pill_badge(
+                        ui,
+                        &format!("{} ({})", stage.tactic, stage.finding_count),
+                        col,
+                        col,
+                        pal.active,
+                    );
+                }
+            });
+        });
+    }
 
     let techniques: BTreeSet<&str> = outcome
         .report

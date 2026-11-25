@@ -2,6 +2,17 @@
 
 Tüm önemli KineDex değişiklikleri bu dosyada belgelenir.
 
+## [0.6.0] - 2026-11-25
+### Added
+- **Ağ Derinliği (`kinedex-network`):** TLS `ClientHello` **JA3** parmak izi (`parse_tls_client_hello`: TLS sürümü, şifre sayısı, uzantılar, eliptik eğriler, GREASE filtreleme) ve **HTTP** istek ayrıştırıcısı (`parse_http_request`: metot, yol, `Host` → otomatik `DnsQuery` IOC, `User-Agent`)
+- **Ağ Sezgiselleri (`KDX-NET-002`, `KDX-NET-003`):** Shannon entropi + ünsüz/rakam tabanlı **DGA alan adı** tespiti (`T1568.002`) ve tekrarlayan DNS/TCP endpoint **C2 Beaconing** uyarısı (`T1071`)
+- **Saf Rust PE Rich Header & Anti-VM (`KDX-STAT-006`):** `DanS..Rich` XOR çözümleyicisi ile `rich_hash` + `rich_entries` (`prod_id`, `build_id`, `count`), standart CRT ikililerinde yanlış pozitif üretmeyen Anti-VM / Anti-Debug statik kuralı (`T1497.001`)
+- **Tek-Dosya HTML Hızlı İndirme & Rich Header Görünümü:** `report.html` üst kartında tarayıcıda anlık `Blob` indirme (`Defanged IOC`, `YARA`, `Sigma`) ve `PE & Stringler` panelinde **PE Rich Header** derleyici parmak izi tablosu
+- **Özel Örnek Argümanları (`--arg`) & GUI Kural Oluşturucu:** CLI (`analyze --arg`) ve GUI (`Intake`) üzerinden örnek argüman aktarımı; `VM & Ayarlar` sekmesinde form tabanlı **Özel MITRE ATT&CK Kural Oluşturucu** (`rules/custom_rules.json` + sıcak yenileme)
+
+### Fixed
+- `OrchestratorEvent::SampleHashed` içindeki `static_pe` alanı `Box<PeMetadata>` olarak paketlenerek bellek boyutu ve `clippy::large_enum_variant` uyarısı giderildi
+
 ## [0.5.0] - 2026-11-24
 ### Added
 - **Saf Rust PE Export (EAT), Authenticode & Overlay Analizi:** Data Directory `[0]` Export DLL & fonksiyon listesi, Data Directory `[4]` Security/Authenticode sertifika kontrolü, PE overlay boyutu/entropisi (`KDX-STAT-005`: Yüksek Entropili PE Overlay) ve HTML / GUI `PE & Stringler` görünümleri

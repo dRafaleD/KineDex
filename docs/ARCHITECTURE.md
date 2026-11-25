@@ -4,7 +4,7 @@
 
 1. **Host Üzerinde Sıfır Çalıştırma:** `kinedex-orchestrator` örnek dosyanın yalnızca SHA-256 özetini ve baytlarını okur; dosyayı Host üzerinde asla `Command` veya `LoadLibrary` ile çalıştırmaz.
 2. **Önce Snapshot Geri Yükleme:** Her gerçek VM analizinden önce temiz snapshot'a dönüş zorunludur. Analiz süresi dolduğunda veya hata oluştuğunda VM zorla kapatılır (`stop`) ve tekrar temiz snapshot'a alınır.
-3. **Varsayılan Kapalı Ağ:** Zararlı yazılım gerçek internete çıkamaz. İzole Host-Only / Internal Switch ağı üzerinde `kinedex-network` DNS ve TCP/HTTP sinkhole istekleri karşılar ve olay üretir.
+3. **Varsayılan Kapalı Ağ:** Zararlı yazılım gerçek internete çıkamaz. İzole Host-Only / Internal Switch ağı üzerinde `kinedex-network` DNS ve TCP/HTTP/TLS sinkhole isteklerini karşılar; TLS `ClientHello` **JA3** parmak izi, SNI ve HTTP `Host` / `User-Agent` başlıklarını ayrıştırarak olay üretir.
 4. **Sınırlandırılmış IPC Protokolü:** Guest'ten gelen her telemetri mesajı boyut limitine ve UTF-8/tek satır sanitizasyonuna tabi tutulur; bozuk veya taşma amaçlı mesajlar Host'u çökertemez.
 
 ## 2. Host ↔ Guest Protokolü (`kinedex-protocol`)
@@ -12,7 +12,7 @@
 İletişim uzunluk-önekli veya satır-sonlu (`NDJSON`) TCP/VirtIO çerçeveleri üzerinden yürür:
 
 1. `AgentHello`: Guest VM açılınca Host'a bağlanır (`agent_version`, `os_arch`, `hostname`).
-2. `ExecuteSample`: Host örnek baytlarını (veya staging adını), SHA-256 doğrulamasını ve `ExecutionPolicy` (timeout, gizli pencere, argümanlar) bilgilerini gönderir.
+2. `ExecuteSample`: Host örnek baytlarını (veya staging adını), SHA-256 doğrulamasını ve `ExecutionPolicy` (timeout, gizli pencere, `--arg` argümanları) bilgilerini gönderir.
 3. `TelemetryBatch`: Guest çalışma süresince yakaladığı `TelemetryEvent` kayıtlarını periyodik olarak Host'a akıtır.
 4. `ScreenshotFrame`: Guest GDI masaüstü yakalamasından üretilen RGB24 BMP karelerini sınırlandırılmış boyutta Host'a (`runs/<case_id>/screenshots/frame_NNN.bmp`) aktarır.
 5. `ExecutionFinished` / `Heartbeat`: Örnek sonlandığında veya timeout dolduğunda durum bildirir.
@@ -36,7 +36,7 @@ Bu sayede KineDex'in ürettiği `capture.json` doğrudan:
 
 ## 4. Statik PE Derin Analizi & Tespit Dışa Aktarımı (`kinedex-analyzer`)
 
-`#![forbid(unsafe_code)]` güvencesiyle Data Directory `[0]` Export Table (EAT), Data Directory `[1]` Import Table (`PE32` / `PE32+`), Data Directory `[4]` Authenticode Sertifika Tablosu, COFF `TimeDateStamp`, CodeView `RSDS` `.pdb` yolu, Overlay boyutu/entropisi (`KDX-STAT-005`) ve normalize edilmiş `dll_stem.func` dizisinden `SHA-256` **Import Hash** (`import_hash`) üretilir; IAT API listesi `KDX-STAT-003` kuralıyla çapraz denetlenir. Dinamik kural motoru 30 yerleşik MITRE ATT&CK kuralıyla (`rules/default_rules.json`) çalışır ve `STIX 2.1`, **YARA** (`rule.yar`), **Sigma YAML** (`sigma-rule.yml`), Defanged IOC ve Markdown çıktıları üretebilir.
+`#![forbid(unsafe_code)]` güvencesiyle Data Directory `[0]` Export Table (EAT), Data Directory `[1]` Import Table (`PE32` / `PE32+`), Data Directory `[4]` Authenticode Sertifika Tablosu, COFF `TimeDateStamp`, CodeView `RSDS` `.pdb` yolu, `DanS..Rich` **PE Rich Header** (`rich_hash`, `rich_entries`), Overlay boyutu/entropisi (`KDX-STAT-005`), Anti-VM/Anti-Debug izleri (`KDX-STAT-006`) ve normalize edilmiş `dll_stem.func` dizisinden `SHA-256` **Import Hash** (`import_hash`) üretilir; IAT API listesi `KDX-STAT-003` kuralıyla çapraz denetlenir. Dinamik kural motoru 30 yerleşik MITRE ATT&CK kuralı (`rules/default_rules.json`), GUI Rule Builder ile yönetilen `rules/custom_rules.json`, **DGA** (`KDX-NET-002`) ve **C2 Beaconing** (`KDX-NET-003`) sezgiselleriyle çalışır; `STIX 2.1`, **YARA** (`rule.yar`), **Sigma YAML** (`sigma-rule.yml`), Defanged IOC, Markdown ve yerleşik hızlı indirme düğmeli `report.html` üretir.
 
 ## 5. Aşamalı Guest Telemetri Mimarisi (`kinedex-guest-agent`)
 

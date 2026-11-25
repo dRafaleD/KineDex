@@ -37,3 +37,9 @@ KineDex, **Dex Ekosistemi** (AsphDex · KineDex · VespDex · Banshee) içinde d
 - [x] Tehdit avı CLI alt komutları: `kinedex batch`, `kinedex diff`, `kinedex rules --validate`
 - [x] `kinedex-gui`: etkileşimli MITRE ATT&CK Taktik Matrisi, ekran görüntüsü Lightbox modalı ve Tarama Geçmişi arama/karar filtresi
 - [x] `kinedex-guest-agent`: Startup klasörleri, `System32\Tasks` ve `drivers\etc\hosts` izleme + `.lnk`/`.hta`/`.wsf`/`.jse` SHA-256 özeti
+
+## Sprint 5 — Ağ Derinliği, Rich Header, Anti-VM & Kural Oluşturucu (`v0.6.0`)
+- [x] `kinedex-network`: TLS `ClientHello` **JA3** parmak izi (`parse_tls_client_hello`) & **HTTP** istek ayrıştırıcısı (`parse_http_request`: metot, yol, `Host`, `User-Agent`)
+- [x] DGA alan adı entropi sezgisi (`KDX-NET-002` — `T1568.002`) ve tekrarlayan C2 Beaconing tespiti (`KDX-NET-003` — `T1071`)
+- [x] Saf Rust **PE Rich Header** ayrıştırıcısı (`DanS..Rich` XOR çözümü + SHA-256 `rich_hash`), Anti-VM/Anti-Debug statik kuralı (`KDX-STAT-006`) ve tek-dosya HTML hızlı indirme düğmeleri
+- [x] CLI `--arg` ve GUI **Intake** özel argüman girişi + GUI **VM & Ayarlar** etkileşimli özel MITRE kural oluşturucu (`rules/custom_rules.json`) + **PE Rich Header** tablosu

@@ -2,6 +2,14 @@
 
 Tüm önemli KineDex değişiklikleri bu dosyada belgelenir.
 
+## [0.8.0] - 2026-11-25
+### Added
+- **Banner, `README.md` & Lisans Entegrasyonu:** Proje görsel kimliği için `assets/kinedex-banner.jpg` eklendi, `README.md` tüm `v0.8.0` yetenekleri + `ISC License` (`LICENSE`) bağlantısıyla yenilendi
+- **Saf Rust PE Version Info (`PeVersionInfo`):** `#![forbid(unsafe_code)]` altında `.rsrc` `VS_VERSION_INFO` / `StringFileInfo` (`CompanyName`, `OriginalFilename`, `FileDescription`, `ProductName`, `FileVersion`) çıkarımı, `report.html` özeti ve GUI `PE & Stringler` kartı
+- **Otomatik Davranışsal Etiketler & MITRE Kill-Chain Özeti:** Tetiklenen kurallar, çözülen Base64 komutlar ve karantina artifact'lardan deterministik yetenek etiketleri (`ransomware`, `dropper`, `c2-network`, `persistence`, `obfuscation`, `evasion` vb.) ile taktik bazlı Kill-Chain aşamaları (`AnalysisReport.tags`, `AnalysisReport.kill_chain`)
+- **ATT&CK Navigator v4.5 & MISP Event JSON Dışa Aktarımı:** `render_attack_navigator_layer` (`attack-layer.json`), `render_misp_event` (`misp-event.json`), `report.html` içinde anlık `Blob` indirme düğmeleri, `export --format navigator|misp` ve GUI **Dashboard** / **IOC Özeti** düğmeleri
+- **Tehdit Avı CLI (`kinedex search`) & GUI Geçmiş Etiket Filtresi:** Kayıtlı analizlerde `--query`, `--mitre`, `--tag`, `--imphash`, `--min-risk` ve `--json` ile çapraz vaka arama; GUI `Tarama Geçmişi` kartlarında davranışsal etiket pill'leri ve `Tag` / `MITRE ID` / `ImpHash` arama desteği
+
 ## [0.7.0] - 2026-11-25
 ### Added
 - **PE TLS Callback, Packer Section & Timestomp (`KDX-STAT-007`):** `#![forbid(unsafe_code)]` altında Data Directory `[9]` TLS callback tespiti (`has_tls_callbacks`), bilinen packer/crypter section imzaları (`.upx`, `.aspack`, `.vmp`, `.themida`, `.enigma`, vb. → `packer_sections`) ve sahte/gelecek/milattan eski COFF derleme zamanı tespiti (`timestomp_hint`) + GUI `PE & Stringler` ve `report.html` uyarıları

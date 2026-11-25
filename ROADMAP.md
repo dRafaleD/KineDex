@@ -49,3 +49,9 @@ KineDex, **Dex Ekosistemi** (AsphDex · KineDex · VespDex · Banshee) içinde d
 - [x] Bağımlılıksız Base64 + PowerShell `-EncodedCommand` (UTF-16LE / ASCII) otomatik dekoderi (`decode_base64`, `decode_encoded_commands`, `StaticIndicators.decoded_payloads`, `AnalysisReport.decoded_commands`) + HTML & GUI **Çözülen Komutlar** kartı
 - [x] Sınırlandırılmış karantina dosya aktarımı (`WireMessage::DroppedArtifact`, maks. 2 MiB / 8 dosya), SHA-256 doğrulamalı `artifacts/*.kinedex-quarantine` + `artifacts/manifest.json` ve kuru çalıştırma (`DryRun`) simülasyon örneği
 - [x] `kinedex-gui` **Rapor & Ekosistem** sekmesinde **Karantinaya Alınan Bırakılan Dosyalar** kartı (SHA-256 kopyala + karantina klasörü aç) ve vaka başına kalıcı **Analist Notları** (`analyst-notes.md`)
+
+## Sprint 7 — Banner/README, PE Version Info, Davranışsal Etiketler, Kill-Chain, Navigator/MISP & Tehdit Avı CLI (`v0.8.0`)
+- [x] Kök dizinde KineDex banner görseli (`assets/kinedex-banner.jpg`), güncellenmiş `README.md` ve `ISC License` dokümantasyonu (depo **private** tutulur)
+- [x] `#![forbid(unsafe_code)]` altında PE `VS_VERSION_INFO` (`PeVersionInfo`: `CompanyName`, `OriginalFilename`, `FileDescription`, `ProductName`, `FileVersion`) ayrıştırıcısı + GUI **PE Sürüm Bilgisi** kartı
+- [x] Otomatik davranışsal yetenek etiketleri (`AnalysisReport.tags`), **MITRE ATT&CK Kill-Chain** özeti (`AnalysisReport.kill_chain`) + `report.html` & GUI **Dashboard** görünümleri
+- [x] **MITRE ATT&CK Navigator v4.5** (`attack-layer.json`), **MISP Event JSON** (`misp-event.json`) dışa aktarımları, HTML hızlı indirme düğmeleri ve arşivlerde arama yapan **`kinedex search`** tehdit avı komutu + GUI etiket filtresi

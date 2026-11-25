@@ -34,12 +34,12 @@ Bu sayede KineDex'in ürettiği `capture.json` doğrudan:
 - `behavior.json` ve `asphdex-static.json` üzerinden **AsphDex** korelasyonuna,
 - Ağ olayları üzerinden **Banshee**'ye (`banshee-iocs.json`) aktarılabilir.
 
-## 4. Statik PE Derin Analizi (`kinedex-analyzer`)
+## 4. Statik PE Derin Analizi & Tespit Dışa Aktarımı (`kinedex-analyzer`)
 
-`#![forbid(unsafe_code)]` güvencesiyle Data Directory `[1]` Import Table (`PE32` / `PE32+`), COFF `TimeDateStamp`, CodeView `RSDS` `.pdb` yolu ve normalize edilmiş `dll_stem.func` dizisinden `SHA-256` **Import Hash** (`import_hash`) üretilir; IAT API listesi `KDX-STAT-003` kuralıyla çapraz denetlenir.
+`#![forbid(unsafe_code)]` güvencesiyle Data Directory `[0]` Export Table (EAT), Data Directory `[1]` Import Table (`PE32` / `PE32+`), Data Directory `[4]` Authenticode Sertifika Tablosu, COFF `TimeDateStamp`, CodeView `RSDS` `.pdb` yolu, Overlay boyutu/entropisi (`KDX-STAT-005`) ve normalize edilmiş `dll_stem.func` dizisinden `SHA-256` **Import Hash** (`import_hash`) üretilir; IAT API listesi `KDX-STAT-003` kuralıyla çapraz denetlenir. Dinamik kural motoru 30 yerleşik MITRE ATT&CK kuralıyla (`rules/default_rules.json`) çalışır ve `STIX 2.1`, **YARA** (`rule.yar`), **Sigma YAML** (`sigma-rule.yml`), Defanged IOC ve Markdown çıktıları üretebilir.
 
 ## 5. Aşamalı Guest Telemetri Mimarisi (`kinedex-guest-agent`)
 
-- **Faz 1 (Temel):** Süreç başlatma (`CreateProcess` / Job Object), bırakılan dosya SHA-256 özeti, `Winlogon`/`IFEO` registry izleme, GDI periyodik ekran yakalama ve canlı TCP akışı.
+- **Faz 1 (Temel):** Süreç başlatma (`CreateProcess` / Job Object), bırakılan dosya/betik/kısayol (`.exe`, `.ps1`, `.lnk`, `.hta` vb.) SHA-256 özeti, Startup klasörleri / `System32\Tasks` / `hosts` dosya izleme, `Winlogon`/`IFEO` registry izleme, GDI periyodik ekran yakalama ve canlı TCP akışı.
 - **Faz 2 (ETW — Tamamlandı `v0.4.0`):** `windows` (`Win32_System_Diagnostics_Etw`) ile `Microsoft-Windows-Kernel-Process`, `Kernel-File`, `Kernel-Registry`, `Kernel-Network` ve `DNS-Client` oturumları + yönetici yetkisi olmayan ortamlarda zarif geri düşüş (`GuestAgent` izleme devam eder).
 - **Faz 3 (API Hook — Gelecek):** `retour` tabanlı `cdylib` DLL ile bellek enjeksiyonu ve şifreleme API'lerinin argüman yakalaması + bellek dökümü.

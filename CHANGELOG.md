@@ -2,6 +2,15 @@
 
 Tüm önemli KineDex değişiklikleri bu dosyada belgelenir.
 
+## [0.5.0] - 2026-11-24
+### Added
+- **Saf Rust PE Export (EAT), Authenticode & Overlay Analizi:** Data Directory `[0]` Export DLL & fonksiyon listesi, Data Directory `[4]` Security/Authenticode sertifika kontrolü, PE overlay boyutu/entropisi (`KDX-STAT-005`: Yüksek Entropili PE Overlay) ve HTML / GUI `PE & Stringler` görünümleri
+- **Otomatik YARA & Sigma Kural Üreteci:** `export.rs` ve CLI/GUI üzerinden geçerli `rule.yar` (`render_yara_rule`) ve Sigma YAML `sigma-rule.yml` (`render_sigma_rule`) dışa aktarımı
+- **30 Kurallık MITRE ATT&CK Paketi:** `rules/default_rules.json` dosyasına 10 yeni yüksek sinyalli Windows kuralı (`KDX-DYN-020..029`: Winlogon, IFEO, Scheduled Tasks XML, WMIC ShadowCopy, staged downloads, dosya gizleme/ACL, SAM/SECURITY/NTDS, AMSI/ETW atlatma, yanal hareket, `hosts` manipülasyonu)
+- **Tehdit Avı CLI Komutları:** Çoklu dosya/dizin taraması + `batch-summary.json` üreten `kinedex batch`, iki çalıştırmayı karşılaştıran `kinedex diff`, kural doğrulayan/listeleyen `kinedex rules --validate` ve `kinedex export --format <yara|sigma>`
+- **GUI Güç Merkezi İyileştirmeleri:** `Bulgular & MITRE` sekmesinde tıklanabilir **MITRE ATT&CK Taktik Matrisi** ve şiddet filtresi; **VM Ekran Görüntüleri** için `Escape` / `◀`/`▶` destekli tam boy Lightbox modalı; `Tarama Geçmişi` arama kutusu ve risk seviyesi filtresi (`Yüksek` / `Orta` / `Temiz`)
+- **Genişletilmiş Guest Agent Kalıcılık İzleme:** Startup klasörleri (`%APPDATA%`, `%ProgramData%`), `C:\Windows\System32\Tasks`, `C:\Windows\System32\drivers\etc` izleme ve bırakılan `.lnk`, `.hta`, `.wsf`, `.jse` dosyaları için SHA-256 özeti
+
 ## [0.4.0] - 2026-11-24
 ### Added
 - **Gerçek Zamanlı Windows ETW Telemetrisi:** `kinedex-guest-agent` içinde `Kernel-Process`, `Kernel-File`, `Kernel-Registry`, `Kernel-Network` ve `DNS-Client` sağlayıcıları için canlı ETW oturumu + yönetici yetkisi olmayan ortamlarda güvenli geri düşüş (`etw_monitor.rs`)

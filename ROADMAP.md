@@ -29,3 +29,11 @@ KineDex, **Dex Ekosistemi** (AsphDex · KineDex · VespDex · Banshee) içinde d
 - [x] PE Import Hash (`import_hash`) + `KDX-STAT-003` IAT çapraz denetimi ve sanallaştırılmış Zaman Çizelgesi (`[ETW]`/`[AGENT]`/`[NET]`/`[SIM]` kaynak rozetleri)
 - [x] Gerçek zamanlı Windows ETW (`Kernel-Process`, `Kernel-File`, `Kernel-Registry`, `Kernel-Network`, `DNS-Client`) ve yönetici olmayan ortamlar için zarif geri düşüş
 - [x] VM içi periyodik ekran görüntüsü yakalama (`runs/<case_id>/screenshots/frame_NNN.bmp`), HTML ve GUI ekran görüntüsü galerisi
+
+## Sprint 4 — Derin PE, YARA/Sigma, Tehdit Avı CLI & GUI Analiz Merkezi (`v0.5.0`)
+- [x] Saf Rust PE Export Tablosu (EAT), Authenticode imza tespiti, Overlay entropi hesabı (`KDX-STAT-005`) + HTML ve GUI görünümü
+- [x] Otomatik YARA (`rule.yar`) ve Sigma YAML (`sigma-rule.yml`) kural üreteci (`export --format yara|sigma` + GUI kopyala/kaydet)
+- [x] 30 kurallık MITRE ATT&CK paketi (`KDX-DYN-020..029`: Winlogon, IFEO, Scheduled Tasks XML, WMIC ShadowCopy, AMSI/ETW atlatma, SAM/NTDS, Yanal Hareket, hosts)
+- [x] Tehdit avı CLI alt komutları: `kinedex batch`, `kinedex diff`, `kinedex rules --validate`
+- [x] `kinedex-gui`: etkileşimli MITRE ATT&CK Taktik Matrisi, ekran görüntüsü Lightbox modalı ve Tarama Geçmişi arama/karar filtresi
+- [x] `kinedex-guest-agent`: Startup klasörleri, `System32\Tasks` ve `drivers\etc\hosts` izleme + `.lnk`/`.hta`/`.wsf`/`.jse` SHA-256 özeti

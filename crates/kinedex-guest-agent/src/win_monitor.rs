@@ -121,8 +121,9 @@ impl DirectoryWriteTracker {
 }
 
 fn format_file_write_detail(path: &Path, size_bytes: u64) -> String {
-    const HASH_EXTENSIONS: &[&str] =
-        &["exe", "dll", "ps1", "bat", "vbs", "js", "scr", "msi", "cmd"];
+    const HASH_EXTENSIONS: &[&str] = &[
+        "exe", "dll", "ps1", "bat", "vbs", "js", "jse", "wsf", "hta", "lnk", "scr", "msi", "cmd",
+    ];
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -176,6 +177,37 @@ pub fn default_watch_dirs(staging_dir: &Path) -> Vec<PathBuf> {
     for var in ["LOCALAPPDATA", "APPDATA", "PUBLIC"] {
         if let Ok(val) = std::env::var(var) {
             set.insert(PathBuf::from(val));
+        }
+    }
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        let user_startup = PathBuf::from(appdata)
+            .join("Microsoft")
+            .join("Windows")
+            .join("Start Menu")
+            .join("Programs")
+            .join("Startup");
+        if user_startup.is_dir() {
+            set.insert(user_startup);
+        }
+    }
+    if let Ok(program_data) = std::env::var("ProgramData") {
+        let common_startup = PathBuf::from(program_data)
+            .join("Microsoft")
+            .join("Windows")
+            .join("Start Menu")
+            .join("Programs")
+            .join("Startup");
+        if common_startup.is_dir() {
+            set.insert(common_startup);
+        }
+    }
+    for sys_dir in [
+        r"C:\Windows\System32\Tasks",
+        r"C:\Windows\System32\drivers\etc",
+    ] {
+        let p = PathBuf::from(sys_dir);
+        if p.is_dir() {
+            set.insert(p);
         }
     }
     set.into_iter().collect()
@@ -538,14 +570,25 @@ mod tests {
 
         let script = tmp.path().join("stage2.ps1");
         std::fs::write(&script, b"Write-Host 'test'").unwrap();
+        let shortcut = tmp.path().join("update.lnk");
+        std::fs::write(&shortcut, b"LNKDATA").unwrap();
+        let hta = tmp.path().join("drop.hta");
+        std::fs::write(&hta, b"<script>close()</script>").unwrap();
+
         let changes = tracker.poll_changes();
-        assert_eq!(changes.len(), 1);
-        assert!(
-            changes[0].detail.contains("[sha256="),
-            "expected sha256 tag in detail: {}",
-            changes[0].detail
-        );
-        assert!(changes[0].detail.contains("size=17B]"));
+        assert_eq!(changes.len(), 3);
+        for ev in &changes {
+            assert!(
+                ev.detail.contains("[sha256="),
+                "expected sha256 tag in detail: {}",
+                ev.detail
+            );
+        }
+        let ps1 = changes
+            .iter()
+            .find(|e| e.detail.contains("stage2.ps1"))
+            .unwrap();
+        assert!(ps1.detail.contains("size=17B]"));
     }
 
     #[cfg(windows)]

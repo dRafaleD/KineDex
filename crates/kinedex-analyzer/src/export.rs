@@ -865,6 +865,37 @@ pub fn render_misp_event(report: &AnalysisReport) -> String {
     serde_json::to_string_pretty(&event).unwrap_or_else(|_| "{}".to_string()) + "\n"
 }
 
+/// Export a clean SOAR/SIEM-ready JSON IOC feed (`iocs.json`).
+pub fn render_iocs_json(report: &AnalysisReport) -> String {
+    let mitre_techniques: BTreeSet<String> = report
+        .findings
+        .iter()
+        .filter_map(|f| {
+            f.mitre_technique
+                .split_whitespace()
+                .next()
+                .map(str::to_string)
+        })
+        .collect();
+    let payload = json!({
+        "schemaVersion": 1,
+        "caseId": report.case_id,
+        "sampleSha256": report.sample_sha256,
+        "sampleSizeBytes": report.sample_size_bytes,
+        "riskScore": report.risk_score,
+        "verdict": report.verdict,
+        "tags": report.tags,
+        "importHash": report.static_pe.as_ref().and_then(|p| p.import_hash.as_deref()),
+        "richHash": report.static_pe.as_ref().and_then(|p| p.rich_hash.as_deref()),
+        "versionInfo": report.static_pe.as_ref().and_then(|p| p.version_info.as_ref()),
+        "mitreTechniques": mitre_techniques.into_iter().collect::<Vec<_>>(),
+        "iocs": report.iocs,
+        "decodedCommands": report.decoded_commands,
+        "quarantinedArtifacts": report.quarantined_artifacts,
+    });
+    serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string()) + "\n"
+}
+
 fn sanitize_yara_ident(raw: &str) -> String {
     let cleaned: String = raw
         .chars()
@@ -993,6 +1024,7 @@ mod tests {
             packer_sections: Vec::new(),
             timestomp_hint: None,
             version_info: None,
+            is_dotnet: false,
         });
 
         let yara = render_yara_rule(&rep);
@@ -1026,5 +1058,22 @@ mod tests {
             .expect("Attribute array");
         assert!(attrs.iter().any(|a| a["type"] == "sha256"));
         assert!(attrs.iter().any(|a| a["value"] == "c2.example.invalid"));
+    }
+
+    #[test]
+    fn renders_iocs_json_feed() {
+        let rep = sample_report();
+        let raw = render_iocs_json(&rep);
+        let parsed: Value = serde_json::from_str(&raw).expect("valid iocs json");
+        assert_eq!(parsed["schemaVersion"], 1);
+        assert_eq!(parsed["caseId"], "kinedex-test001");
+        assert_eq!(parsed["iocs"]["domains"][0], "c2.example.invalid");
+        assert!(
+            parsed["mitreTechniques"]
+                .as_array()
+                .expect("mitre")
+                .iter()
+                .any(|t| t == "T1059.001")
+        );
     }
 }

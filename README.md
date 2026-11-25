@@ -5,7 +5,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/Rust-2024_Edition-000000?style=flat-square&logo=rust&logoColor=white" alt="Rust 2024">
   <img src="https://img.shields.io/badge/Platform-Windows_x64-0078D6?style=flat-square&logo=windows&logoColor=white" alt="Windows x64">
-  <img src="https://img.shields.io/badge/Version-0.8.0-28ff73?style=flat-square" alt="Version 0.8.0">
+  <img src="https://img.shields.io/badge/Version-0.9.0-28ff73?style=flat-square" alt="Version 0.9.0">
   <img src="https://img.shields.io/badge/License-ISC-blue?style=flat-square" alt="License: ISC">
 </p>
 
@@ -27,27 +27,27 @@
 crates/
 ├── kinedex-protocol     # Host <-> Guest IPC çerçeveleri, olay şemaları, BMP kare ve DroppedArtifact aktarımı
 ├── kinedex-ecosystem    # VespDex v1 Capture doğrulama ve Dex Ekosistemi (`AsphDex` / `Banshee`) köprüsü
-├── kinedex-analyzer     # Saf Rust PE derin analiz, Base64/PS dekoder, 30 MITRE kuralı, STIX/Navigator/MISP/YARA/Sigma, HTML rapor
+├── kinedex-analyzer     # Saf Rust PE/.NET/Betik analiz, Base64 dekoder, 30 MITRE kuralı, STIX/Navigator/MISP/IOC/YARA/Sigma, HTML rapor
 ├── kinedex-vm           # VmBackend trait'i (Hyper-V, QEMU, VirtualBox, DryRun) ve snapshot yaşam döngüsü
-├── kinedex-network      # İzole ağ politikası, PCAP, TLS JA3/SNI, HTTP ayrıştırıcı ve DNS/TCP sinkhole
+├── kinedex-network      # İzole ağ politikası, PCAP, TLS JA3/SNI, HTTP POST body, DNS A/AAAA/TXT sinkhole
 ├── kinedex-orchestrator # Analiz yaşam döngüsü, SHA-256 karantina yönetimi (`manifest.json`), canlı event bus & iptal
-├── kinedex-guest-agent  # Windows VM içinde ETW, Win32 Job, kalıcılık/hosts izleyici, ekran & artifact ajanı
+├── kinedex-guest-agent  # Windows VM içinde ETW, Win32 Job, çok formatlı betik/DLL yürütücü, kalıcılık/hosts, ekran & artifact ajanı
 ├── kinedex-cli          # Tehdit avı ve otomasyon CLI (`analyze`, `batch`, `search`, `diff`, `export`, `rules`, `doctor`)
 └── kinedex-gui          # Native DX12 masaüstü kontrol paneli (`eframe` + `wgpu`, TR/EN, 4 tema)
 ```
 
 ---
 
-## Öne Çıkan Özellikler (`v0.8.0`)
+## Öne Çıkan Özellikler (`v0.9.0`)
 
-- **Gerçek Zamanlı Windows ETW + Win32 & Kalıcılık İzleme:** `Kernel-Process`, `Kernel-File`, `Kernel-Registry`, `Kernel-Network`, `DNS-Client` ETW sağlayıcıları (admin olmayan ortamlarda zarif geri düşüş), Startup klasörleri, `System32\Tasks`, `drivers\etc\hosts`, `Winlogon`/`IFEO` registry anahtarları ve bırakılan dosya (`.exe`, `.dll`, `.ps1`, `.lnk`, `.hta`, `.wsf`, `.jse` vb.) SHA-256 özeti.
+- **Gerçek Zamanlı Windows ETW + Win32, Çok Formatlı Betik Sandbox & Kalıcılık İzleme:** `Kernel-Process`, `Kernel-File`, `Kernel-Registry`, `Kernel-Network`, `DNS-Client` ETW sağlayıcıları (admin olmayan ortamlarda zarif geri düşüş), `.exe`/`.dll` yanında `.ps1`, `.bat`, `.cmd`, `.vbs`, `.js`, `.hta` ve `.msi` örneklerini sanal makine içinde doğrudan çalıştırma, Startup/`System32\Tasks`/`hosts`/`Winlogon`/`IFEO` izleme ve bırakılan dosya SHA-256 özeti.
 - **Karantinaya Alınan Artifact Toplama (`manifest.json`):** Guest VM içinde bırakılan şüpheli dosyalar boyut ve sayı sınırlarıyla (`MAX_ARTIFACT_BYTES = 2 MiB`, `MAX_ARTIFACTS_PER_RUN = 8`) Host'a aktarılır, SHA-256 doğrulamasından sonra çalıştırılamaz `.kinedex-quarantine` uzantısıyla `runs/<case_id>/artifacts/` altına kaydedilir.
 - **VM Periyodik Ekran Görüntüleri & Lightbox + Kalıcı Analist Notları:** Guest masaüstü kareleri (`runs/<case_id>/screenshots/frame_NNN.bmp`), HTML/GUI galeri, tam boy Lightbox modalı ve vaka klasörüne kaydedilen kalıcı Markdown analist notları (`analyst-notes.md`).
-- **Saf Rust PE Derin Analiz (`#![forbid(unsafe_code)]`):** IAT/EAT tabloları, COFF `TimeDateStamp` & `Timestomp` anomalileri, Data Directory `[9]` TLS Directory, bilinen packer section imzaları (`KDX-STAT-007`), `DanS..Rich` Rich Header (`rich_hash`), `RSDS` `.pdb` yolu, `VS_VERSION_INFO` (`PeVersionInfo`), Authenticode imza kontrolü, Overlay entropi (`KDX-STAT-005`), Anti-VM/Anti-Debug (`KDX-STAT-006`) ve normalize `Import Hash` (`KDX-STAT-003`).
-- **Otomatik Base64 & PowerShell `-EncodedCommand` Çözücü:** Çalışma zamanı `-enc` / `-EncodedCommand` (UTF-16LE & ASCII) parametrelerini ve statik string Base64 yüklerini otomatik çözüp MITRE kurallarıyla tekrar eşleştirir.
-- **Ağ Derinliği (`kinedex-network`):** Wireshark uyumlu `network.pcap`, TLS `ClientHello` **JA3** & SNI çıkarımı, HTTP `Host`/`User-Agent` ayrıştırması, Shannon entropi tabanlı **DGA** (`KDX-NET-002`) ve tekrarlayan **C2 Beaconing** (`KDX-NET-003`) tespiti.
-- **Davranışsal Etiketler, MITRE Kill-Chain & SOC Dışa Aktarımı:** Otomatik yetenek etiketleri (`ransomware`, `dropper`, `c2-network`, `persistence`, `obfuscation` vb.), MITRE Kill-Chain özeti, **ATT&CK Navigator v4.5** (`attack-layer.json`), **MISP Event JSON** (`misp-event.json`), **STIX 2.1**, **YARA**, **Sigma YAML**, Defanged IOC, Markdown ve tek dosyada hızlı indirme düğmeli etkileşimli `report.html`.
-- **Tehdit Avı CLI & GUI Power-User Araçları:** `analyze --arg`, `batch`, `search`, `diff`, `rules --validate`, `export`, `doctor` komutları; GUI'de etkileşimli MITRE Taktik Matrisi, özel kural oluşturucu (`rules/custom_rules.json`), çoklu dosya kuyruğu ve **Run Diff** karşılaştırması.
+- **Saf Rust PE, `.NET` CLR & Betik Derin Analizi (`#![forbid(unsafe_code)]`):** IAT/EAT tabloları, COFF `TimeDateStamp` & `Timestomp` anomalileri, Data Directory `[9]` TLS Directory & `[14]` `.NET CLR`, bilinen packer & `.NET` obfuscator imzaları (`KDX-STAT-007`, `KDX-STAT-008`), zararlı PowerShell/VBS/HTA betik tarayıcısı, `DanS..Rich` Rich Header (`rich_hash`), `RSDS` `.pdb` yolu, `VS_VERSION_INFO` (`PeVersionInfo`), Authenticode imza kontrolü, Overlay entropi (`KDX-STAT-005`), Anti-VM/Anti-Debug (`KDX-STAT-006`) ve normalize `Import Hash` (`KDX-STAT-003`).
+- **Otomatik Base64 & PowerShell `-EncodedCommand` Çözücü:** Çalışma zamanı ve betik içi `-enc` / `-EncodedCommand` (UTF-16LE & ASCII) parametrelerini ve statik string Base64 yüklerini otomatik çözüp MITRE kurallarıyla tekrar eşleştirir.
+- **Ağ Derinliği (`kinedex-network`):** Wireshark uyumlu `network.pcap`, DNS `A`/`AAAA`/`TXT` sinkhole yanıtları, TLS `ClientHello` **JA3** & SNI çıkarımı, HTTP `Host`/`User-Agent` & `POST` veri önizlemesi, **DGA** (`KDX-NET-002`), **C2 Beaconing** (`KDX-NET-003`) ve **DNS Tüneli / HTTP Veri Sızdırma** (`KDX-NET-004`) tespiti.
+- **Davranışsal Etiketler, MITRE Kill-Chain & SOC Dışa Aktarımı:** Otomatik yetenek etiketleri (`ransomware`, `dropper`, `c2-network`, `exfiltration`, `persistence`, `obfuscation` vb.), MITRE Kill-Chain özeti, **ATT&CK Navigator v4.5** (`attack-layer.json`), **MISP Event JSON** (`misp-event.json`), **SOAR/SIEM IOC JSON** (`iocs.json`), **STIX 2.1**, **YARA**, **Sigma YAML**, Defanged IOC, Markdown ve `@media print` destekli etkileşimli `report.html`.
+- **Tehdit Avı CLI & GUI Power-User Araçları:** `analyze --arg`, `batch`, `search`, `diff`, `rules --validate`, `export`, `doctor` komutları; GUI'de köken (`[ETW]`/`[AGENT]`/`[NET]`/`[SIM]`) filtreli Timeline, etkileşimli MITRE Taktik Matrisi, özel kural oluşturucu (`rules/custom_rules.json`), çoklu dosya kuyruğu ve **Run Diff** karşılaştırması.
 
 ---
 
@@ -72,9 +72,10 @@ cargo test --workspace; if ($LASTEXITCODE -eq 0) { cargo build --release --works
 # Arşivlenmiş analizler arasında tehdit avı araması yap
 .\target\release\kinedex.exe search .\runs --tag dropper --min-risk 50
 
-# Tamamlanmış bir vakayı STIX 2.1, ATT&CK Navigator, MISP, YARA, Sigma, Defanged veya Markdown olarak dışa aktar
+# Tamamlanmış bir vakayı STIX 2.1, ATT&CK Navigator, MISP, IOC JSON, YARA, Sigma, Defanged veya Markdown olarak dışa aktar
 .\target\release\kinedex.exe export .\runs\<case_id> --format navigator
 .\target\release\kinedex.exe export .\runs\<case_id> --format misp
+.\target\release\kinedex.exe export .\runs\<case_id> --format iocs
 .\target\release\kinedex.exe export .\runs\<case_id> --format yara
 .\target\release\kinedex.exe export .\runs\<case_id> --format sigma
 
@@ -87,7 +88,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\setup-hyperv-sandbox.ps1 -Dry
 # Masaüstü GUI'yi başlat
 .\target\release\kinedex-gui.exe
 
-# Taşınabilir Windows x64 release arşivi üret (target/dist/KineDex-0.8.0-windows-x64.zip)
+# Taşınabilir Windows x64 release arşivi üret (target/dist/KineDex-0.9.0-windows-x64.zip)
 powershell -ExecutionPolicy Bypass -File .\scripts\package-windows.ps1
 ```
 

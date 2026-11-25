@@ -55,3 +55,9 @@ KineDex, **Dex Ekosistemi** (AsphDex · KineDex · VespDex · Banshee) içinde d
 - [x] `#![forbid(unsafe_code)]` altında PE `VS_VERSION_INFO` (`PeVersionInfo`: `CompanyName`, `OriginalFilename`, `FileDescription`, `ProductName`, `FileVersion`) ayrıştırıcısı + GUI **PE Sürüm Bilgisi** kartı
 - [x] Otomatik davranışsal yetenek etiketleri (`AnalysisReport.tags`), **MITRE ATT&CK Kill-Chain** özeti (`AnalysisReport.kill_chain`) + `report.html` & GUI **Dashboard** görünümleri
 - [x] **MITRE ATT&CK Navigator v4.5** (`attack-layer.json`), **MISP Event JSON** (`misp-event.json`) dışa aktarımları, HTML hızlı indirme düğmeleri ve arşivlerde arama yapan **`kinedex search`** tehdit avı komutu + GUI etiket filtresi
+
+## Sprint 8 — Çok Formatlı Betik Sandbox, DNS AAAA/TXT & HTTP Exfil Sinkhole, `.NET`/Betik Analizi & JSON IOC Feed (`v0.9.0`)
+- [x] `kinedex-network`: DNS `QTYPE` (`A`, `AAAA`, `TXT`, `HTTPS`) yanıtlayıcı + `HttpRequestInfo.body_preview` ile HTTP `POST` exfiltration içeriği yakalama
+- [x] `kinedex-guest-agent`: `.ps1`, `.bat`/`.cmd`, `.vbs`/`.js`/`.jse`/`.wsf`, `.hta`, `.msi`, `.dll` ve `.exe` örnekleri için güvenli VM içi başlatıcı (`build_guest_sample_command`)
+- [x] `kinedex-analyzer`: `.NET CLR` (`Data Directory [14]`) + obfuscator & zararlı betik statik analizi (`KDX-STAT-008`), DNS tüneli / HTTP veri sızdırma sezgisi (`KDX-NET-004`), `@media print` rapor stili ve **`iocs.json`** SOAR/SIEM IOC beslemesi (`render_iocs_json`)
+- [x] CLI `--format iocs` + etiket/`killChainStages` içeren `batch-summary.json`; GUI Timeline köken (`[ETW]`/`[HOOK]`/`[AGENT]`/`[NET]`/`[SIM]`) filtresi, `.NET CLR` rozeti ve Dashboard/IOC JSON düğmeleri

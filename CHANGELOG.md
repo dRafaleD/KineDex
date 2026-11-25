@@ -2,6 +2,13 @@
 
 Tüm önemli KineDex değişiklikleri bu dosyada belgelenir.
 
+## [0.9.0] - 2026-11-25
+### Added
+- **Ağ Sinkhole Derinliği (`kinedex-network`):** DNS `A` yanında `AAAA` (IPv6) ve `TXT`/`HTTPS` (`NODATA` + `dns-qtype` telemetrisi) sorgu desteği; `HttpRequestInfo.body_preview` ile HTTP `POST` exfiltration gövde yakalama
+- **Çok Formatlı Windows Sandbox Başlatıcısı (`kinedex-guest-agent`):** `.ps1` (`powershell.exe -Bypass -File`), `.bat`/`.cmd` (`cmd.exe /C`), `.vbs`/`.js`/`.jse`/`.wsf` (`wscript.exe`), `.hta` (`mshta.exe`), `.msi` (`msiexec.exe`), `.dll` (`rundll32.exe`) ve `.exe` yürütücü yönlendirmesi (`build_guest_sample_command`)
+- **`.NET CLR`, Betik Analizi (`KDX-STAT-008`) & Veri Sızdırma (`KDX-NET-004`):** Data Directory `[14]` `.NET CLR` tespiti (`is_dotnet`) + obfuscator kontrolü, metin tabanlı zararlı betik tarayıcısı + statik Base64 çözümü (`.pdb`/temiz dosyalarda sıfır yanlış pozitif), DNS tüneli / HTTP `POST` exfiltration kuralı (`KDX-NET-004` — `T1048`) ve `@media print` destekli `report.html`
+- **SOAR/SIEM JSON IOC Feed (`iocs.json`) & Timeline Köken Filtresi:** `render_iocs_json`, CLI `export --format iocs`, zenginleştirilmiş `batch-summary.json` (`tags`, `killChainStages`), Dashboard/IOC JSON düğmeleri, PE `.NET CLR` göstergesi ve GUI Zaman Çizelgesi `[ETW]`/`[HOOK]`/`[AGENT]`/`[NET]`/`[SIM]` kaynak filtresi
+
 ## [0.8.0] - 2026-11-25
 ### Added
 - **Banner, `README.md` & Lisans Entegrasyonu:** Proje görsel kimliği için `assets/kinedex-banner.jpg` eklendi, `README.md` tüm `v0.8.0` yetenekleri + `ISC License` (`LICENSE`) bağlantısıyla yenilendi

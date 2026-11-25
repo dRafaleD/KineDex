@@ -386,7 +386,7 @@ impl Orchestrator {
                 .await
                 .map_err(OrchestratorError::Output)?;
         }
-        report.quarantined_artifacts = quarantined_artifacts.clone();
+        report.attach_quarantined_artifacts(quarantined_artifacts.clone());
 
         let capture_path = run_dir.join("capture.json");
         let serialized_capture = serialize_vespdex_capture(&capture)?;

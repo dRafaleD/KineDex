@@ -232,7 +232,8 @@ pub fn render_stix_bundle(report: &AnalysisReport) -> String {
             report.sample_sha256, report.risk_score, report.verdict
         ),
         "is_family": false,
-        "malware_types": ["unknown"]
+        "malware_types": ["unknown"],
+        "labels": report.tags
     }));
 
     // SHA-256 file indicator
@@ -502,6 +503,13 @@ pub fn render_yara_rule(report: &AnalysisReport) -> String {
             escape_yara_string(&mitre_csv)
         );
     }
+    if !report.tags.is_empty() {
+        let _ = writeln!(
+            out,
+            "        tags = \"{}\"",
+            escape_yara_string(&report.tags.join(", "))
+        );
+    }
 
     let strings_vec: Vec<String> = candidate_strings.into_iter().collect();
     if !strings_vec.is_empty() {
@@ -556,6 +564,9 @@ pub fn render_sigma_rule(report: &AnalysisReport) -> String {
         {
             tags.insert(format!("attack.{}", id.to_ascii_lowercase()));
         }
+    }
+    for cap_tag in &report.tags {
+        tags.insert(format!("kinedex.{cap_tag}"));
     }
 
     let cmds: Vec<String> = report
@@ -639,6 +650,221 @@ pub fn render_sigma_rule(report: &AnalysisReport) -> String {
     out
 }
 
+/// Export detected MITRE ATT&CK techniques as an ATT&CK Navigator v4.5 enterprise layer (`attack-layer.json`).
+pub fn render_attack_navigator_layer(report: &AnalysisReport) -> String {
+    use std::collections::BTreeMap;
+
+    let mut grouped: BTreeMap<String, (crate::Severity, Vec<String>, Vec<String>)> =
+        BTreeMap::new();
+    for f in &report.findings {
+        let Some(tech_id) = f
+            .mitre_technique
+            .split_whitespace()
+            .next()
+            .filter(|id| id.starts_with('T'))
+        else {
+            continue;
+        };
+        let entry = grouped
+            .entry(tech_id.to_string())
+            .or_insert_with(|| (f.severity, Vec::new(), Vec::new()));
+        if f.severity > entry.0 {
+            entry.0 = f.severity;
+        }
+        if !entry.1.contains(&f.rule_id) {
+            entry.1.push(f.rule_id.clone());
+        }
+        for ev in f.evidence.iter().take(3) {
+            if entry.2.len() < 4 && !entry.2.contains(ev) {
+                entry.2.push(ev.clone());
+            }
+        }
+    }
+
+    let techniques: Vec<Value> = grouped
+        .into_iter()
+        .map(|(tech_id, (sev, rules, evs))| {
+            let (score, color) = match sev {
+                crate::Severity::Critical => (100u8, "#ff4d4f"),
+                crate::Severity::High => (75u8, "#fa8c16"),
+                crate::Severity::Medium => (50u8, "#fadb14"),
+                crate::Severity::Low => (25u8, "#40a9ff"),
+                crate::Severity::Info => (10u8, "#82998a"),
+            };
+            let comment = format!("Rules: {} | Evidence: {}", rules.join(", "), evs.join("; "));
+            json!({
+                "techniqueID": tech_id,
+                "score": score,
+                "color": color,
+                "comment": comment,
+                "enabled": true,
+                "showSubtechniques": true
+            })
+        })
+        .collect();
+
+    let layer = json!({
+        "name": format!("KineDex — {}", report.case_id),
+        "versions": {
+            "attack": "15",
+            "navigator": "4.9.5",
+            "layer": "4.5"
+        },
+        "domain": "enterprise-attack",
+        "description": format!(
+            "KineDex dynamic sandbox analysis (sha256={}, risk={}/100, verdict={})",
+            report.sample_sha256, report.risk_score, report.verdict
+        ),
+        "filters": {
+            "platforms": ["Windows"]
+        },
+        "sorting": 3,
+        "layout": {
+            "layout": "side",
+            "aggregateFunction": "max",
+            "showID": true,
+            "showName": true
+        },
+        "hideDisabled": false,
+        "techniques": techniques,
+        "gradient": {
+            "colors": ["#40a9ff", "#fadb14", "#ff4d4f"],
+            "minValue": 0,
+            "maxValue": 100
+        }
+    });
+    serde_json::to_string_pretty(&layer).unwrap_or_else(|_| "{}".to_string()) + "\n"
+}
+
+/// Export sample hashes, network indicators, host artifacts, and MITRE tags as MISP Event JSON.
+pub fn render_misp_event(report: &AnalysisReport) -> String {
+    let today = OffsetDateTime::now_utc().date().to_string();
+    let threat_level_id = match report.risk_score {
+        70..=100 => "1",
+        35..=69 => "2",
+        1..=34 => "3",
+        _ => "4",
+    };
+
+    let mut attributes: Vec<Value> = Vec::new();
+    let mut push_attr =
+        |category: &str, attr_type: &str, value: &str, comment: &str, to_ids: bool| {
+            if value.trim().is_empty() {
+                return;
+            }
+            attributes.push(json!({
+            "uuid": deterministic_stix_id("misp-attr", &format!("{category}|{attr_type}|{value}"))
+                .trim_start_matches("misp-attr--"),
+            "category": category,
+            "type": attr_type,
+            "value": value,
+            "comment": comment,
+            "to_ids": to_ids
+        }));
+        };
+
+    push_attr(
+        "Payload delivery",
+        "sha256",
+        &report.sample_sha256,
+        &format!("KineDex sample ({})", report.case_id),
+        true,
+    );
+    if let Some(imph) = report
+        .static_pe
+        .as_ref()
+        .and_then(|pe| pe.import_hash.as_deref())
+    {
+        push_attr(
+            "Payload installation",
+            "imphash",
+            imph,
+            "PE Import Hash",
+            true,
+        );
+    }
+    for dom in &report.iocs.domains {
+        push_attr(
+            "Network activity",
+            "domain",
+            dom,
+            "Observed DNS query",
+            true,
+        );
+    }
+    for ep in &report.iocs.network_endpoints {
+        let attr_type = if ep.contains(':') {
+            "ip-dst|port"
+        } else {
+            "ip-dst"
+        };
+        push_attr(
+            "Network activity",
+            attr_type,
+            ep,
+            "Observed C2 / network endpoint",
+            true,
+        );
+    }
+    for file in &report.iocs.dropped_files {
+        let path_only = file.split(" [sha256=").next().unwrap_or(file).trim();
+        push_attr(
+            "Payload installation",
+            "filename",
+            path_only,
+            "Dropped file in guest VM",
+            true,
+        );
+    }
+    for reg in &report.iocs.registry_keys {
+        push_attr(
+            "Persistence mechanism",
+            "regkey",
+            reg,
+            "Registry persistence write",
+            false,
+        );
+    }
+    for dec in &report.decoded_commands {
+        push_attr(
+            "Artifacts dropped",
+            "comment",
+            &format!("[{}] {}", dec.source, dec.decoded_text),
+            "Decoded PowerShell/Base64 payload",
+            false,
+        );
+    }
+
+    let mut misp_tags: Vec<Value> = report
+        .tags
+        .iter()
+        .map(|t| json!({ "name": format!("kinedex:{t}") }))
+        .collect();
+    let mut seen_mitre = BTreeSet::new();
+    for f in &report.findings {
+        if let Some(id) = f.mitre_technique.split_whitespace().next()
+            && id.starts_with('T')
+            && seen_mitre.insert(id.to_string())
+        {
+            misp_tags.push(json!({ "name": format!("mitre-attack-pattern:{id}") }));
+        }
+    }
+
+    let event = json!({
+        "Event": {
+            "uuid": deterministic_stix_id("misp-ev", &report.case_id)
+                .trim_start_matches("misp-ev--"),
+            "info": format!("KineDex Sandbox Analysis: {} ({}/100)", report.case_id, report.risk_score),
+            "date": today,
+            "threat_level_id": threat_level_id,
+            "analysis": "2",
+            "Attribute": attributes,
+            "Tag": misp_tags
+        }
+    });
+    serde_json::to_string_pretty(&event).unwrap_or_else(|_| "{}".to_string()) + "\n"
+}
+
 fn sanitize_yara_ident(raw: &str) -> String {
     let cleaned: String = raw
         .chars()
@@ -696,6 +922,17 @@ mod tests {
             screenshots: Vec::new(),
             decoded_commands: Vec::new(),
             quarantined_artifacts: Vec::new(),
+            tags: vec![
+                "c2-network".to_string(),
+                "dropper".to_string(),
+                "obfuscation".to_string(),
+            ],
+            kill_chain: vec![crate::KillChainStage {
+                tactic: "Execution".to_string(),
+                finding_count: 1,
+                max_severity: Severity::High,
+                techniques: vec!["T1059.001".to_string()],
+            }],
         }
     }
 
@@ -755,6 +992,7 @@ mod tests {
             has_tls_callbacks: false,
             packer_sections: Vec::new(),
             timestomp_hint: None,
+            version_info: None,
         });
 
         let yara = render_yara_rule(&rep);
@@ -768,5 +1006,25 @@ mod tests {
         assert!(sigma.contains("detection:"));
         assert!(sigma.contains("level: critical"));
         assert!(sigma.contains("attack.t1059.001"));
+    }
+
+    #[test]
+    fn attack_navigator_and_misp_exports_render_valid_json() {
+        let rep = sample_report();
+        let nav_raw = render_attack_navigator_layer(&rep);
+        let nav: Value = serde_json::from_str(&nav_raw).expect("valid navigator JSON");
+        assert_eq!(nav["domain"], "enterprise-attack");
+        assert_eq!(nav["versions"]["layer"], "4.5");
+        let techs = nav["techniques"].as_array().expect("techniques array");
+        assert!(techs.iter().any(|t| t["techniqueID"] == "T1059.001"));
+
+        let misp_raw = render_misp_event(&rep);
+        let misp: Value = serde_json::from_str(&misp_raw).expect("valid misp JSON");
+        assert_eq!(misp["Event"]["threat_level_id"], "1");
+        let attrs = misp["Event"]["Attribute"]
+            .as_array()
+            .expect("Attribute array");
+        assert!(attrs.iter().any(|a| a["type"] == "sha256"));
+        assert!(attrs.iter().any(|a| a["value"] == "c2.example.invalid"));
     }
 }

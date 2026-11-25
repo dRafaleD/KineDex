@@ -4,8 +4,8 @@ pub mod export;
 pub mod rules;
 
 pub use export::{
-    defang_indicator, render_defanged_iocs, render_markdown_summary, render_sigma_rule,
-    render_stix_bundle, render_yara_rule,
+    defang_indicator, render_attack_navigator_layer, render_defanged_iocs, render_markdown_summary,
+    render_misp_event, render_sigma_rule, render_stix_bundle, render_yara_rule,
 };
 
 use kinedex_protocol::{EventKind, TelemetryEvent, encode_hex};
@@ -38,6 +38,31 @@ pub struct PeRichEntry {
     pub prod_id: u16,
     pub build_id: u16,
     pub count: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeVersionInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub company_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_filename: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub product_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_version: Option<String>,
+}
+
+impl PeVersionInfo {
+    pub fn is_empty(&self) -> bool {
+        self.company_name.is_none()
+            && self.file_description.is_none()
+            && self.original_filename.is_none()
+            && self.product_name.is_none()
+            && self.file_version.is_none()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -78,6 +103,8 @@ pub struct PeMetadata {
     pub packer_sections: Vec<String>,
     #[serde(default)]
     pub timestomp_hint: Option<String>,
+    #[serde(default)]
+    pub version_info: Option<PeVersionInfo>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -604,6 +631,15 @@ pub struct SuiteCorrelation {
     pub combined_verdict: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KillChainStage {
+    pub tactic: String,
+    pub finding_count: usize,
+    pub max_severity: Severity,
+    pub techniques: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AnalysisReport {
@@ -624,6 +660,22 @@ pub struct AnalysisReport {
     pub decoded_commands: Vec<DecodedPayload>,
     #[serde(default)]
     pub quarantined_artifacts: Vec<QuarantinedArtifact>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub kill_chain: Vec<KillChainStage>,
+}
+
+impl AnalysisReport {
+    /// Attach quarantined dropped artifacts and refresh capability tags cleanly.
+    pub fn attach_quarantined_artifacts(&mut self, artifacts: Vec<QuarantinedArtifact>) {
+        self.quarantined_artifacts = artifacts;
+        if !self.quarantined_artifacts.is_empty() && !self.tags.iter().any(|t| t == "dropper") {
+            self.tags.push("dropper".to_string());
+            self.tags.sort();
+            self.tags.dedup();
+        }
+    }
 }
 
 pub fn verdict_for_score(score: u8) -> String {
@@ -725,6 +777,7 @@ pub fn inspect_pe_bytes(bytes: &[u8]) -> PeMetadata {
         has_tls_callbacks: false,
         packer_sections: Vec::new(),
         timestomp_hint: None,
+        version_info: None,
     };
 
     if bytes.len() < 64 || &bytes[0..2] != b"MZ" {
@@ -947,6 +1000,8 @@ pub fn inspect_pe_bytes(bytes: &[u8]) -> PeMetadata {
         }
     });
 
+    let version_info = extract_pe_version_info(bytes, &sections, &spans);
+
     PeMetadata {
         is_pe: true,
         arch,
@@ -969,7 +1024,99 @@ pub fn inspect_pe_bytes(bytes: &[u8]) -> PeMetadata {
         has_tls_callbacks,
         packer_sections,
         timestomp_hint,
+        version_info,
     }
+}
+
+/// Safely extract UTF-16LE `StringFileInfo` metadata (`VS_VERSION_INFO`) from `.rsrc` or small PEs.
+fn extract_pe_version_info(
+    bytes: &[u8],
+    sections: &[PeSectionInfo],
+    spans: &[RawSectionSpan],
+) -> Option<PeVersionInfo> {
+    let slice: &[u8] = if let Some((_, span)) = sections
+        .iter()
+        .zip(spans.iter())
+        .find(|(s, _)| s.name.eq_ignore_ascii_case(".rsrc"))
+    {
+        let start = (span.raw_ptr as usize).min(bytes.len());
+        let len = (span.raw_size as usize).min(2 * 1024 * 1024);
+        let end = start.saturating_add(len).min(bytes.len());
+        &bytes[start..end]
+    } else if bytes.len() <= 256 * 1024 {
+        bytes
+    } else {
+        return None;
+    };
+
+    let info = PeVersionInfo {
+        company_name: read_version_string(slice, "CompanyName"),
+        file_description: read_version_string(slice, "FileDescription"),
+        original_filename: read_version_string(slice, "OriginalFilename"),
+        product_name: read_version_string(slice, "ProductName"),
+        file_version: read_version_string(slice, "FileVersion"),
+    };
+    (!info.is_empty()).then_some(info)
+}
+
+fn read_version_string(slice: &[u8], key: &str) -> Option<String> {
+    let mut key_utf16 = Vec::with_capacity((key.len() + 1) * 2);
+    for unit in key.encode_utf16() {
+        key_utf16.extend_from_slice(&unit.to_le_bytes());
+    }
+    key_utf16.extend_from_slice(&[0u8, 0u8]);
+
+    let mut search_from = 0usize;
+    while search_from + key_utf16.len() <= slice.len() {
+        let Some(rel) = slice[search_from..]
+            .windows(key_utf16.len())
+            .position(|w| w == key_utf16.as_slice())
+        else {
+            break;
+        };
+        let key_off = search_from + rel;
+        search_from = key_off + 2;
+
+        // Inside a real VS_VERSION_INFO String struct, 6 bytes precede szKey:
+        // wLength (u16), wValueLength (u16), wType (u16 = 1 for text).
+        let mut max_units = 160usize;
+        if key_off >= 6
+            && let (Some(w_val_len), Some(w_type)) = (
+                read_u16_le(slice, key_off - 4),
+                read_u16_le(slice, key_off - 2),
+            )
+            && w_type == 1
+        {
+            if w_val_len == 0 {
+                return None;
+            }
+            max_units = (w_val_len as usize).min(160);
+        }
+
+        let mut val_off = key_off + key_utf16.len();
+        if val_off + 2 <= slice.len() && slice[val_off] == 0 && slice[val_off + 1] == 0 {
+            val_off += 2;
+        }
+        let mut units = Vec::new();
+        while units.len() < max_units && val_off + 2 <= slice.len() {
+            let u = u16::from_le_bytes([slice[val_off], slice[val_off + 1]]);
+            if u == 0 {
+                break;
+            }
+            units.push(u);
+            val_off += 2;
+        }
+        if units.is_empty() {
+            continue;
+        }
+        let text = String::from_utf16_lossy(&units);
+        let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+        let trimmed = clean.trim();
+        if !trimmed.is_empty() && trimmed.chars().all(|c| !c.is_control() && c != '\u{fffd}') {
+            return Some(trimmed.to_string());
+        }
+    }
+    None
 }
 
 /// Parse DOS stub PE Rich Header (`DanS` .. `Rich` + XOR key) safely and hash decrypted payload.
@@ -1560,8 +1707,8 @@ pub fn analyze_telemetry(
     let raw_score: u16 = findings.iter().map(|f| f.severity.weight() as u16).sum();
     let risk_score = raw_score.min(100) as u8;
     let verdict = verdict_for_score(risk_score);
-
-    AnalysisReport {
+    let kill_chain = build_kill_chain(&findings);
+    let mut report = AnalysisReport {
         case_id: case_id.to_string(),
         sample_sha256: sample_sha256.to_string(),
         sample_size_bytes: sample_bytes.len(),
@@ -1581,7 +1728,187 @@ pub fn analyze_telemetry(
         screenshots: Vec::new(),
         decoded_commands,
         quarantined_artifacts: Vec::new(),
+        tags: Vec::new(),
+        kill_chain,
+    };
+    report.tags = derive_behavioral_tags(
+        &report.findings,
+        &report.decoded_commands,
+        &report.quarantined_artifacts,
+    );
+    report
+}
+
+/// Map a MITRE ATT&CK technique identifier (e.g. `T1059.001 (PowerShell)`) to a canonical Kill-Chain tactic.
+pub fn classify_mitre_tactic(technique: &str) -> &'static str {
+    let code = technique.split_whitespace().next().unwrap_or(technique);
+    if code.starts_with("T1059")
+        || code.starts_with("T1106")
+        || code.starts_with("T1047")
+        || code.starts_with("T1218")
+    {
+        "Execution"
+    } else if code.starts_with("T1547")
+        || code.starts_with("T1546")
+        || code.starts_with("T1543")
+        || code.starts_with("T1053")
+    {
+        "Persistence"
+    } else if code.starts_with("T1027")
+        || code.starts_with("T1562")
+        || code.starts_with("T1070")
+        || code.starts_with("T1564")
+        || code.starts_with("T1497")
+    {
+        "Defense Evasion"
+    } else if code.starts_with("T1003") {
+        "Credential Access"
+    } else if code.starts_with("T1033") || code.starts_with("T1087") {
+        "Discovery"
+    } else if code.starts_with("T1021") {
+        "Lateral Movement"
+    } else if code.starts_with("T1071")
+        || code.starts_with("T1105")
+        || code.starts_with("T1197")
+        || code.starts_with("T1568")
+    {
+        "Command and Control"
+    } else if code.starts_with("T1490") || code.starts_with("T1565") {
+        "Impact"
+    } else {
+        "Other"
     }
+}
+
+fn build_kill_chain(findings: &[BehavioralFinding]) -> Vec<KillChainStage> {
+    const TACTIC_ORDER: &[&str] = &[
+        "Execution",
+        "Persistence",
+        "Defense Evasion",
+        "Credential Access",
+        "Discovery",
+        "Lateral Movement",
+        "Command and Control",
+        "Impact",
+        "Other",
+    ];
+    let mut grouped: std::collections::HashMap<&'static str, (usize, Severity, BTreeSet<String>)> =
+        std::collections::HashMap::new();
+    for f in findings {
+        let tactic = classify_mitre_tactic(&f.mitre_technique);
+        let entry = grouped
+            .entry(tactic)
+            .or_insert_with(|| (0, f.severity, BTreeSet::new()));
+        entry.0 += 1;
+        if f.severity > entry.1 {
+            entry.1 = f.severity;
+        }
+        if let Some(code) = f.mitre_technique.split_whitespace().next()
+            && !code.is_empty()
+        {
+            entry.2.insert(code.to_string());
+        }
+    }
+    TACTIC_ORDER
+        .iter()
+        .filter_map(|&tactic| {
+            grouped
+                .remove(tactic)
+                .map(|(count, max_sev, techs)| KillChainStage {
+                    tactic: tactic.to_string(),
+                    finding_count: count,
+                    max_severity: max_sev,
+                    techniques: techs.into_iter().collect(),
+                })
+        })
+        .collect()
+}
+
+fn derive_behavioral_tags(
+    findings: &[BehavioralFinding],
+    decoded_commands: &[DecodedPayload],
+    quarantined: &[QuarantinedArtifact],
+) -> Vec<String> {
+    let mut tags = BTreeSet::new();
+    if !decoded_commands.is_empty() {
+        tags.insert("obfuscation".to_string());
+    }
+    if !quarantined.is_empty() {
+        tags.insert("dropper".to_string());
+    }
+    for f in findings {
+        let code = f
+            .mitre_technique
+            .split_whitespace()
+            .next()
+            .unwrap_or(&f.mitre_technique);
+        match f.rule_id.as_str() {
+            "KDX-DYN-004" | "KDX-DYN-005" | "KDX-DYN-023" => {
+                tags.insert("ransomware".to_string());
+            }
+            "KDX-DYN-003" | "KDX-DYN-006" | "KDX-DYN-024" => {
+                tags.insert("dropper".to_string());
+            }
+            "KDX-NET-001" | "KDX-STAT-004" => {
+                tags.insert("c2-network".to_string());
+            }
+            "KDX-NET-002" => {
+                tags.insert("dga".to_string());
+                tags.insert("c2-network".to_string());
+            }
+            "KDX-NET-003" => {
+                tags.insert("beaconing".to_string());
+                tags.insert("c2-network".to_string());
+            }
+            "KDX-STAT-001" | "KDX-STAT-002" | "KDX-STAT-005" | "KDX-STAT-007" => {
+                tags.insert("packed".to_string());
+            }
+            "KDX-STAT-006" => {
+                tags.insert("evasion".to_string());
+            }
+            "KDX-STAT-003" => {
+                tags.insert("injection-api".to_string());
+            }
+            _ => {}
+        }
+        if code.starts_with("T1490") {
+            tags.insert("ransomware".to_string());
+        } else if code.starts_with("T1105") {
+            tags.insert("dropper".to_string());
+        } else if code.starts_with("T1071") {
+            tags.insert("c2-network".to_string());
+        } else if code.starts_with("T1568") {
+            tags.insert("dga".to_string());
+        } else if code.starts_with("T1547")
+            || code.starts_with("T1546")
+            || code.starts_with("T1543")
+            || code.starts_with("T1053")
+        {
+            tags.insert("persistence".to_string());
+        } else if code.starts_with("T1059") || code.starts_with("T1027") {
+            tags.insert("obfuscation".to_string());
+        } else if code.starts_with("T1562")
+            || code.starts_with("T1070")
+            || code.starts_with("T1564")
+            || code.starts_with("T1497")
+        {
+            tags.insert("evasion".to_string());
+        } else if code.starts_with("T1003") {
+            tags.insert("credential-access".to_string());
+        } else if code.starts_with("T1033") {
+            tags.insert("discovery".to_string());
+        } else if code.starts_with("T1021") {
+            tags.insert("lateral-movement".to_string());
+        } else if code.starts_with("T1218")
+            || code.starts_with("T1047")
+            || code.starts_with("T1197")
+        {
+            tags.insert("lolbin".to_string());
+        } else if code.starts_with("T1106") {
+            tags.insert("injection-api".to_string());
+        }
+    }
+    tags.into_iter().collect()
 }
 
 fn is_likely_dga_domain(domain: &str) -> bool {
@@ -1761,6 +2088,30 @@ pub fn render_html_report(report: &AnalysisReport, events: &[TelemetryEvent]) ->
                     escape_html(&anom.join(" | "))
                 ));
             }
+            if let Some(vi) = &pe.version_info
+                && !vi.is_empty()
+            {
+                let mut parts = Vec::new();
+                if let Some(v) = &vi.original_filename {
+                    parts.push(format!("Original={v}"));
+                }
+                if let Some(v) = &vi.company_name {
+                    parts.push(format!("Company={v}"));
+                }
+                if let Some(v) = &vi.product_name {
+                    parts.push(format!("Product={v}"));
+                }
+                if let Some(v) = &vi.file_version {
+                    parts.push(format!("Version={v}"));
+                }
+                if let Some(v) = &vi.file_description {
+                    parts.push(format!("Desc={v}"));
+                }
+                base.push_str(&format!(
+                    "<br><strong>PE Sürüm Bilgisi:</strong> <code>{}</code>",
+                    escape_html(&parts.join(" · "))
+                ));
+            }
             base
         }
         Some(pe) => format!("Non-PE | Entropy: {:.2}", pe.file_entropy),
@@ -1906,6 +2257,43 @@ pub fn render_html_report(report: &AnalysisReport, events: &[TelemetryEvent]) ->
     let defanged_json = embed_script_json(&render_defanged_iocs(report));
     let yara_json = embed_script_json(&render_yara_rule(report));
     let sigma_json = embed_script_json(&render_sigma_rule(report));
+    let nav_json = embed_script_json(&render_attack_navigator_layer(report));
+    let misp_json = embed_script_json(&render_misp_event(report));
+    let tags_html = if report.tags.is_empty() {
+        String::new()
+    } else {
+        let pills: String = report
+            .tags
+            .iter()
+            .map(|tg| format!("<span class='tag'>{}</span>", escape_html(tg)))
+            .collect::<Vec<_>>()
+            .join(" ");
+        format!("<div class='row' style='margin-top:8px'><strong>Etiketler:</strong> {pills}</div>")
+    };
+    let kill_chain_html = if report.kill_chain.is_empty() {
+        String::new()
+    } else {
+        let stages: String = report
+            .kill_chain
+            .iter()
+            .map(|st| {
+                let cls = match st.max_severity {
+                    Severity::Critical | Severity::High => "sev-high",
+                    Severity::Medium => "sev-med",
+                    _ => "sev-low",
+                };
+                format!(
+                    "<span class='badge {cls}'>{} ({})</span>",
+                    escape_html(&st.tactic),
+                    st.finding_count
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" &rarr; ");
+        format!(
+            "<div class='row' style='margin-top:8px'><strong>Kill-Chain:</strong> {stages}</div>"
+        )
+    };
 
     format!(
         r##"<!doctype html>
@@ -1951,10 +2339,14 @@ pub fn render_html_report(report: &AnalysisReport, events: &[TelemetryEvent]) ->
       <div><strong>SHA-256:</strong> <code>{sha256}</code> ({size} bayt)</div>
       <div><strong>Statik PE:</strong> {pe_summary}</div>
       <div><strong>Toplam Olay:</strong> {total_events} · <strong>Bulgu:</strong> {finding_count}</div>
+      {tags_html}
+      {kill_chain_html}
       <div class="row" style="margin-top:10px">
         <button class="btn" style="margin-left:0" onclick="downloadArtifact('kdx-defanged','iocs-defanged.txt')">Defanged IOC İndir</button>
         <button class="btn" style="margin-left:0" onclick="downloadArtifact('kdx-yara','rule.yar')">YARA İndir</button>
         <button class="btn" style="margin-left:0" onclick="downloadArtifact('kdx-sigma','sigma-rule.yml')">Sigma İndir</button>
+        <button class="btn" style="margin-left:0" onclick="downloadArtifact('kdx-nav','attack-layer.json')">ATT&amp;CK Navigator</button>
+        <button class="btn" style="margin-left:0" onclick="downloadArtifact('kdx-misp','misp-event.json')">MISP JSON</button>
       </div>
     </div>
   </div>
@@ -1985,6 +2377,8 @@ pub fn render_html_report(report: &AnalysisReport, events: &[TelemetryEvent]) ->
 <script type="application/json" id="kdx-defanged">{defanged_json}</script>
 <script type="application/json" id="kdx-yara">{yara_json}</script>
 <script type="application/json" id="kdx-sigma">{sigma_json}</script>
+<script type="application/json" id="kdx-nav">{nav_json}</script>
+<script type="application/json" id="kdx-misp">{misp_json}</script>
 <script>
 function filterKind(kind, btn) {{
   document.querySelectorAll('tbody tr').forEach(r => {{
@@ -2032,9 +2426,13 @@ function downloadArtifact(elId, filename) {{
         ioc_sections = ioc_sections,
         total_events = events.len(),
         rows_html = rows_html,
+        tags_html = tags_html,
+        kill_chain_html = kill_chain_html,
         defanged_json = defanged_json,
         yara_json = yara_json,
         sigma_json = sigma_json,
+        nav_json = nav_json,
+        misp_json = misp_json,
     )
 }
 
@@ -2569,5 +2967,95 @@ mod tests {
         assert_eq!(corr.combined_score, 65);
         assert!(corr.sha256_verified);
         assert_eq!(corr.banshee_ioc_count, 2);
+    }
+
+    #[test]
+    fn extracts_pe_version_info_from_utf16le_rsrc() {
+        let mut pe = vec![0u8; 0x800];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
+        pe[0x86..0x88].copy_from_slice(&1u16.to_le_bytes());
+        pe[0x94..0x96].copy_from_slice(&0xf0u16.to_le_bytes());
+        pe[0x98..0x9a].copy_from_slice(&0x020bu16.to_le_bytes());
+
+        let sec_off = 0x98 + 0xf0;
+        pe[sec_off..sec_off + 5].copy_from_slice(b".rsrc");
+        pe[sec_off + 8..sec_off + 12].copy_from_slice(&0x300u32.to_le_bytes());
+        pe[sec_off + 12..sec_off + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+        pe[sec_off + 16..sec_off + 20].copy_from_slice(&0x300u32.to_le_bytes());
+        pe[sec_off + 20..sec_off + 24].copy_from_slice(&0x400u32.to_le_bytes());
+        pe[sec_off + 36..sec_off + 40].copy_from_slice(&0x4000_0040u32.to_le_bytes());
+
+        let mut rsrc = Vec::new();
+        for (key, val) in [
+            ("CompanyName", "FakeCorp Ltd"),
+            ("OriginalFilename", "svchost.exe"),
+            ("FileVersion", "1.2.3.4"),
+        ] {
+            let val_u16: Vec<u16> = val.encode_utf16().chain(std::iter::once(0)).collect();
+            let key_u16: Vec<u16> = key.encode_utf16().chain(std::iter::once(0)).collect();
+            let w_val_len = val_u16.len() as u16;
+            rsrc.extend_from_slice(&0u16.to_le_bytes()); // wLength placeholder
+            rsrc.extend_from_slice(&w_val_len.to_le_bytes());
+            rsrc.extend_from_slice(&1u16.to_le_bytes()); // wType = 1 (text)
+            for u in key_u16 {
+                rsrc.extend_from_slice(&u.to_le_bytes());
+            }
+            while rsrc.len() % 4 != 0 {
+                rsrc.push(0);
+            }
+            for u in val_u16 {
+                rsrc.extend_from_slice(&u.to_le_bytes());
+            }
+            while rsrc.len() % 4 != 0 {
+                rsrc.push(0);
+            }
+        }
+        pe[0x400..0x400 + rsrc.len()].copy_from_slice(&rsrc);
+
+        let meta = inspect_pe_bytes(&pe);
+        let vi = meta.version_info.expect("version_info parsed");
+        assert_eq!(vi.company_name.as_deref(), Some("FakeCorp Ltd"));
+        assert_eq!(vi.original_filename.as_deref(), Some("svchost.exe"));
+        assert_eq!(vi.file_version.as_deref(), Some("1.2.3.4"));
+    }
+
+    #[test]
+    fn derives_behavioral_tags_and_kill_chain_and_keeps_clean_empty() {
+        let clean = analyze_telemetry("case-clean", &"0".repeat(64), b"hello", &[]);
+        assert!(clean.tags.is_empty());
+        assert!(clean.kill_chain.is_empty());
+
+        let events = vec![
+            TelemetryEvent::new_now(
+                EventKind::ProcessStart,
+                "powershell.exe -enc SQBFAFgA",
+                TelemetrySource::GuestEtw,
+            ),
+            TelemetryEvent::new_now(
+                EventKind::FileWrite,
+                r"C:\Users\Public\drop.dll",
+                TelemetrySource::GuestAgent,
+            ),
+            TelemetryEvent::new_now(
+                EventKind::DnsQuery,
+                "c2.kinedex-test.local",
+                TelemetrySource::HostNetworkSink,
+            ),
+        ];
+        let mut rep = analyze_telemetry("case-evil", &"1".repeat(64), b"plain", &events);
+        assert!(rep.tags.contains(&"obfuscation".to_string()));
+        assert!(rep.tags.contains(&"c2-network".to_string()));
+        assert!(!rep.kill_chain.is_empty());
+        rep.attach_quarantined_artifacts(vec![QuarantinedArtifact {
+            file_name: "drop.dll".to_string(),
+            guest_path: r"C:\Users\Public\drop.dll".to_string(),
+            sha256: "2".repeat(64),
+            size_bytes: 12,
+            quarantine_rel_path: "artifacts/2222_drop.dll.kinedex-quarantine".to_string(),
+        }]);
+        assert!(rep.tags.contains(&"dropper".to_string()));
     }
 }

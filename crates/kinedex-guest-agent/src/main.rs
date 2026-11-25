@@ -182,7 +182,7 @@ async fn main() -> Result<()> {
 }
 
 async fn execute_staged_sample(
-    sample_path: &PathBuf,
+    sample_path: &Path,
     staging_dir: &Path,
     policy: &ExecutionPolicy,
     root_guid: &str,
@@ -193,9 +193,8 @@ async fn execute_staged_sample(
     let mut dir_tracker = DirectoryWriteTracker::new(default_watch_dirs(staging_dir));
     let mut reg_tracker = RegistryRunTracker::new();
 
-    let mut cmd = Command::new(sample_path);
-    cmd.args(&policy.args)
-        .stdin(Stdio::null())
+    let (mut cmd, display_cmdline) = build_guest_sample_command(sample_path, &policy.args);
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
 
@@ -225,7 +224,7 @@ async fn execute_staged_sample(
 
     let mut start_ev = TelemetryEvent::new_now(
         EventKind::ProcessStart,
-        sample_path.display().to_string(),
+        display_cmdline,
         TelemetrySource::GuestAgent,
     );
     start_ev.process_guid = Some(root_guid.to_string());
@@ -376,5 +375,110 @@ fn sanitize_filename(raw: &str) -> String {
         "sample.bin".to_string()
     } else {
         name
+    }
+}
+
+/// Build the Windows sandbox execution command supporting `.exe`, scripts (`.ps1`, `.bat`, `.vbs`, `.js`, `.hta`), `.msi`, and `.dll`.
+fn build_guest_sample_command(sample_path: &Path, extra_args: &[String]) -> (Command, String) {
+    let ext = sample_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    let sample_str = sample_path.display().to_string();
+
+    let (program, mut args): (&str, Vec<String>) = match ext.as_str() {
+        "ps1" => (
+            "powershell.exe",
+            vec![
+                "-NoProfile".to_string(),
+                "-NonInteractive".to_string(),
+                "-ExecutionPolicy".to_string(),
+                "Bypass".to_string(),
+                "-File".to_string(),
+                sample_str,
+            ],
+        ),
+        "bat" | "cmd" => ("cmd.exe", vec!["/C".to_string(), sample_str]),
+        "vbs" | "vbe" | "js" | "jse" | "wsf" => (
+            "wscript.exe",
+            vec!["//B".to_string(), "//Nologo".to_string(), sample_str],
+        ),
+        "hta" => ("mshta.exe", vec![sample_str]),
+        "msi" => (
+            "msiexec.exe",
+            vec!["/i".to_string(), sample_str, "/qn".to_string()],
+        ),
+        "dll" => {
+            let export_fn = extra_args
+                .first()
+                .map(String::as_str)
+                .unwrap_or("DllRegisterServer");
+            let target = format!("{sample_str},{export_fn}");
+            let mut cmd = Command::new("rundll32.exe");
+            cmd.arg(&target);
+            if extra_args.len() > 1 {
+                cmd.args(&extra_args[1..]);
+            }
+            let display = if extra_args.len() > 1 {
+                format!("rundll32.exe {target} {}", extra_args[1..].join(" "))
+            } else {
+                format!("rundll32.exe {target}")
+            };
+            return (cmd, display);
+        }
+        _ => {
+            let mut cmd = Command::new(sample_path);
+            cmd.args(extra_args);
+            let display = if extra_args.is_empty() {
+                sample_str
+            } else {
+                format!("{sample_str} {}", extra_args.join(" "))
+            };
+            return (cmd, display);
+        }
+    };
+
+    args.extend(extra_args.iter().cloned());
+    let mut cmd = Command::new(program);
+    cmd.args(&args);
+    let display = format!("{program} {}", args.join(" "));
+    (cmd, display)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guest_command_builder_dispatches_scripts_msi_dll_and_exe() {
+        let (ps_cmd, ps_line) =
+            build_guest_sample_command(Path::new(r"C:\Sandbox\stager.ps1"), &["/q".to_string()]);
+        assert_eq!(ps_cmd.as_std().get_program(), "powershell.exe");
+        assert!(ps_line.contains("-ExecutionPolicy Bypass -File"));
+        assert!(ps_line.ends_with("/q"));
+
+        let (bat_cmd, bat_line) = build_guest_sample_command(Path::new(r"C:\Sandbox\run.bat"), &[]);
+        assert_eq!(bat_cmd.as_std().get_program(), "cmd.exe");
+        assert!(bat_line.starts_with("cmd.exe /C"));
+
+        let (vbs_cmd, _) = build_guest_sample_command(Path::new(r"C:\Sandbox\drop.vbs"), &[]);
+        assert_eq!(vbs_cmd.as_std().get_program(), "wscript.exe");
+
+        let (hta_cmd, _) = build_guest_sample_command(Path::new(r"C:\Sandbox\x.hta"), &[]);
+        assert_eq!(hta_cmd.as_std().get_program(), "mshta.exe");
+
+        let (msi_cmd, msi_line) = build_guest_sample_command(Path::new(r"C:\Sandbox\p.msi"), &[]);
+        assert_eq!(msi_cmd.as_std().get_program(), "msiexec.exe");
+        assert!(msi_line.contains("/i"));
+
+        let (dll_cmd, dll_line) = build_guest_sample_command(Path::new(r"C:\Sandbox\p.dll"), &[]);
+        assert_eq!(dll_cmd.as_std().get_program(), "rundll32.exe");
+        assert!(dll_line.contains(",DllRegisterServer"));
+
+        let (exe_cmd, exe_line) =
+            build_guest_sample_command(Path::new(r"C:\Sandbox\app.exe"), &["--fast".to_string()]);
+        assert_eq!(exe_cmd.as_std().get_program(), r"C:\Sandbox\app.exe");
+        assert_eq!(exe_line, r"C:\Sandbox\app.exe --fast");
     }
 }

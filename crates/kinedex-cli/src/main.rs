@@ -76,6 +76,9 @@ enum Commands {
         /// Run full Dex Suite correlation (VespDex + Banshee + AsphDex static)
         #[arg(long)]
         suite: bool,
+        /// Command-line arguments forwarded to the sample inside the guest VM (repeatable)
+        #[arg(long = "arg")]
+        args: Vec<String>,
     },
     /// Probe hypervisors and sibling Dex ecosystem tools (AsphDex, VespDex, Banshee)
     Doctor,
@@ -170,6 +173,7 @@ async fn main() -> Result<()> {
             no_network,
             vespdex,
             suite,
+            args,
         } => {
             let req = AnalysisRequest {
                 sample_path: sample,
@@ -189,7 +193,7 @@ async fn main() -> Result<()> {
                 agent_connect_timeout_secs: 30,
                 execution_policy: ExecutionPolicy {
                     timeout_secs: timeout,
-                    args: Vec::new(),
+                    args,
                     capture_screenshots: true,
                 },
                 output_dir: out,

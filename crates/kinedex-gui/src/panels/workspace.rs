@@ -3,9 +3,12 @@ use crate::i18n::t;
 use crate::widgets::{card_frame, pill_badge};
 use eframe::egui;
 use kinedex_analyzer::AnalysisReport;
+use kinedex_analyzer::Severity;
+use kinedex_analyzer::rules::{MatchGroup, RuleDefinition};
 use kinedex_ecosystem::{
     generate_vespdex_behavior_report, launch_vespdex_gui, run_asphdex_static, run_banshee_behavior,
 };
+use kinedex_protocol::EventKind;
 use kinedex_vm::VmBackendKind;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -689,7 +692,166 @@ pub fn render_settings(app: &mut KineDexApp, ui: &mut egui::Ui) {
                 }
                 open_with_os(&custom_path);
             }
+            if ui
+                .button(t(lang, "+ Yeni Kural Ekle", "+ Add Rule"))
+                .clicked()
+            {
+                app.show_rule_builder = !app.show_rule_builder;
+            }
         });
+        if app.show_rule_builder {
+            ui.add_space(6.0);
+            card_frame(pal).show(ui, |ui| {
+                ui.strong(t(
+                    lang,
+                    "Özel MITRE ATT&CK Kural Oluşturucu",
+                    "Custom MITRE ATT&CK Rule Builder",
+                ));
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label("ID:");
+                    ui.add(egui::TextEdit::singleline(&mut app.new_rule_id).desired_width(140.0));
+                    ui.label("MITRE:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut app.new_rule_mitre).desired_width(220.0),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label(t(lang, "Başlık:", "Title:"));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut app.new_rule_title).desired_width(360.0),
+                    );
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(t(lang, "Şiddet:", "Severity:"));
+                    egui::ComboBox::from_id_salt("rule_builder_sev")
+                        .selected_text(app.new_rule_severity.label())
+                        .show_ui(ui, |ui| {
+                            for sev in [
+                                Severity::Critical,
+                                Severity::High,
+                                Severity::Medium,
+                                Severity::Low,
+                            ] {
+                                ui.selectable_value(&mut app.new_rule_severity, sev, sev.label());
+                            }
+                        });
+                    ui.label(t(lang, "Olay Türü:", "Event Kind:"));
+                    egui::ComboBox::from_id_salt("rule_builder_kind")
+                        .selected_text(app.new_rule_kind.as_str())
+                        .show_ui(ui, |ui| {
+                            for kind in [
+                                EventKind::ProcessStart,
+                                EventKind::FileWrite,
+                                EventKind::RegistryWrite,
+                                EventKind::NetworkConnection,
+                                EventKind::DnsQuery,
+                            ] {
+                                ui.selectable_value(&mut app.new_rule_kind, kind, kind.as_str());
+                            }
+                        });
+                });
+                ui.horizontal(|ui| {
+                    ui.label("ALL (,):");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut app.new_rule_all)
+                            .desired_width(180.0)
+                            .hint_text("powershell, -enc"),
+                    );
+                    ui.label("ANY (,):");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut app.new_rule_any)
+                            .desired_width(180.0)
+                            .hint_text("evil.dll, temp"),
+                    );
+                });
+                ui.add_space(4.0);
+                if ui
+                    .button(t(lang, "Kaydet & Yükle", "Save & Reload"))
+                    .clicked()
+                {
+                    let id = app.new_rule_id.trim().to_string();
+                    let title = app.new_rule_title.trim().to_string();
+                    let mitre = app.new_rule_mitre.trim().to_string();
+                    let parse_kw = |raw: &str| -> Vec<String> {
+                        raw.split(',')
+                            .map(|s| s.trim().to_ascii_lowercase())
+                            .filter(|s| !s.is_empty())
+                            .collect()
+                    };
+                    let all = parse_kw(&app.new_rule_all);
+                    let any = parse_kw(&app.new_rule_any);
+                    if id.is_empty() || title.is_empty() {
+                        app.last_error = Some(
+                            t(
+                                lang,
+                                "Kural ID ve Başlık boş olamaz.",
+                                "Rule ID and Title cannot be empty.",
+                            )
+                            .to_string(),
+                        );
+                    } else if all.is_empty() && any.is_empty() {
+                        app.last_error = Some(
+                            t(
+                                lang,
+                                "En az bir ALL veya ANY anahtar kelimesi girin.",
+                                "Enter at least one ALL or ANY keyword.",
+                            )
+                            .to_string(),
+                        );
+                    } else {
+                        let def = RuleDefinition {
+                            id: id.clone(),
+                            title,
+                            mitre_technique: if mitre.is_empty() {
+                                "T1059".to_string()
+                            } else {
+                                mitre
+                            },
+                            severity: app.new_rule_severity,
+                            event_kinds: vec![app.new_rule_kind],
+                            match_groups: vec![MatchGroup { all, any }],
+                        };
+                        let rules_dir = Path::new("rules");
+                        let custom_path = rules_dir.join("custom_rules.json");
+                        let mut existing: Vec<RuleDefinition> = if custom_path.is_file() {
+                            std::fs::read_to_string(&custom_path)
+                                .ok()
+                                .and_then(|s| serde_json::from_str::<Vec<RuleDefinition>>(&s).ok())
+                                .unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
+                        if let Some(slot) = existing.iter_mut().find(|r| r.id == def.id) {
+                            *slot = def;
+                        } else {
+                            existing.push(def);
+                        }
+                        match std::fs::create_dir_all(rules_dir).and_then(|()| {
+                            let body = serde_json::to_string_pretty(&existing)
+                                .unwrap_or_else(|_| "[]".to_string())
+                                + "\n";
+                            std::fs::write(&custom_path, body)
+                        }) {
+                            Ok(()) => {
+                                app.reload_rules();
+                                app.new_rule_title.clear();
+                                app.new_rule_all.clear();
+                                app.new_rule_any.clear();
+                                app.show_rule_builder = false;
+                                app.status_toast = Some(format!(
+                                    "{}: {id}",
+                                    t(lang, "Özel kural kaydedildi", "Custom rule saved")
+                                ));
+                            }
+                            Err(err) => {
+                                app.last_error = Some(err.to_string());
+                            }
+                        }
+                    }
+                }
+            });
+        }
         ui.add_space(4.0);
         egui::ScrollArea::vertical()
             .id_salt("settings_rules_scroll")

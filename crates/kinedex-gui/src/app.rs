@@ -137,6 +137,15 @@ pub struct KineDexApp {
     pub findings_tactic_filter: Option<String>,
     pub history_search: String,
     pub history_verdict_filter: u8,
+    pub sample_args: String,
+    pub show_rule_builder: bool,
+    pub new_rule_id: String,
+    pub new_rule_title: String,
+    pub new_rule_mitre: String,
+    pub new_rule_severity: Severity,
+    pub new_rule_kind: EventKind,
+    pub new_rule_all: String,
+    pub new_rule_any: String,
 }
 
 impl KineDexApp {
@@ -216,6 +225,15 @@ impl KineDexApp {
             findings_tactic_filter: None,
             history_search: String::new(),
             history_verdict_filter: 0,
+            sample_args: String::new(),
+            show_rule_builder: false,
+            new_rule_id: "KDX-CUSTOM-001".to_string(),
+            new_rule_title: String::new(),
+            new_rule_mitre: "T1059 (Command and Scripting Interpreter)".to_string(),
+            new_rule_severity: Severity::High,
+            new_rule_kind: EventKind::ProcessStart,
+            new_rule_all: String::new(),
+            new_rule_any: String::new(),
         }
     }
 
@@ -389,7 +407,11 @@ impl KineDexApp {
             agent_connect_timeout_secs: 30,
             execution_policy: ExecutionPolicy {
                 timeout_secs: self.timeout_secs,
-                args: Vec::new(),
+                args: self
+                    .sample_args
+                    .split_whitespace()
+                    .map(str::to_string)
+                    .collect(),
                 capture_screenshots: self.capture_screenshots,
             },
             output_dir: self.output_dir.clone(),

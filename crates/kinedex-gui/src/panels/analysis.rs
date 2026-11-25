@@ -436,6 +436,13 @@ pub fn render_pe_and_strings(app: &mut KineDexApp, ui: &mut egui::Ui) {
             if let Some(imph) = &pe.import_hash {
                 ui.monospace(format!("ImpHash   : {imph}"));
             }
+            if let Some(rh) = &pe.rich_hash {
+                ui.monospace(format!(
+                    "RichHash  : {rh} ({} {})",
+                    pe.rich_entries.len(),
+                    t(lang, "girdi", "entries")
+                ));
+            }
             if pe.is_pe {
                 ui.monospace(format!(
                     "AuthCode  : {} | Exports: {}",
@@ -464,6 +471,32 @@ pub fn render_pe_and_strings(app: &mut KineDexApp, ui: &mut egui::Ui) {
                 );
             }
         });
+        if !pe.rich_entries.is_empty() {
+            ui.add_space(8.0);
+            card_frame(pal).show(ui, |ui| {
+                ui.strong(format!(
+                    "{} ({})",
+                    t(
+                        lang,
+                        "PE Rich Header (Derleyici Parmak İzi)",
+                        "PE Rich Header (Compiler Toolchain Fingerprint)"
+                    ),
+                    pe.rich_entries.len()
+                ));
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("pe_rich_scroll")
+                    .max_height(120.0)
+                    .show(ui, |ui| {
+                        for entry in &pe.rich_entries {
+                            ui.monospace(format!(
+                                "• prod_id=0x{:04x}  build={:<6}  count={}",
+                                entry.prod_id, entry.build_id, entry.count
+                            ));
+                        }
+                    });
+            });
+        }
         if !pe.exports.is_empty() {
             ui.add_space(8.0);
             card_frame(pal).show(ui, |ui| {

@@ -251,6 +251,15 @@ pub fn render(app: &mut KineDexApp, ui: &mut egui::Ui, ctx: &egui::Context, hove
                     ),
                 )
                 .changed();
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(t(lang, "Argümanlar:", "Args:"));
+                ui.add(
+                    egui::TextEdit::singleline(&mut app.sample_args)
+                        .desired_width(180.0)
+                        .hint_text("/silent --stage2"),
+                );
+            });
             if changed {
                 app.save_config();
             }

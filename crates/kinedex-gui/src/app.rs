@@ -609,7 +609,7 @@ impl KineDexApp {
                         } => {
                             self.sample_sha256 = Some(sha256);
                             self.sample_size = Some(size_bytes);
-                            self.static_pe = Some(static_pe);
+                            self.static_pe = Some(*static_pe);
                         }
                         OrchestratorEvent::AgentConnected { hostname, os_arch } => {
                             self.agent_info = Some(format!("{hostname} ({os_arch})"));

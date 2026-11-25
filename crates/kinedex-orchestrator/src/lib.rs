@@ -159,7 +159,7 @@ pub enum OrchestratorEvent {
         case_id: String,
         sha256: String,
         size_bytes: usize,
-        static_pe: PeMetadata,
+        static_pe: Box<PeMetadata>,
     },
     AgentConnected {
         hostname: String,
@@ -255,7 +255,7 @@ impl Orchestrator {
                 case_id: case_id.clone(),
                 sha256: sample_sha256.clone(),
                 size_bytes: sample_bytes.len(),
-                static_pe,
+                static_pe: Box::new(static_pe),
             },
         );
 

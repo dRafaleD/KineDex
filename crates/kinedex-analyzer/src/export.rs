@@ -748,6 +748,8 @@ mod tests {
             has_authenticode: false,
             overlay_bytes: 0,
             overlay_entropy: 0.0,
+            rich_hash: None,
+            rich_entries: Vec::new(),
         });
 
         let yara = render_yara_rule(&rep);

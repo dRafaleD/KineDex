@@ -32,6 +32,14 @@ pub struct PeImportDll {
     pub functions: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeRichEntry {
+    pub prod_id: u16,
+    pub build_id: u16,
+    pub count: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PeMetadata {
@@ -60,6 +68,10 @@ pub struct PeMetadata {
     pub overlay_bytes: u64,
     #[serde(default)]
     pub overlay_entropy: f64,
+    #[serde(default)]
+    pub rich_hash: Option<String>,
+    #[serde(default)]
+    pub rich_entries: Vec<PeRichEntry>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -152,6 +164,20 @@ const HIGH_SIGNAL_OFFENSIVE_APIS: &[&str] = &[
     "URLDownloadToFile",
     "CryptEncrypt",
     "BCryptEncrypt",
+];
+
+const ANTI_VM_EVASION_INDICATORS: &[&str] = &[
+    "VBoxService",
+    "VBoxGuest",
+    "SbieDll.dll",
+    "vmtoolsd.exe",
+    "VMwareService",
+    "WINE_GET_UNIX_FILE_NAME",
+    "QEMU HARDDISK",
+    "CheckRemoteDebuggerPresent",
+    "NtQueryInformationProcess",
+    "NtSetInformationThread",
+    "AddVectoredExceptionHandler",
 ];
 
 const PRIORITY_KEYWORDS: &[&str] = &[
@@ -495,6 +521,8 @@ pub fn inspect_pe_bytes(bytes: &[u8]) -> PeMetadata {
         has_authenticode: false,
         overlay_bytes: 0,
         overlay_entropy: 0.0,
+        rich_hash: None,
+        rich_entries: Vec::new(),
     };
 
     if bytes.len() < 64 || &bytes[0..2] != b"MZ" {
@@ -672,6 +700,7 @@ pub fn inspect_pe_bytes(bytes: &[u8]) -> PeMetadata {
     let rwx_or_high_entropy =
         file_entropy >= 7.2 || sections.iter().any(|s| s.executable && s.entropy >= 7.2);
     let import_hash = compute_import_hash(&imports);
+    let (rich_hash, rich_entries) = parse_rich_header(bytes, pe_off);
 
     PeMetadata {
         is_pe: true,
@@ -690,7 +719,71 @@ pub fn inspect_pe_bytes(bytes: &[u8]) -> PeMetadata {
         has_authenticode,
         overlay_bytes,
         overlay_entropy,
+        rich_hash,
+        rich_entries,
     }
+}
+
+/// Parse DOS stub PE Rich Header (`DanS` .. `Rich` + XOR key) safely and hash decrypted payload.
+fn parse_rich_header(bytes: &[u8], pe_off: usize) -> (Option<String>, Vec<PeRichEntry>) {
+    let search_end = pe_off.min(bytes.len()).min(0x4000);
+    if search_end <= 0x48 {
+        return (None, Vec::new());
+    }
+    let Some(rel_rich) = bytes[0x40..search_end - 4]
+        .windows(4)
+        .position(|w| w == b"Rich")
+    else {
+        return (None, Vec::new());
+    };
+    let rich_pos = 0x40 + rel_rich;
+    let Some(xor_key) = read_u32_le(bytes, rich_pos + 4) else {
+        return (None, Vec::new());
+    };
+
+    let dans_magic_enc = u32::from_le_bytes(*b"DanS") ^ xor_key;
+    let mut dans_pos = None;
+    let mut scan = rich_pos.saturating_sub(4);
+    while scan >= 0x40 {
+        if read_u32_le(bytes, scan) == Some(dans_magic_enc) {
+            dans_pos = Some(scan);
+            break;
+        }
+        if scan < 4 {
+            break;
+        }
+        scan -= 4;
+    }
+    let Some(start) = dans_pos else {
+        return (None, Vec::new());
+    };
+    if rich_pos < start + 16 {
+        return (None, Vec::new());
+    }
+
+    let enc = &bytes[start..rich_pos];
+    let mut decrypted = Vec::with_capacity(enc.len());
+    for chunk in enc.as_chunks::<4>().0 {
+        let plain = u32::from_le_bytes(*chunk) ^ xor_key;
+        decrypted.extend_from_slice(&plain.to_le_bytes());
+    }
+    let rich_hash = Some(encode_hex(&Sha256::digest(&decrypted)));
+
+    let mut entries = Vec::new();
+    for pair in decrypted[16..].as_chunks::<8>().0.iter().take(64) {
+        let comp_id = u32::from_le_bytes([pair[0], pair[1], pair[2], pair[3]]);
+        let count = u32::from_le_bytes([pair[4], pair[5], pair[6], pair[7]]);
+        let prod_id = (comp_id >> 16) as u16;
+        let build_id = (comp_id & 0xffff) as u16;
+        if prod_id != 0 || count != 0 {
+            entries.push(PeRichEntry {
+                prod_id,
+                build_id,
+                count,
+            });
+        }
+    }
+    (rich_hash, entries)
 }
 
 /// Parse PE Data Directory `[0]` Export Address Table (EAT) safely within file bounds.
@@ -1083,6 +1176,32 @@ pub fn analyze_telemetry(
                 )],
             });
         }
+
+        let mut evasion_hits = BTreeSet::new();
+        for &indicator in ANTI_VM_EVASION_INDICATORS {
+            if bytes_contain_ascii_ci(sample_bytes, indicator.as_bytes()) {
+                evasion_hits.insert(indicator.to_string());
+            }
+        }
+        for dll in &pe.imports {
+            for func in &dll.functions {
+                if let Some(&matched) = ANTI_VM_EVASION_INDICATORS
+                    .iter()
+                    .find(|&&ind| func.eq_ignore_ascii_case(ind))
+                {
+                    evasion_hits.insert(matched.to_string());
+                }
+            }
+        }
+        if evasion_hits.len() >= 2 {
+            findings.push(BehavioralFinding {
+                rule_id: "KDX-STAT-006".to_string(),
+                title: "Anti-VM / Anti-Debug Kaçınma İzleri".to_string(),
+                mitre_technique: "T1497.001 (System Checks)".to_string(),
+                severity: Severity::Medium,
+                evidence: evasion_hits.into_iter().collect(),
+            });
+        }
     }
 
     let extra_rules_dir = Path::new("rules");
@@ -1292,6 +1411,13 @@ pub fn render_html_report(report: &AnalysisReport, events: &[TelemetryEvent]) ->
                     escape_html(imph)
                 ));
             }
+            if let Some(rh) = &pe.rich_hash {
+                base.push_str(&format!(
+                    "<br><strong>Rich Hash:</strong> <code>{}</code> ({} girdi)",
+                    escape_html(rh),
+                    pe.rich_entries.len()
+                ));
+            }
             base.push_str(&format!(
                 "<br><strong>Authenticode:</strong> {} · <strong>Exports:</strong> {}",
                 if pe.has_authenticode {
@@ -1417,6 +1543,9 @@ pub fn render_html_report(report: &AnalysisReport, events: &[TelemetryEvent]) ->
 
     // SVG semicircle arc length = PI * 80 = 251.3
     let dash = ((report.risk_score.min(100) as f64) / 100.0) * 251.3;
+    let defanged_json = embed_script_json(&render_defanged_iocs(report));
+    let yara_json = embed_script_json(&render_yara_rule(report));
+    let sigma_json = embed_script_json(&render_sigma_rule(report));
 
     format!(
         r##"<!doctype html>
@@ -1462,6 +1591,11 @@ pub fn render_html_report(report: &AnalysisReport, events: &[TelemetryEvent]) ->
       <div><strong>SHA-256:</strong> <code>{sha256}</code> ({size} bayt)</div>
       <div><strong>Statik PE:</strong> {pe_summary}</div>
       <div><strong>Toplam Olay:</strong> {total_events} · <strong>Bulgu:</strong> {finding_count}</div>
+      <div class="row" style="margin-top:10px">
+        <button class="btn" style="margin-left:0" onclick="downloadArtifact('kdx-defanged','iocs-defanged.txt')">Defanged IOC İndir</button>
+        <button class="btn" style="margin-left:0" onclick="downloadArtifact('kdx-yara','rule.yar')">YARA İndir</button>
+        <button class="btn" style="margin-left:0" onclick="downloadArtifact('kdx-sigma','sigma-rule.yml')">Sigma İndir</button>
+      </div>
     </div>
   </div>
   {suite_section}
@@ -1488,6 +1622,9 @@ pub fn render_html_report(report: &AnalysisReport, events: &[TelemetryEvent]) ->
       {rows_html}
     </tbody>
   </table>
+<script type="application/json" id="kdx-defanged">{defanged_json}</script>
+<script type="application/json" id="kdx-yara">{yara_json}</script>
+<script type="application/json" id="kdx-sigma">{sigma_json}</script>
 <script>
 function filterKind(kind, btn) {{
   document.querySelectorAll('tbody tr').forEach(r => {{
@@ -1500,6 +1637,20 @@ function copyText(btn) {{
   if (navigator.clipboard) navigator.clipboard.writeText(btn.dataset.copy || '');
   btn.textContent = 'Kopyalandı';
   setTimeout(() => btn.textContent = 'Kopyala', 1500);
+}}
+function downloadArtifact(elId, filename) {{
+  const el = document.getElementById(elId);
+  if (!el) return;
+  const text = JSON.parse(el.textContent);
+  const blob = new Blob([text], {{ type: 'text/plain;charset=utf-8' }});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }}
 </script>
 </body>
@@ -1521,7 +1672,16 @@ function copyText(btn) {{
         ioc_sections = ioc_sections,
         total_events = events.len(),
         rows_html = rows_html,
+        defanged_json = defanged_json,
+        yara_json = yara_json,
+        sigma_json = sigma_json,
     )
+}
+
+fn embed_script_json(raw: &str) -> String {
+    serde_json::to_string(raw)
+        .unwrap_or_else(|_| "\"\"".to_string())
+        .replace("</", "<\\/")
 }
 
 fn escape_html(input: &str) -> String {
@@ -1875,6 +2035,65 @@ mod tests {
             dga.evidence,
             vec!["xk9q4m2p8v1z7r3a.example.invalid".to_string()]
         );
+    }
+
+    #[test]
+    fn parses_rich_header_and_detects_anti_vm_evasion() {
+        let mut pe = vec![0u8; 0x400];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3c..0x40].copy_from_slice(&0x100u32.to_le_bytes());
+
+        let xor_key = 0xa55a_1234u32;
+        let words: [u32; 8] = [
+            u32::from_le_bytes(*b"DanS"),
+            0,
+            0,
+            0,
+            (0x0105u32 << 16) | 30319u32,
+            4,
+            (0x0104u32 << 16) | 30319u32,
+            1,
+        ];
+        for (i, w) in words.iter().enumerate() {
+            pe[0x80 + i * 4..0x84 + i * 4].copy_from_slice(&(w ^ xor_key).to_le_bytes());
+        }
+        pe[0xa0..0xa4].copy_from_slice(b"Rich");
+        pe[0xa4..0xa8].copy_from_slice(&xor_key.to_le_bytes());
+
+        pe[0x100..0x104].copy_from_slice(b"PE\0\0");
+        pe[0x104..0x106].copy_from_slice(&0x8664u16.to_le_bytes());
+        pe[0x114..0x116].copy_from_slice(&0xf0u16.to_le_bytes());
+        pe[0x118..0x11a].copy_from_slice(&0x020bu16.to_le_bytes());
+
+        let sigs = b"VBoxService\0CheckRemoteDebuggerPresent\0";
+        pe[0x300..0x300 + sigs.len()].copy_from_slice(sigs);
+
+        let report = analyze_telemetry("case-rich", &"e".repeat(64), &pe, &[]);
+        let meta = report.static_pe.as_ref().expect("static_pe");
+        assert!(meta.is_pe);
+        assert_eq!(meta.rich_hash.as_deref().map(str::len), Some(64));
+        assert_eq!(
+            meta.rich_entries,
+            vec![
+                PeRichEntry {
+                    prod_id: 0x0105,
+                    build_id: 30319,
+                    count: 4,
+                },
+                PeRichEntry {
+                    prod_id: 0x0104,
+                    build_id: 30319,
+                    count: 1,
+                },
+            ]
+        );
+        assert!(
+            report.findings.iter().any(|f| f.rule_id == "KDX-STAT-006"),
+            "expected KDX-STAT-006 anti-VM/anti-debug finding"
+        );
+        let html = render_html_report(&report, &[]);
+        assert!(html.contains("Rich Hash"));
+        assert!(html.contains("downloadArtifact"));
     }
 
     #[test]

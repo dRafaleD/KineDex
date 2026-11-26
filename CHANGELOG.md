@@ -2,6 +2,12 @@
 
 Tüm önemli KineDex değişiklikleri bu dosyada belgelenir.
 
+## [1.3.0] - 2026-11-26
+### Added
+- **PE Güvenlik Mitigasyonları, EP/RWX Anomalisi (`KDX-STAT-011`), Kapasite Matrisi & Host-Güvenli Statik Triyaj (`kinedex-analyzer`, `kinedex-cli`):** `PeSecurityMitigations` (`ASLR`, `DEP/NX`, `CFG`, `HighEntropyVA`, `NoSEH`), `AddressOfEntryPoint` kod bölümü kontrolü (`ep_section`, `ep_outside_code_section`) ve `rwx_sections` taraması; süreç enjeksiyonu üçlüsü / EP anomalisi (`KDX-STAT-011` — `T1055`), deterministik `capabilities` matrisi, VM başlatmadan salt-okunur `triage_sample` motoru ve CLI `kinedex triage <sample> [--json]` alt komutu
+- **OASIS SARIF v2.1.0 İhracı (`sarif-report.json`) & 9'lu SOC Paketi (`export.rs`, `report_html.rs`, `kinedex-cli`, `kinedex-gui`):** CI/CD ve GitHub Code Scanning uyumlu `render_sarif_report`, `--format sarif` / `--format all` (9 dosya), `report.html` içinde anlık **SARIF 2.1** + mitigasyon/yetenek kartları ve GUI Dashboard & IOC panellerinde SARIF ihraç düğmeleri
+- **42 MITRE ATT&CK Kuralı & Guest Agent UAC / BYOVD İzleme (`rules/default_rules.json`, `kinedex-guest-agent`):** `KDX-DYN-037` (BYOVD / Çekirdek sürücüsü `.sys` & `sc create type= kernel`), `KDX-DYN-038` (UAC Atlama — `fodhelper`/`eventvwr`/`ms-settings`), `KDX-DYN-039` (Pano/Tuş kaydedici), `KDX-DYN-040` (Kök sertifika / PortProxy) kuralları + `Privilege Escalation` & `Collection` taktik eşlemeleri; Guest Agent içinde `.sys` dosya SHA-256/karantina ve `HKCU\Software\Classes\ms-settings|mscfile\Shell\Open\command` registry izleme
+
 ## [1.2.0] - 2026-11-26
 ### Added
 - **Canlı Guest Konsol Çıktısı Akışı (`kinedex-protocol`, `kinedex-guest-agent`, `kinedex-orchestrator`):** Çocuk süreç `stdout`/`stderr` akışları `Stdio::piped()` ile yakalanır, UTF-8 sınırlarına göre temizlenerek `WireMessage::ConsoleOutput` ile Host'a gönderilir (`4 KiB` parça / `64 KiB` tavan), `console-output.log` dosyasına yazılır ve `AnalysisReport.console_preview` olarak Markdown, HTML ve GUI'de gösterilir

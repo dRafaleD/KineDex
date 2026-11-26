@@ -191,6 +191,15 @@ pub fn render(app: &mut KineDexApp, ui: &mut egui::Ui) {
                         "Saved SARIF 2.1",
                     );
                 }
+                if ui
+                    .button(t(lang, "Önizle: SARIF", "Preview: SARIF"))
+                    .clicked()
+                {
+                    app.artifact_preview = Some((
+                        format!("sarif-report.json — {}", outcome.case_id),
+                        render_sarif_report(&outcome.report),
+                    ));
+                }
                 if ui.button(t(lang, "Klasör Aç", "Open Folder")).clicked() {
                     if let Some(dir) = outcome.html_report_path.parent() {
                         open_with_os(dir);

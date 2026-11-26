@@ -1,22 +1,22 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use kinedex_analyzer::{
-    AnalysisReport, ExtractedIocs, Severity, StaticTriageSummary, render_all_soc_artifacts,
-    render_attack_navigator_layer, render_defanged_iocs, render_iocs_json, render_markdown_summary,
-    render_misp_event, render_sarif_report, render_sigma_rule, render_stix_bundle,
-    render_yara_rule,
+    AnalysisReport, ExtractedIocs, Severity, StaticTriageSummary, classify_mitre_tactic,
+    merge_sarif_reports, render_all_soc_artifacts, render_attack_navigator_layer,
+    render_defanged_iocs, render_iocs_json, render_markdown_summary, render_misp_event,
+    render_sarif_report, render_sigma_rule, render_stix_bundle, render_yara_rule,
     rules::{RuleDefinition, load_rules},
     triage_sample,
 };
 use kinedex_ecosystem::{VespDexCaptureV1, discover_ecosystem_tools, validate_vespdex_capture};
-use kinedex_network::NetworkMode;
+use kinedex_network::{NetworkMode, SinkholeConfig};
 use kinedex_orchestrator::{AnalysisRequest, Orchestrator, OrchestratorEvent};
 use kinedex_protocol::ExecutionPolicy;
 use kinedex_vm::{
     SandboxPreset, VmBackendKind, VmConfig, probe_hypervisors, verify_vm_prerequisites,
 };
 use std::collections::BTreeSet;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use tokio::sync::broadcast;
 
@@ -122,6 +122,14 @@ enum Commands {
         #[arg(long, default_value = "127.0.0.1:0")]
         listen: SocketAddr,
         #[arg(long)]
+        dns_listen: Option<SocketAddr>,
+        #[arg(long)]
+        http_listen: Option<SocketAddr>,
+        #[arg(long)]
+        tls_listen: Option<SocketAddr>,
+        #[arg(long)]
+        sinkhole_ip: Option<Ipv4Addr>,
+        #[arg(long)]
         no_network: bool,
         /// Automatically invoke VespDex (if installed) to generate behavior.json
         #[arg(long)]
@@ -194,10 +202,23 @@ enum Commands {
         timeout: Option<u64>,
         #[arg(long, default_value = "./runs")]
         out: PathBuf,
+        #[arg(long, default_value = "127.0.0.1:0")]
+        listen: SocketAddr,
+        #[arg(long)]
+        dns_listen: Option<SocketAddr>,
+        #[arg(long)]
+        http_listen: Option<SocketAddr>,
+        #[arg(long)]
+        tls_listen: Option<SocketAddr>,
+        #[arg(long)]
+        sinkhole_ip: Option<Ipv4Addr>,
         #[arg(long)]
         no_network: bool,
         #[arg(long)]
         suite: bool,
+        /// Optional merged OASIS SARIF v2.1.0 output for all batch findings
+        #[arg(long)]
+        sarif: Option<PathBuf>,
     },
     /// List and optionally validate embedded + custom MITRE ATT&CK rules
     Rules {
@@ -205,6 +226,9 @@ enum Commands {
         dir: PathBuf,
         #[arg(long)]
         validate: bool,
+        /// Filter displayed rules by MITRE tactic (e.g. persistence, evasion, execution)
+        #[arg(long)]
+        tactic: Option<String>,
     },
     /// Search archived KineDex runs by query, MITRE ID, behavioral tag, ImpHash, or minimum risk
     Search {
@@ -295,6 +319,10 @@ async fn main() -> Result<()> {
             out,
             case_id,
             listen,
+            dns_listen,
+            http_listen,
+            tls_listen,
+            sinkhole_ip,
             no_network,
             vespdex,
             suite,
@@ -302,6 +330,14 @@ async fn main() -> Result<()> {
         } => {
             let (resolved_timeout, network_mode, capture_screenshots, collect_artifacts) =
                 resolve_execution_settings(profile, timeout, no_network);
+            let sinkhole_config = build_sinkhole_override(
+                listen,
+                network_mode,
+                dns_listen,
+                http_listen,
+                tls_listen,
+                sinkhole_ip,
+            );
             let req = AnalysisRequest {
                 sample_path: sample,
                 case_id,
@@ -323,7 +359,7 @@ async fn main() -> Result<()> {
                     collect_artifacts,
                 },
                 output_dir: out,
-                sinkhole_config: None,
+                sinkhole_config,
                 run_vespdex: vespdex || suite,
                 run_banshee: suite,
                 run_asphdex_static: suite,
@@ -565,8 +601,14 @@ async fn main() -> Result<()> {
             qemu_qmp,
             timeout,
             out,
+            listen,
+            dns_listen,
+            http_listen,
+            tls_listen,
+            sinkhole_ip,
             no_network,
             suite,
+            sarif,
         } => {
             let targets = collect_batch_targets(&inputs)?;
             if targets.is_empty() {
@@ -576,8 +618,17 @@ async fn main() -> Result<()> {
                 .with_context(|| format!("failed to create {}", out.display()))?;
 
             let mut summary_rows = Vec::with_capacity(targets.len());
+            let mut batch_reports = Vec::with_capacity(targets.len());
             let (resolved_timeout, network_mode, capture_screenshots, collect_artifacts) =
                 resolve_execution_settings(profile, timeout, no_network);
+            let batch_sinkhole = build_sinkhole_override(
+                listen,
+                network_mode,
+                dns_listen,
+                http_listen,
+                tls_listen,
+                sinkhole_ip,
+            );
             println!(
                 "=== KineDex Batch Triage ({} samples, backend={:?}, timeout={}s) ===",
                 targets.len(),
@@ -612,7 +663,7 @@ async fn main() -> Result<()> {
                         ..Default::default()
                     },
                     network_mode,
-                    agent_listen_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+                    agent_listen_addr: listen,
                     agent_connect_timeout_secs: 30,
                     execution_policy: ExecutionPolicy {
                         timeout_secs: resolved_timeout,
@@ -621,7 +672,7 @@ async fn main() -> Result<()> {
                         collect_artifacts,
                     },
                     output_dir: out.clone(),
-                    sinkhole_config: None,
+                    sinkhole_config: batch_sinkhole.clone(),
                     run_vespdex: suite,
                     run_banshee: suite,
                     run_asphdex_static: suite,
@@ -657,6 +708,7 @@ async fn main() -> Result<()> {
                     "htmlReport": outcome.html_report_path,
                     "reportJson": outcome.report_json_path,
                 }));
+                batch_reports.push(outcome.report);
             }
 
             let batch_path = out.join("batch-summary.json");
@@ -667,17 +719,35 @@ async fn main() -> Result<()> {
             std::fs::write(&batch_path, serde_json::to_string_pretty(&doc)? + "\n")
                 .with_context(|| format!("failed to write {}", batch_path.display()))?;
             println!("\nBATCH SUMMARY: {}", batch_path.display());
+
+            if let Some(sarif_path) = sarif {
+                if let Some(parent) = sarif_path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let report_refs: Vec<&AnalysisReport> = batch_reports.iter().collect();
+                let merged = merge_sarif_reports(&report_refs, "dynamic-batch");
+                std::fs::write(&sarif_path, merged)
+                    .with_context(|| format!("failed to write {}", sarif_path.display()))?;
+                println!("BATCH SARIF  : {}", sarif_path.display());
+            }
         }
-        Commands::Rules { dir, validate } => {
+        Commands::Rules {
+            dir,
+            validate,
+            tactic,
+        } => {
             if validate {
                 validate_rules_dir(&dir)?;
             }
             let loaded = load_rules(dir.is_dir().then_some(dir.as_path()));
+            let shown = filter_rules_by_tactic(&loaded, tactic.as_deref());
             let mut critical = 0usize;
             let mut high = 0usize;
             let mut medium = 0usize;
             let mut low = 0usize;
-            for r in &loaded {
+            for r in &shown {
                 match r.severity {
                     Severity::Critical => critical += 1,
                     Severity::High => high += 1,
@@ -687,13 +757,13 @@ async fn main() -> Result<()> {
             }
             println!(
                 "=== KineDex MITRE Kuralları ({} adet | CRITICAL={} HIGH={} MEDIUM={} LOW={}) ===",
-                loaded.len(),
+                shown.len(),
                 critical,
                 high,
                 medium,
                 low
             );
-            for r in &loaded {
+            for r in shown {
                 println!(
                     "- [{}] {:<12} | {:<45} | {}",
                     r.severity.label(),
@@ -816,61 +886,78 @@ fn triage_summary_to_report(summary: &StaticTriageSummary) -> AnalysisReport {
     }
 }
 
+fn build_sinkhole_override(
+    listen_addr: SocketAddr,
+    network_mode: NetworkMode,
+    dns_listen: Option<SocketAddr>,
+    http_listen: Option<SocketAddr>,
+    tls_listen: Option<SocketAddr>,
+    sinkhole_ip: Option<Ipv4Addr>,
+) -> Option<SinkholeConfig> {
+    if dns_listen.is_none()
+        && http_listen.is_none()
+        && tls_listen.is_none()
+        && sinkhole_ip.is_none()
+    {
+        return None;
+    }
+    let listen_v4 = match listen_addr.ip() {
+        std::net::IpAddr::V4(v4) if !v4.is_unspecified() => Some(v4),
+        _ => None,
+    };
+    let resolved_sink_ip = sinkhole_ip
+        .or_else(|| listen_v4.filter(|ip| !ip.is_loopback()))
+        .unwrap_or(Ipv4Addr::LOCALHOST);
+    let default_ip = listen_v4.or(sinkhole_ip).unwrap_or(Ipv4Addr::LOCALHOST);
+    Some(SinkholeConfig {
+        mode: network_mode,
+        dns_bind_addr: dns_listen.unwrap_or_else(|| {
+            if !default_ip.is_loopback() {
+                SocketAddr::from((default_ip, 53))
+            } else {
+                SocketAddr::from((default_ip, 0))
+            }
+        }),
+        http_bind_addr: http_listen.unwrap_or_else(|| {
+            if !default_ip.is_loopback() {
+                SocketAddr::from((default_ip, 80))
+            } else {
+                SocketAddr::from((default_ip, 0))
+            }
+        }),
+        tls_bind_addr: tls_listen
+            .or_else(|| (!default_ip.is_loopback()).then(|| SocketAddr::from((default_ip, 443)))),
+        sinkhole_ip: resolved_sink_ip,
+        pcap_path: None,
+    })
+}
+
+fn filter_rules_by_tactic<'a>(
+    rules: &'a [RuleDefinition],
+    tactic: Option<&str>,
+) -> Vec<&'a RuleDefinition> {
+    let Some(needle) = tactic.map(str::trim).filter(|s| !s.is_empty()) else {
+        return rules.iter().collect();
+    };
+    let lower = needle.to_ascii_lowercase();
+    rules
+        .iter()
+        .filter(|r| {
+            classify_mitre_tactic(&r.mitre_technique)
+                .to_ascii_lowercase()
+                .contains(&lower)
+                || r.mitre_technique.to_ascii_lowercase().contains(&lower)
+        })
+        .collect()
+}
+
 fn render_triage_sarif(summaries: &[&StaticTriageSummary]) -> String {
-    if summaries.len() == 1 {
-        return render_sarif_report(&triage_summary_to_report(summaries[0]));
-    }
-    let mut seen_rule_ids = BTreeSet::new();
-    let mut merged_rules = Vec::new();
-    let mut merged_results = Vec::new();
-    for summary in summaries {
-        let rep = triage_summary_to_report(summary);
-        let raw = render_sarif_report(&rep);
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
-            && let Some(run) = val
-                .get("runs")
-                .and_then(|r| r.as_array())
-                .and_then(|a| a.first())
-        {
-            if let Some(rules) = run
-                .get("tool")
-                .and_then(|t| t.get("driver"))
-                .and_then(|d| d.get("rules"))
-                .and_then(|r| r.as_array())
-            {
-                for rule in rules {
-                    if let Some(id) = rule.get("id").and_then(|v| v.as_str())
-                        && seen_rule_ids.insert(id.to_string())
-                    {
-                        merged_rules.push(rule.clone());
-                    }
-                }
-            }
-            if let Some(results) = run.get("results").and_then(|r| r.as_array()) {
-                merged_results.extend(results.iter().cloned());
-            }
-        }
-    }
-    let payload = serde_json::json!({
-        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
-        "version": "2.1.0",
-        "runs": [{
-            "tool": {
-                "driver": {
-                    "name": "KineDex",
-                    "fullName": "KineDex Dynamic & Static Malware Analyzer",
-                    "informationUri": "https://github.com/dRafaleD/KineDex",
-                    "rules": merged_rules
-                }
-            },
-            "results": merged_results,
-            "properties": {
-                "mode": "static-triage",
-                "sampleCount": summaries.len()
-            }
-        }]
-    });
-    serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string()) + "\n"
+    let reports: Vec<AnalysisReport> = summaries
+        .iter()
+        .map(|s| triage_summary_to_report(s))
+        .collect();
+    let refs: Vec<&AnalysisReport> = reports.iter().collect();
+    merge_sarif_reports(&refs, "static-triage")
 }
 
 fn print_triage_table(total_scanned: usize, min_risk: u8, matches: &[&StaticTriageSummary]) {
@@ -970,6 +1057,15 @@ fn print_triage_summary(summary: &StaticTriageSummary) {
                 pe.delay_imports.len(),
                 dlls.join(", ")
             );
+        }
+        if let Some(kind) = &pe.overlay_payload_type {
+            println!("OverlayType  : {kind} ({} B)", pe.overlay_bytes);
+        }
+        if !pe.truncated_sections.is_empty() {
+            println!("TruncatedSec : {}", pe.truncated_sections.join(", "));
+        }
+        if let Some(masq) = &pe.masquerade_hint {
+            println!("Masquerade   : {masq}");
         }
         if let Some(imph) = &pe.import_hash {
             println!("Import Hash  : {imph}");
@@ -1745,6 +1841,23 @@ mod tests {
         let multi_sarif: serde_json::Value =
             serde_json::from_str(&render_triage_sarif(&all_refs)).expect("valid multi sarif");
         assert_eq!(multi_sarif["runs"][0]["properties"]["sampleCount"], 2);
+
+        let rules = load_rules(None);
+        let pers_rules = filter_rules_by_tactic(&rules, Some("persistence"));
+        assert!(!pers_rules.is_empty());
+        assert!(pers_rules.len() < rules.len());
+
+        let ov = build_sinkhole_override(
+            SocketAddr::from(([192, 168, 56, 1], 9440)),
+            NetworkMode::HostOnlySinkhole,
+            None,
+            None,
+            None,
+            Some(Ipv4Addr::new(192, 168, 56, 55)),
+        )
+        .expect("explicit sinkhole override");
+        assert_eq!(ov.sinkhole_ip, Ipv4Addr::new(192, 168, 56, 55));
+        assert_eq!(ov.dns_bind_addr, SocketAddr::from(([192, 168, 56, 1], 53)));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

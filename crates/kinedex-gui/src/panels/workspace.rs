@@ -792,6 +792,24 @@ pub fn render_settings(app: &mut KineDexApp, ui: &mut egui::Ui) {
                 .add(egui::TextEdit::singleline(&mut app.qemu_qmp_addr).hint_text("127.0.0.1:4444"))
                 .changed();
         });
+        ui.horizontal(|ui| {
+            ui.label("Host Listen (TCP):");
+            changed |= ui
+                .add(
+                    egui::TextEdit::singleline(&mut app.agent_listen_addr)
+                        .hint_text("127.0.0.1:0 / 192.168.56.1:9440"),
+                )
+                .changed();
+        });
+        ui.horizontal(|ui| {
+            ui.label("Sinkhole IP:");
+            changed |= ui
+                .add(
+                    egui::TextEdit::singleline(&mut app.sinkhole_ip)
+                        .hint_text("192.168.56.1 (auto)"),
+                )
+                .changed();
+        });
         changed |= ui
             .add(egui::Slider::new(&mut app.timeout_secs, 5..=300).text("Timeout (sn)"))
             .changed();
@@ -1216,4 +1234,56 @@ pub fn render_screenshot_lightbox(app: &mut KineDexApp, ctx: &egui::Context) {
     });
 
     app.lightbox_screenshot_idx = if close { None } else { Some(idx) };
+}
+
+pub fn render_artifact_preview_modal(app: &mut KineDexApp, ctx: &egui::Context) {
+    let lang = app.lang;
+    let Some((title, content)) = app.artifact_preview.clone() else {
+        return;
+    };
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        app.artifact_preview = None;
+        return;
+    }
+
+    let mut close = false;
+    egui::Window::new(title)
+        .collapsible(false)
+        .resizable(true)
+        .default_size([760.0, 480.0])
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                if ui
+                    .button(t(lang, "Panoya Kopyala", "Copy to Clipboard"))
+                    .clicked()
+                {
+                    ui.ctx().copy_text(content.clone());
+                    app.status_toast = Some(
+                        t(
+                            lang,
+                            "İçerik panoya kopyalandı.",
+                            "Content copied to clipboard.",
+                        )
+                        .to_string(),
+                    );
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button(t(lang, "Kapat", "Close")).clicked() {
+                        close = true;
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            egui::ScrollArea::both()
+                .id_salt("artifact_preview_scroll")
+                .max_height(420.0)
+                .show(ui, |ui| {
+                    ui.monospace(&content);
+                });
+        });
+
+    if close {
+        app.artifact_preview = None;
+    }
 }

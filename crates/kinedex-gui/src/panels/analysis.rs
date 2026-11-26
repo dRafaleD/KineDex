@@ -347,6 +347,24 @@ pub fn render_iocs(app: &mut KineDexApp, ui: &mut egui::Ui) {
                 );
             }
             if ui
+                .button(t(lang, "Önizle: YARA", "Preview: YARA"))
+                .clicked()
+            {
+                app.artifact_preview = Some((
+                    format!("rule.yar — {}", report.case_id),
+                    render_yara_rule(&report),
+                ));
+            }
+            if ui
+                .button(t(lang, "Önizle: Sigma", "Preview: Sigma"))
+                .clicked()
+            {
+                app.artifact_preview = Some((
+                    format!("sigma-rule.yml — {}", report.case_id),
+                    render_sigma_rule(&report),
+                ));
+            }
+            if ui
                 .button(t(lang, "ATT&CK Navigator Kaydet", "Save ATT&CK Navigator"))
                 .clicked()
             {
@@ -651,6 +669,35 @@ pub fn render_pe_and_strings(app: &mut KineDexApp, ui: &mut egui::Ui) {
                     format!(
                         "{}: {hint}",
                         t(lang, "Timestomp Şüphesi", "Timestomp Anomaly")
+                    ),
+                );
+            }
+            if let Some(ov_kind) = &pe.overlay_payload_type {
+                ui.colored_label(
+                    pal.warn,
+                    format!(
+                        "{}: {ov_kind} ({} B)",
+                        t(lang, "Gömülü Overlay Yükü", "Embedded Overlay Payload"),
+                        pe.overlay_bytes
+                    ),
+                );
+            }
+            if !pe.truncated_sections.is_empty() {
+                ui.colored_label(
+                    pal.warn,
+                    format!(
+                        "{}: {}",
+                        t(lang, "EOF Dışı Kesik Bölümler", "Truncated PE Sections"),
+                        pe.truncated_sections.join(", ")
+                    ),
+                );
+            }
+            if let Some(masq) = &pe.masquerade_hint {
+                ui.colored_label(
+                    pal.error,
+                    format!(
+                        "{}: {masq}",
+                        t(lang, "Kimlik Taklidi Uyarısı", "Masquerading Alert")
                     ),
                 );
             }

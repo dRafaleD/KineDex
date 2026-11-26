@@ -189,6 +189,23 @@ pub fn render_markdown_summary(report: &AnalysisReport) -> String {
                 pe.rwx_sections.join("`, `")
             );
         }
+        if let Some(payload_kind) = &pe.overlay_payload_type {
+            let _ = writeln!(
+                out,
+                "- **Overlay Yük İmzası:** `{payload_kind}` ({} B)",
+                pe.overlay_bytes
+            );
+        }
+        if !pe.truncated_sections.is_empty() {
+            let _ = writeln!(
+                out,
+                "- **Kesik Bölümler (EOF Dışı):** `{}`",
+                pe.truncated_sections.join("`, `")
+            );
+        }
+        if let Some(masq) = &pe.masquerade_hint {
+            let _ = writeln!(out, "- **Kimlik Taklidi (Masquerading):** `{masq}`");
+        }
         if let Some(imph) = &pe.import_hash {
             let _ = writeln!(out, "- **Import Hash:** `{imph}`");
         }
@@ -1098,6 +1115,8 @@ pub fn render_iocs_json(report: &AnalysisReport) -> String {
         "capabilities": report.capabilities,
         "importHash": report.static_pe.as_ref().and_then(|p| p.import_hash.as_deref()),
         "richHash": report.static_pe.as_ref().and_then(|p| p.rich_hash.as_deref()),
+        "masqueradeHint": report.static_pe.as_ref().and_then(|p| p.masquerade_hint.as_deref()),
+        "overlayPayloadType": report.static_pe.as_ref().and_then(|p| p.overlay_payload_type.as_deref()),
         "versionInfo": report.static_pe.as_ref().and_then(|p| p.version_info.as_ref()),
         "mitreTechniques": mitre_techniques.into_iter().collect::<Vec<_>>(),
         "iocs": report.iocs,
@@ -1168,6 +1187,7 @@ pub fn render_sarif_report(report: &AnalysisReport) -> String {
             "tool": {
                 "driver": {
                     "name": "KineDex",
+                    "version": env!("CARGO_PKG_VERSION"),
                     "fullName": "KineDex Dynamic & Static Malware Analyzer",
                     "informationUri": "https://github.com/dRafaleD/KineDex",
                     "rules": rules_json
@@ -1182,6 +1202,64 @@ pub fn render_sarif_report(report: &AnalysisReport) -> String {
                 "tags": report.tags,
                 "capabilities": report.capabilities,
                 "peMitigations": report.static_pe.as_ref().map(|p| &p.mitigations)
+            }
+        }]
+    });
+    serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string()) + "\n"
+}
+
+/// Merge multiple analysis or triage reports into a single OASIS SARIF v2.1.0 document for batch/directory CI output.
+pub fn merge_sarif_reports(reports: &[&AnalysisReport], mode: &str) -> String {
+    if reports.len() == 1 {
+        return render_sarif_report(reports[0]);
+    }
+    let mut seen_rule_ids = BTreeSet::new();
+    let mut merged_rules = Vec::new();
+    let mut merged_results = Vec::new();
+    for report in reports {
+        let raw = render_sarif_report(report);
+        if let Ok(val) = serde_json::from_str::<Value>(&raw)
+            && let Some(run) = val
+                .get("runs")
+                .and_then(|r| r.as_array())
+                .and_then(|a| a.first())
+        {
+            if let Some(rules) = run
+                .get("tool")
+                .and_then(|t| t.get("driver"))
+                .and_then(|d| d.get("rules"))
+                .and_then(|r| r.as_array())
+            {
+                for rule in rules {
+                    if let Some(id) = rule.get("id").and_then(|v| v.as_str())
+                        && seen_rule_ids.insert(id.to_string())
+                    {
+                        merged_rules.push(rule.clone());
+                    }
+                }
+            }
+            if let Some(results) = run.get("results").and_then(|r| r.as_array()) {
+                merged_results.extend(results.iter().cloned());
+            }
+        }
+    }
+    let payload = json!({
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [{
+            "tool": {
+                "driver": {
+                    "name": "KineDex",
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "fullName": "KineDex Dynamic & Static Malware Analyzer",
+                    "informationUri": "https://github.com/dRafaleD/KineDex",
+                    "rules": merged_rules
+                }
+            },
+            "results": merged_results,
+            "properties": {
+                "mode": mode,
+                "sampleCount": reports.len()
             }
         }]
     });

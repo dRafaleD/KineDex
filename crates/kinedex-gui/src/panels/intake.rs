@@ -186,6 +186,15 @@ pub fn render(app: &mut KineDexApp, ui: &mut egui::Ui, ctx: &egui::Context, hove
                 )
             };
             ui.monospace(pe_line);
+            if let Some(masq) = &tri.pe.masquerade_hint {
+                ui.colored_label(pal.error, format!("! {masq}"));
+            }
+            if let Some(ov_kind) = &tri.pe.overlay_payload_type {
+                ui.colored_label(
+                    pal.warn,
+                    format!("Overlay: {ov_kind} ({} B)", tri.pe.overlay_bytes),
+                );
+            }
             if !tri.capabilities.is_empty() {
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {

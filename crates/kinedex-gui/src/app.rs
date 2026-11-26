@@ -13,7 +13,7 @@ use kinedex_ecosystem::{
     EcosystemTools, VespDexCaptureV1, discover_ecosystem_tools, parse_asphdex_static_summary,
     parse_banshee_summary,
 };
-use kinedex_network::NetworkMode;
+use kinedex_network::{NetworkMode, SinkholeConfig};
 use kinedex_orchestrator::{
     AnalysisOutcome, AnalysisRequest, AnalysisStage, CancellationHandle, Orchestrator,
     OrchestratorEvent, cancellation_pair,
@@ -23,6 +23,7 @@ use kinedex_vm::{
     SandboxPreset, VmBackendKind, VmConfig, VmHealth, probe_hypervisors, verify_vm_prerequisites,
 };
 use std::collections::VecDeque;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -109,6 +110,8 @@ pub struct KineDexApp {
     pub snapshot_name: String,
     pub qemu_disk_image: String,
     pub qemu_qmp_addr: String,
+    pub agent_listen_addr: String,
+    pub sinkhole_ip: String,
     pub timeout_secs: u64,
     pub network_isolated: bool,
     pub capture_screenshots: bool,
@@ -147,6 +150,7 @@ pub struct KineDexApp {
     pub compare_run_b: Option<usize>,
     pub screenshot_textures: Vec<(PathBuf, egui::TextureHandle)>,
     pub lightbox_screenshot_idx: Option<usize>,
+    pub artifact_preview: Option<(String, String)>,
     pub findings_severity_filter: Option<Severity>,
     pub findings_tactic_filter: Option<String>,
     pub history_search: String,
@@ -208,6 +212,8 @@ impl KineDexApp {
             snapshot_name: cfg.snapshot_name,
             qemu_disk_image: cfg.qemu_disk_image,
             qemu_qmp_addr: cfg.qemu_qmp_addr,
+            agent_listen_addr: cfg.agent_listen_addr,
+            sinkhole_ip: cfg.sinkhole_ip,
             timeout_secs: cfg.timeout_secs,
             network_isolated: cfg.network_isolated,
             capture_screenshots: cfg.capture_screenshots,
@@ -243,6 +249,7 @@ impl KineDexApp {
             compare_run_b: None,
             screenshot_textures: Vec::new(),
             lightbox_screenshot_idx: None,
+            artifact_preview: None,
             findings_severity_filter: None,
             findings_tactic_filter: None,
             history_search: String::new(),
@@ -370,6 +377,8 @@ impl KineDexApp {
             output_dir: self.output_dir.clone(),
             qemu_disk_image: self.qemu_disk_image.clone(),
             qemu_qmp_addr: self.qemu_qmp_addr.clone(),
+            agent_listen_addr: self.agent_listen_addr.clone(),
+            sinkhole_ip: self.sinkhole_ip.clone(),
         }
         .save();
     }
@@ -527,17 +536,46 @@ impl KineDexApp {
         self.rx = Some(rx);
         self.cancel_handle = Some(cancel_handle);
 
+        let parsed_listen = self
+            .agent_listen_addr
+            .trim()
+            .parse::<SocketAddr>()
+            .unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], 0)));
+        let network_mode = if self.network_isolated {
+            NetworkMode::HostOnlySinkhole
+        } else {
+            NetworkMode::Disabled
+        };
+        let sinkhole_config = self
+            .sinkhole_ip
+            .trim()
+            .parse::<Ipv4Addr>()
+            .ok()
+            .filter(|ip| !ip.is_unspecified())
+            .map(|ip| SinkholeConfig {
+                mode: network_mode,
+                dns_bind_addr: if ip.is_loopback() {
+                    SocketAddr::from((ip, 0))
+                } else {
+                    SocketAddr::from((ip, 53))
+                },
+                http_bind_addr: if ip.is_loopback() {
+                    SocketAddr::from((ip, 0))
+                } else {
+                    SocketAddr::from((ip, 80))
+                },
+                tls_bind_addr: (!ip.is_loopback()).then(|| SocketAddr::from((ip, 443))),
+                sinkhole_ip: ip,
+                pcap_path: None,
+            });
+
         let req = AnalysisRequest {
             sample_path,
             case_id: None,
             backend: self.backend,
             vm_config: self.build_vm_config(),
-            network_mode: if self.network_isolated {
-                NetworkMode::HostOnlySinkhole
-            } else {
-                NetworkMode::Disabled
-            },
-            agent_listen_addr: std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+            network_mode,
+            agent_listen_addr: parsed_listen,
             agent_connect_timeout_secs: 30,
             execution_policy: ExecutionPolicy {
                 timeout_secs: self.timeout_secs,
@@ -552,7 +590,7 @@ impl KineDexApp {
                     .is_none_or(SandboxPreset::collect_artifacts),
             },
             output_dir: self.output_dir.clone(),
-            sinkhole_config: None,
+            sinkhole_config,
             run_vespdex: self.run_vespdex && self.ecosystem.vespdex.is_some(),
             run_banshee: self.run_banshee && self.ecosystem.banshee.is_some(),
             run_asphdex_static: self.run_asphdex_static && self.ecosystem.asphdex_cli.is_some(),
@@ -1135,6 +1173,9 @@ impl eframe::App for KineDexApp {
         }
         if self.active_panel == NavPanel::Reports && self.lightbox_screenshot_idx.is_some() {
             panels::workspace::render_screenshot_lightbox(self, ctx);
+        }
+        if self.artifact_preview.is_some() {
+            panels::workspace::render_artifact_preview_modal(self, ctx);
         }
     }
 }

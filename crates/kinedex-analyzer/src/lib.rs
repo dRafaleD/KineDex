@@ -6,7 +6,7 @@ pub mod report_html;
 pub mod rules;
 
 pub use export::{
-    defang_indicator, render_all_soc_artifacts, render_attack_navigator_layer,
+    defang_indicator, merge_sarif_reports, render_all_soc_artifacts, render_attack_navigator_layer,
     render_defanged_iocs, render_iocs_json, render_markdown_summary, render_misp_event,
     render_sarif_report, render_sigma_rule, render_stix_bundle, render_yara_rule,
 };

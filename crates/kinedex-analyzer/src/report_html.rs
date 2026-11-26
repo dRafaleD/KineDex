@@ -234,21 +234,33 @@ pub fn render_html_report(report: &AnalysisReport, events: &[TelemetryEvent]) ->
                 base.push_str(" · <strong>Runtime:</strong> .NET CLR");
             }
             if !pe.packer_sections.is_empty()
+                || !pe.truncated_sections.is_empty()
+                || pe.overlay_payload_type.is_some()
+                || pe.masquerade_hint.is_some()
                 || pe.timestomp_hint.is_some()
                 || (pe.has_tls_callbacks && pe.high_entropy_packed_hint)
             {
                 let mut anom = Vec::new();
+                if let Some(kind) = &pe.overlay_payload_type {
+                    anom.push(format!("Overlay: {kind}"));
+                }
                 if pe.has_tls_callbacks && pe.high_entropy_packed_hint {
                     anom.push("TLS Callbacks (packed PE)".to_string());
                 }
                 if !pe.packer_sections.is_empty() {
                     anom.push(format!("Packer: {}", pe.packer_sections.join(", ")));
                 }
+                if !pe.truncated_sections.is_empty() {
+                    anom.push(format!("Truncated: {}", pe.truncated_sections.join(", ")));
+                }
                 if let Some(ts_hint) = &pe.timestomp_hint {
                     anom.push(ts_hint.clone());
                 }
+                if let Some(masq) = &pe.masquerade_hint {
+                    anom.push(masq.clone());
+                }
                 base.push_str(&format!(
-                    "<br><strong>PE Anomalileri:</strong> <code>{}</code>",
+                    "<br><strong style='color:var(--warn)'>PE Anomalileri:</strong> <code>{}</code>",
                     escape_html(&anom.join(" | "))
                 ));
             }

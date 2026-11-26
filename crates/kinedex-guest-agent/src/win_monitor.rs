@@ -412,9 +412,18 @@ mod win32_impl {
         ] {
             read_registry_values(HKEY_CURRENT_USER, "HKCU", subkey, None, &mut out);
         }
+        read_registry_values(
+            HKEY_CURRENT_USER,
+            "HKCU",
+            r"Environment",
+            Some(&["userinitmprlogonscript"]),
+            &mut out,
+        );
         for subkey in [
             r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run",
             r"SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce",
+            r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run",
+            r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\RunOnce",
         ] {
             read_registry_values(HKEY_LOCAL_MACHINE, "HKLM", subkey, None, &mut out);
         }
@@ -425,7 +434,16 @@ mod win32_impl {
             Some(&["userinit", "shell"]),
             &mut out,
         );
-        read_ifeo_debuggers(&mut out);
+        read_subkey_filtered_values(
+            r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options",
+            &["debugger"],
+            &mut out,
+        );
+        read_subkey_filtered_values(
+            r"SOFTWARE\Microsoft\Active Setup\Installed Components",
+            &["stubpath"],
+            &mut out,
+        );
         out
     }
 
@@ -491,11 +509,14 @@ mod win32_impl {
         }
     }
 
-    fn read_ifeo_debuggers(out: &mut BTreeMap<String, String>) {
-        let base = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options";
+    fn read_subkey_filtered_values(
+        base: &str,
+        allowed_names: &[&str],
+        out: &mut BTreeMap<String, String>,
+    ) {
         let wide_base: Vec<u16> = base.encode_utf16().chain(std::iter::once(0)).collect();
         let mut subkeys = Vec::new();
-        // SAFETY: Enumerates IFEO subkeys read-only (capped at 512 entries).
+        // SAFETY: Enumerates persistence subkeys read-only (capped at 512 entries).
         unsafe {
             let mut hkey = HKEY::default();
             if RegOpenKeyExW(
@@ -534,7 +555,7 @@ mod win32_impl {
                 HKEY_LOCAL_MACHINE,
                 "HKLM",
                 &format!(r"{base}\{sub}"),
-                Some(&["debugger"]),
+                Some(allowed_names),
                 out,
             );
         }

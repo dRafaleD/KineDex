@@ -1,8 +1,13 @@
 use serde::{Deserialize, Serialize};
 use std::future::Future;
+use std::net::SocketAddr;
+use std::path::Path;
 use std::pin::Pin;
 use std::process::Stdio;
+use std::time::Duration;
 use thiserror::Error;
+use tokio::io::AsyncWriteExt;
+use tokio::net::TcpStream;
 use tokio::process::Command;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -62,6 +67,8 @@ pub struct VmConfig {
     pub revert_after_run: bool,
     pub qemu_binary: Option<String>,
     pub qemu_disk_image: Option<String>,
+    #[serde(default)]
+    pub qemu_qmp_addr: Option<String>,
 }
 
 impl Default for VmConfig {
@@ -73,6 +80,66 @@ impl Default for VmConfig {
             revert_after_run: true,
             qemu_binary: None,
             qemu_disk_image: None,
+            qemu_qmp_addr: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SandboxPreset {
+    QuickTriage,
+    Standard,
+    DeepAnalysis,
+    OfflineStatic,
+}
+
+impl SandboxPreset {
+    pub fn timeout_secs(self) -> u64 {
+        match self {
+            Self::QuickTriage => 15,
+            Self::Standard => 45,
+            Self::DeepAnalysis => 120,
+            Self::OfflineStatic => 10,
+        }
+    }
+
+    pub fn network_isolated(self) -> bool {
+        !matches!(self, Self::OfflineStatic)
+    }
+
+    pub fn capture_screenshots(self) -> bool {
+        matches!(self, Self::Standard | Self::DeepAnalysis)
+    }
+
+    pub fn collect_artifacts(self) -> bool {
+        !matches!(self, Self::OfflineStatic)
+    }
+
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::QuickTriage => "quick",
+            Self::Standard => "standard",
+            Self::DeepAnalysis => "deep",
+            Self::OfflineStatic => "offline",
+        }
+    }
+
+    pub fn label_tr(self) -> &'static str {
+        match self {
+            Self::QuickTriage => "Hızlı Triyaj (15sn)",
+            Self::Standard => "Standart Sandbox (45sn)",
+            Self::DeepAnalysis => "Derin Analiz (120sn)",
+            Self::OfflineStatic => "Çevrimdışı Statik (10sn)",
+        }
+    }
+
+    pub fn label_en(self) -> &'static str {
+        match self {
+            Self::QuickTriage => "Quick Triage (15s)",
+            Self::Standard => "Standard Sandbox (45s)",
+            Self::DeepAnalysis => "Deep Analysis (120s)",
+            Self::OfflineStatic => "Offline Static (10s)",
         }
     }
 }
@@ -115,6 +182,118 @@ pub async fn probe_hypervisors() -> Vec<VmHealth> {
         results.push(backend.healthcheck().await);
     }
     results
+}
+
+/// Read-only pre-flight check verifying target VM, snapshot, or disk image readiness before analysis.
+pub async fn verify_vm_prerequisites(kind: VmBackendKind, cfg: &VmConfig) -> VmHealth {
+    if let Err(err) = validate_identifier(&cfg.vm_name, "vm_name", &cfg.vm_name, &cfg.snapshot_name)
+        .and_then(|()| {
+            validate_identifier(
+                &cfg.snapshot_name,
+                "snapshot_name",
+                &cfg.vm_name,
+                &cfg.snapshot_name,
+            )
+        })
+    {
+        return VmHealth {
+            backend: kind,
+            available: false,
+            detail: err.to_string(),
+        };
+    }
+
+    match kind {
+        VmBackendKind::DryRun => DryRunBackend.healthcheck().await,
+        VmBackendKind::HyperV => {
+            let script = format!(
+                "$vm = Get-VM -Name '{}' -ErrorAction Stop; $snap = Get-VMSnapshot -VMName '{}' -Name '{}' -ErrorAction Stop; Write-Output ('OK state=' + $vm.State + ' snap=' + $snap.Name)",
+                cfg.vm_name, cfg.vm_name, cfg.snapshot_name
+            );
+            match run_cmd(
+                "powershell.exe",
+                &["-NoProfile", "-NonInteractive", "-Command", &script],
+            )
+            .await
+            {
+                Ok(out) => VmHealth {
+                    backend: kind,
+                    available: true,
+                    detail: format!("Hyper-V pre-flight passed: {out}"),
+                },
+                Err(err) => VmHealth {
+                    backend: kind,
+                    available: false,
+                    detail: format!("Hyper-V pre-flight failed: {err}"),
+                },
+            }
+        }
+        VmBackendKind::Qemu => {
+            let Some(disk) = cfg.qemu_disk_image.as_deref() else {
+                return VmHealth {
+                    backend: kind,
+                    available: false,
+                    detail: "QEMU disk image (.qcow2) path is not configured".to_string(),
+                };
+            };
+            if !Path::new(disk).is_file() {
+                return VmHealth {
+                    backend: kind,
+                    available: false,
+                    detail: format!("QEMU disk image not found: {disk}"),
+                };
+            }
+            if let Some(qmp) = cfg.qemu_qmp_addr.as_deref()
+                && let Err(err) = validate_qmp_addr(qmp, &cfg.vm_name, &cfg.snapshot_name)
+            {
+                return VmHealth {
+                    backend: kind,
+                    available: false,
+                    detail: err.to_string(),
+                };
+            }
+            let base = QemuBackend.healthcheck().await;
+            if base.available {
+                VmHealth {
+                    backend: kind,
+                    available: true,
+                    detail: format!("{} | disk ready: {disk}", base.detail),
+                }
+            } else {
+                base
+            }
+        }
+        VmBackendKind::VirtualBox => match run_cmd("VBoxManage", &["list", "vms"]).await {
+            Ok(out) if out.contains(&cfg.vm_name) => VmHealth {
+                backend: kind,
+                available: true,
+                detail: format!("VirtualBox VM '{}' registered", cfg.vm_name),
+            },
+            Ok(_) => VmHealth {
+                backend: kind,
+                available: false,
+                detail: format!(
+                    "VirtualBox VM '{}' not found in VBoxManage list",
+                    cfg.vm_name
+                ),
+            },
+            Err(err) => VmHealth {
+                backend: kind,
+                available: false,
+                detail: format!("VirtualBox pre-flight failed: {err}"),
+            },
+        },
+    }
+}
+
+fn validate_qmp_addr(raw: &str, vm_name: &str, snapshot_name: &str) -> Result<SocketAddr, VmError> {
+    raw.trim()
+        .parse::<SocketAddr>()
+        .map_err(|_| VmError::InvalidConfig {
+            vm_name: vm_name.to_string(),
+            snapshot_name: snapshot_name.to_string(),
+            reason: format!("qemu_qmp_addr '{raw}' must be a valid host:port SocketAddr"),
+        })
 }
 
 fn validate_identifier(
@@ -421,22 +600,28 @@ impl VmBackend for QemuBackend {
                     reason: "qemu_disk_image path is required for QEMU launch".to_string(),
                 })?;
             let bin = cfg.qemu_binary.as_deref().unwrap_or("qemu-system-x86_64");
+            let mut args = vec![
+                "-name".to_string(),
+                cfg.vm_name.clone(),
+                "-m".to_string(),
+                "4096".to_string(),
+                "-smp".to_string(),
+                "2".to_string(),
+                "-hda".to_string(),
+                disk.to_string(),
+                "-netdev".to_string(),
+                "user,id=net0,restrict=on".to_string(),
+                "-device".to_string(),
+                "e1000,netdev=net0".to_string(),
+            ];
+            if let Some(qmp_raw) = cfg.qemu_qmp_addr.as_deref() {
+                let qmp_addr = validate_qmp_addr(qmp_raw, &cfg.vm_name, &cfg.snapshot_name)?;
+                args.push("-qmp".to_string());
+                args.push(format!("tcp:{qmp_addr},server,nowait"));
+            }
             // Launch detached QEMU instance with isolated user-mode restrict=on network.
             Command::new(bin)
-                .args([
-                    "-name",
-                    &cfg.vm_name,
-                    "-m",
-                    "4096",
-                    "-smp",
-                    "2",
-                    "-hda",
-                    disk,
-                    "-netdev",
-                    "user,id=net0,restrict=on",
-                    "-device",
-                    "e1000,netdev=net0",
-                ])
+                .args(&args)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -447,7 +632,25 @@ impl VmBackend for QemuBackend {
 
     fn stop<'a>(&'a self, cfg: &'a VmConfig) -> BoxFuture<'a, Result<(), VmError>> {
         Box::pin(async move {
-            tracing::warn!(vm = %cfg.vm_name, "QEMU stop requested; configure QMP monitor for graceful/hard shutdown");
+            let Some(qmp_raw) = cfg.qemu_qmp_addr.as_deref() else {
+                tracing::warn!(vm = %cfg.vm_name, "QEMU stop requested; set qemu_qmp_addr for QMP shutdown");
+                return Ok(());
+            };
+            let qmp_addr = validate_qmp_addr(qmp_raw, &cfg.vm_name, &cfg.snapshot_name)?;
+            match tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(qmp_addr)).await {
+                Ok(Ok(mut stream)) => {
+                    let cmd = b"{\"execute\":\"qmp_capabilities\"}\r\n{\"execute\":\"quit\"}\r\n";
+                    let _ = stream.write_all(cmd).await;
+                    let _ = stream.flush().await;
+                    tracing::info!(vm = %cfg.vm_name, qmp = %qmp_addr, "sent QMP quit to QEMU VM");
+                }
+                Ok(Err(err)) => {
+                    tracing::warn!(vm = %cfg.vm_name, qmp = %qmp_addr, error = %err, "QEMU QMP endpoint unreachable during stop");
+                }
+                Err(_) => {
+                    tracing::warn!(vm = %cfg.vm_name, qmp = %qmp_addr, "timed out connecting to QEMU QMP endpoint");
+                }
+            }
             Ok(())
         })
     }
@@ -456,6 +659,8 @@ impl VmBackend for QemuBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
 
     #[tokio::test]
     async fn dry_run_lifecycle_succeeds() {
@@ -475,5 +680,49 @@ mod tests {
             ..Default::default()
         };
         assert!(backend.restore_snapshot(&cfg).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn qemu_qmp_stop_sends_quit_sequence() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 512];
+            let mut acc = String::new();
+            while let Ok(n) = sock.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+                acc.push_str(&String::from_utf8_lossy(&buf[..n]));
+                if acc.contains("\"quit\"") {
+                    break;
+                }
+            }
+            acc
+        });
+
+        let cfg = VmConfig {
+            qemu_qmp_addr: Some(addr.to_string()),
+            ..Default::default()
+        };
+        QemuBackend.stop(&cfg).await.unwrap();
+        let received = server.await.unwrap();
+        assert!(received.contains("qmp_capabilities"));
+        assert!(received.contains("\"quit\""));
+    }
+
+    #[tokio::test]
+    async fn sandbox_presets_and_qmp_addr_validation() {
+        assert_eq!(SandboxPreset::QuickTriage.timeout_secs(), 15);
+        assert!(!SandboxPreset::OfflineStatic.network_isolated());
+        let bad = VmConfig {
+            qemu_qmp_addr: Some("127.0.0.1:4444;calc".to_string()),
+            ..Default::default()
+        };
+        let health = verify_vm_prerequisites(VmBackendKind::Qemu, &bad).await;
+        assert!(!health.available);
+        let dry = verify_vm_prerequisites(VmBackendKind::DryRun, &VmConfig::default()).await;
+        assert!(dry.available);
     }
 }

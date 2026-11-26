@@ -2,7 +2,8 @@
 
 use crate::{
     AnalysisReport, Severity, format_pe_timestamp, render_attack_navigator_layer,
-    render_defanged_iocs, render_iocs_json, render_misp_event, render_sigma_rule, render_yara_rule,
+    render_defanged_iocs, render_iocs_json, render_misp_event, render_sarif_report,
+    render_sigma_rule, render_yara_rule,
 };
 use kinedex_protocol::{EventKind, TelemetryEvent, TelemetrySource};
 
@@ -139,6 +140,40 @@ pub fn render_html_report(report: &AnalysisReport, events: &[TelemetryEvent]) ->
                     "<br><strong>Rich Hash:</strong> <code>{}</code> ({} girdi)",
                     escape_html(rh),
                     pe.rich_entries.len()
+                ));
+            }
+            base.push_str(&format!(
+                "<br><strong>Mitigasyonlar:</strong> ASLR={} · DEP/NX={} · CFG={}",
+                if pe.mitigations.aslr {
+                    "Açık"
+                } else {
+                    "Kapalı"
+                },
+                if pe.mitigations.dep_nx {
+                    "Açık"
+                } else {
+                    "Kapalı"
+                },
+                if pe.mitigations.cfg {
+                    "Açık"
+                } else {
+                    "Kapalı"
+                },
+            ));
+            if let Some(ep) = &pe.ep_section {
+                base.push_str(&format!(
+                    " · <strong>EP:</strong> <code>{}</code>",
+                    escape_html(ep)
+                ));
+            } else if pe.ep_outside_code_section {
+                base.push_str(
+                    " · <strong style='color:var(--red)'>EP: Kod Bölümü Dışında</strong>",
+                );
+            }
+            if !pe.rwx_sections.is_empty() {
+                base.push_str(&format!(
+                    "<br><strong style='color:var(--warn)'>RWX Sections:</strong> <code>{}</code>",
+                    escape_html(&pe.rwx_sections.join(", "))
                 ));
             }
             base.push_str(&format!(
@@ -367,6 +402,18 @@ pub fn render_html_report(report: &AnalysisReport, events: &[TelemetryEvent]) ->
     let nav_json = embed_script_json(&render_attack_navigator_layer(report));
     let misp_json = embed_script_json(&render_misp_event(report));
     let iocs_json = embed_script_json(&render_iocs_json(report));
+    let sarif_json = embed_script_json(&render_sarif_report(report));
+    let capabilities_html = if report.capabilities.is_empty() {
+        String::new()
+    } else {
+        let caps: String = report
+            .capabilities
+            .iter()
+            .map(|c| format!("<span class='tag'>{}</span>", escape_html(c)))
+            .collect::<Vec<_>>()
+            .join(" ");
+        format!("<div class='row' style='margin-top:8px'><strong>Yetenekler:</strong> {caps}</div>")
+    };
     let tags_html = if report.tags.is_empty() {
         String::new()
     } else {
@@ -483,6 +530,7 @@ pub fn render_html_report(report: &AnalysisReport, events: &[TelemetryEvent]) ->
       <div><strong>Statik PE:</strong> {pe_summary}</div>
       <div><strong>Toplam Olay:</strong> {total_events} · <strong>Bulgu:</strong> {finding_count}</div>
       {tags_html}
+      {capabilities_html}
       {kill_chain_html}
       <div class="row" style="margin-top:10px">
         <button class="btn" style="margin-left:0" onclick="downloadArtifact('kdx-defanged','iocs-defanged.txt')">Defanged IOC İndir</button>
@@ -491,6 +539,7 @@ pub fn render_html_report(report: &AnalysisReport, events: &[TelemetryEvent]) ->
         <button class="btn" style="margin-left:0" onclick="downloadArtifact('kdx-nav','attack-layer.json')">ATT&amp;CK Navigator</button>
         <button class="btn" style="margin-left:0" onclick="downloadArtifact('kdx-misp','misp-event.json')">MISP JSON</button>
         <button class="btn" style="margin-left:0" onclick="downloadArtifact('kdx-iocs-json','iocs.json')">IOC JSON</button>
+        <button class="btn" style="margin-left:0" onclick="downloadArtifact('kdx-sarif','sarif-report.json')">SARIF 2.1</button>
       </div>
     </div>
   </div>
@@ -527,6 +576,7 @@ pub fn render_html_report(report: &AnalysisReport, events: &[TelemetryEvent]) ->
 <script type="application/json" id="kdx-nav">{nav_json}</script>
 <script type="application/json" id="kdx-misp">{misp_json}</script>
 <script type="application/json" id="kdx-iocs-json">{iocs_json}</script>
+<script type="application/json" id="kdx-sarif">{sarif_json}</script>
 <script>
 let activeKind = 'all';
 function applyTimelineFilter() {{
@@ -586,6 +636,7 @@ function downloadArtifact(elId, filename) {{
         total_events = events.len(),
         rows_html = rows_html,
         tags_html = tags_html,
+        capabilities_html = capabilities_html,
         kill_chain_html = kill_chain_html,
         defanged_json = defanged_json,
         yara_json = yara_json,
@@ -593,6 +644,7 @@ function downloadArtifact(elId, filename) {{
         nav_json = nav_json,
         misp_json = misp_json,
         iocs_json = iocs_json,
+        sarif_json = sarif_json,
     )
 }
 
@@ -648,7 +700,7 @@ mod tests {
             kill_chain: Vec::new(),
             score_breakdown: Vec::new(),
             console_preview: vec!["[stdout] beacon ok".to_string()],
-            capabilities: Vec::new(),
+            capabilities: vec!["Process Injection & Native API".to_string()],
         };
         let events = vec![TelemetryEvent::new_now(
             EventKind::ProcessStart,
@@ -662,5 +714,8 @@ mod tests {
         assert!(html.contains(">ETW<"));
         assert!(html.contains("Örnek Konsol Çıktısı (Stdout / Stderr)"));
         assert!(html.contains("[stdout] beacon ok"));
+        assert!(html.contains("id=\"kdx-sarif\""));
+        assert!(html.contains("SARIF 2.1"));
+        assert!(html.contains("Process Injection &amp; Native API"));
     }
 }

@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use crate::AnalysisReport;
+use crate::{AnalysisReport, Severity};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -157,7 +157,7 @@ pub fn render_markdown_summary(report: &AnalysisReport) -> String {
         let total_fns: usize = pe.imports.iter().map(|d| d.functions.len()).sum();
         let _ = writeln!(
             out,
-            "- **Statik PE:** is_pe=`{}`, arch=`{}`, entropy=`{:.2}`, imports=`{} DLL / {} fn`, exports=`{}`, authenticode=`{}`, overlay=`{} B`",
+            "- **Statik PE:** is_pe=`{}`, arch=`{}`, entropy=`{:.2}`, imports=`{} DLL / {} fn`, exports=`{}`, authenticode=`{}`, overlay=`{} B`, ASLR=`{}`, DEP/NX=`{}`, CFG=`{}`",
             pe.is_pe,
             pe.arch,
             pe.file_entropy,
@@ -165,11 +165,37 @@ pub fn render_markdown_summary(report: &AnalysisReport) -> String {
             total_fns,
             pe.exports.len(),
             pe.has_authenticode,
-            pe.overlay_bytes
+            pe.overlay_bytes,
+            pe.mitigations.aslr,
+            pe.mitigations.dep_nx,
+            pe.mitigations.cfg
         );
+        if let Some(ep_sec) = &pe.ep_section {
+            let _ = writeln!(
+                out,
+                "- **Entry Point Section:** `{ep_sec}` (dışı/kod-dışı=`{}`)",
+                pe.ep_outside_code_section
+            );
+        } else if pe.ep_outside_code_section {
+            let _ = writeln!(out, "- **Entry Point:** Kod bölümü dışında (şüpheli)");
+        }
+        if !pe.rwx_sections.is_empty() {
+            let _ = writeln!(
+                out,
+                "- **RWX Sections:** `{}`",
+                pe.rwx_sections.join("`, `")
+            );
+        }
         if let Some(imph) = &pe.import_hash {
             let _ = writeln!(out, "- **Import Hash:** `{imph}`");
         }
+    }
+    if !report.capabilities.is_empty() {
+        let _ = writeln!(
+            out,
+            "- **Yetenekler:** `{}`",
+            report.capabilities.join("`, `")
+        );
     }
     if !report.tags.is_empty() {
         let _ = writeln!(out, "- **Etiketler:** `{}`", report.tags.join("`, `"));
@@ -978,8 +1004,89 @@ pub fn render_iocs_json(report: &AnalysisReport) -> String {
     serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string()) + "\n"
 }
 
-/// Render all 8 SOC/Threat-Intel export formats together for one-click CLI `--format all` and GUI export.
-pub fn render_all_soc_artifacts(report: &AnalysisReport) -> [(&'static str, String); 8] {
+/// Export findings in OASIS SARIF v2.1.0 format for CI/CD, GitHub Code Scanning, and SIEM/SOAR tools.
+pub fn render_sarif_report(report: &AnalysisReport) -> String {
+    let sarif_level = |sev: Severity| match sev {
+        Severity::Critical | Severity::High => "error",
+        Severity::Medium => "warning",
+        Severity::Low | Severity::Info => "note",
+    };
+
+    let mut seen_rules = BTreeSet::new();
+    let mut rules_json = Vec::new();
+    for f in &report.findings {
+        if seen_rules.insert(f.rule_id.as_str()) {
+            rules_json.push(json!({
+                "id": f.rule_id,
+                "name": f.title,
+                "shortDescription": { "text": f.title },
+                "defaultConfiguration": { "level": sarif_level(f.severity) },
+                "properties": {
+                    "tags": ["security", "malware-analysis", f.mitre_technique],
+                    "severity": f.severity.label()
+                }
+            }));
+        }
+    }
+
+    let results_json: Vec<Value> = report
+        .findings
+        .iter()
+        .map(|f| {
+            let ev_preview = if f.evidence.is_empty() {
+                String::new()
+            } else {
+                let slice: Vec<&str> = f.evidence.iter().take(3).map(String::as_str).collect();
+                format!(" | Evidence: {}", slice.join("; "))
+            };
+            json!({
+                "ruleId": f.rule_id,
+                "level": sarif_level(f.severity),
+                "message": {
+                    "text": format!("[{}] {} — {}{}", f.severity.label(), f.title, f.mitre_technique, ev_preview)
+                },
+                "locations": [{
+                    "physicalLocation": {
+                        "artifactLocation": { "uri": report.case_id }
+                    }
+                }],
+                "properties": {
+                    "mitreTechnique": f.mitre_technique,
+                    "evidence": f.evidence
+                }
+            })
+        })
+        .collect();
+
+    let payload = json!({
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [{
+            "tool": {
+                "driver": {
+                    "name": "KineDex",
+                    "fullName": "KineDex Dynamic & Static Malware Analyzer",
+                    "informationUri": "https://github.com/dRafaleD/KineDex",
+                    "rules": rules_json
+                }
+            },
+            "results": results_json,
+            "properties": {
+                "caseId": report.case_id,
+                "sampleSha256": report.sample_sha256,
+                "riskScore": report.risk_score,
+                "verdict": report.verdict,
+                "tags": report.tags,
+                "capabilities": report.capabilities,
+                "peMitigations": report.static_pe.as_ref().map(|p| &p.mitigations)
+            }
+        }]
+    });
+    serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string()) + "\n"
+}
+
+/// Render all 9 SOC/Threat-Intel & DevSecOps export formats together for one-click CLI `--format all` and GUI export.
+pub fn render_all_soc_artifacts(report: &AnalysisReport) -> [(&'static str, String); 9] {
     [
         ("stix-bundle.json", render_stix_bundle(report)),
         ("iocs-defanged.txt", render_defanged_iocs(report)),
@@ -989,6 +1096,7 @@ pub fn render_all_soc_artifacts(report: &AnalysisReport) -> [(&'static str, Stri
         ("attack-layer.json", render_attack_navigator_layer(report)),
         ("misp-event.json", render_misp_event(report)),
         ("iocs.json", render_iocs_json(report)),
+        ("sarif-report.json", render_sarif_report(report)),
     ]
 }
 
@@ -1187,5 +1295,19 @@ mod tests {
                 .iter()
                 .any(|t| t == "T1059.001")
         );
+    }
+
+    #[test]
+    fn renders_valid_sarif_v2_1_0_report() {
+        let rep = sample_report();
+        let raw = render_sarif_report(&rep);
+        let parsed: Value = serde_json::from_str(&raw).expect("valid sarif json");
+        assert_eq!(parsed["version"], "2.1.0");
+        let runs = parsed["runs"].as_array().expect("runs");
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0]["tool"]["driver"]["name"], "KineDex");
+        assert_eq!(runs[0]["results"][0]["ruleId"], "KDX-DYN-001");
+        assert_eq!(runs[0]["results"][0]["level"], "error");
+        assert_eq!(render_all_soc_artifacts(&rep).len(), 9);
     }
 }

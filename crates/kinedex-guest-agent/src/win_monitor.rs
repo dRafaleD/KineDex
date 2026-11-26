@@ -154,7 +154,8 @@ fn inspect_dropped_file(
     max_collect_bytes: usize,
 ) -> (String, Option<CollectedArtifact>) {
     const HASH_EXTENSIONS: &[&str] = &[
-        "exe", "dll", "ps1", "bat", "vbs", "js", "jse", "wsf", "hta", "lnk", "scr", "msi", "cmd",
+        "exe", "dll", "sys", "ps1", "bat", "vbs", "js", "jse", "wsf", "hta", "lnk", "scr", "msi",
+        "cmd",
     ];
     let ext = path
         .extension()
@@ -419,6 +420,12 @@ mod win32_impl {
             Some(&["userinitmprlogonscript"]),
             &mut out,
         );
+        for uac_subkey in [
+            r"Software\Classes\ms-settings\Shell\Open\command",
+            r"Software\Classes\mscfile\Shell\Open\command",
+        ] {
+            read_registry_values(HKEY_CURRENT_USER, "HKCU", uac_subkey, None, &mut out);
+        }
         for subkey in [
             r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run",
             r"SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce",
@@ -660,9 +667,11 @@ mod tests {
         std::fs::write(&shortcut, b"LNKDATA").unwrap();
         let hta = tmp.path().join("drop.hta");
         std::fs::write(&hta, b"<script>close()</script>").unwrap();
+        let drv = tmp.path().join("byovd.sys");
+        std::fs::write(&drv, b"MZSYSDRIVER").unwrap();
 
         let changes = tracker.poll_changes();
-        assert_eq!(changes.len(), 3);
+        assert_eq!(changes.len(), 4);
         for ev in &changes {
             assert!(
                 ev.detail.contains("[sha256="),

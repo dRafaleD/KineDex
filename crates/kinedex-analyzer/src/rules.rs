@@ -119,7 +119,7 @@ mod tests {
     #[test]
     fn embedded_rules_parse_and_detect_ransomware_lolbins() {
         let rules = load_rules(None);
-        assert!(rules.len() >= 38);
+        assert!(rules.len() >= 42);
         let unique_ids: std::collections::BTreeSet<&str> =
             rules.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(unique_ids.len(), rules.len());
@@ -175,6 +175,26 @@ mod tests {
                 "http GET evil.invalid/stage [ua=python-requests/2.31] (127.0.0.1:90)",
                 TelemetrySource::HostNetworkSink,
             ),
+            TelemetryEvent::new_now(
+                EventKind::ProcessStart,
+                r"sc create evilDrv type= kernel binPath= C:\Temp\evil.sys",
+                TelemetrySource::GuestAgent,
+            ),
+            TelemetryEvent::new_now(
+                EventKind::RegistryWrite,
+                r"HKCU\Software\Classes\ms-settings\Shell\Open\command\default = cmd.exe",
+                TelemetrySource::GuestAgent,
+            ),
+            TelemetryEvent::new_now(
+                EventKind::ProcessStart,
+                "powershell.exe -Command Get-Clipboard",
+                TelemetrySource::GuestAgent,
+            ),
+            TelemetryEvent::new_now(
+                EventKind::ProcessStart,
+                "certutil.exe -addstore Root fake-ca.cer",
+                TelemetrySource::GuestAgent,
+            ),
         ];
 
         let findings = evaluate_dynamic_rules(&rules, &events);
@@ -189,5 +209,9 @@ mod tests {
         assert!(ids.contains(&"KDX-DYN-032"));
         assert!(ids.contains(&"KDX-DYN-036"));
         assert!(ids.contains(&"KDX-NET-005"));
+        assert!(ids.contains(&"KDX-DYN-037"));
+        assert!(ids.contains(&"KDX-DYN-038"));
+        assert!(ids.contains(&"KDX-DYN-039"));
+        assert!(ids.contains(&"KDX-DYN-040"));
     }
 }

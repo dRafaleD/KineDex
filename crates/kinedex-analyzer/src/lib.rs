@@ -8,7 +8,7 @@ pub mod rules;
 pub use export::{
     defang_indicator, render_all_soc_artifacts, render_attack_navigator_layer,
     render_defanged_iocs, render_iocs_json, render_markdown_summary, render_misp_event,
-    render_sigma_rule, render_stix_bundle, render_yara_rule,
+    render_sarif_report, render_sigma_rule, render_stix_bundle, render_yara_rule,
 };
 pub use pe::{
     PeImportDll, PeMetadata, PeRichEntry, PeSectionInfo, PeSecurityMitigations, PeVersionInfo,

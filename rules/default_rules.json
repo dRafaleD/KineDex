@@ -549,5 +549,81 @@
         ]
       }
     ]
+  },
+  {
+    "id": "KDX-DYN-037",
+    "title": "Çekirdek Sürücüsü / BYOVD Yükleme Girişimi",
+    "mitreTechnique": "T1068 (Exploitation for Privilege Escalation)",
+    "severity": "critical",
+    "eventKinds": ["process-start", "file-write"],
+    "matchGroups": [
+      {
+        "all": ["sc", "create", "type=", "kernel"],
+        "any": []
+      },
+      {
+        "all": ["fltmc", "load"],
+        "any": []
+      },
+      {
+        "all": ["\\drivers\\", ".sys"],
+        "any": []
+      }
+    ]
+  },
+  {
+    "id": "KDX-DYN-038",
+    "title": "UAC Atlama (Privilege Escalation) Girişimi",
+    "mitreTechnique": "T1548.002 (Bypass User Account Control)",
+    "severity": "high",
+    "eventKinds": ["process-start", "registry-write"],
+    "matchGroups": [
+      {
+        "all": [],
+        "any": [
+          "fodhelper.exe",
+          "eventvwr.exe",
+          "computerdefaults.exe",
+          "sdclt.exe",
+          "ms-settings\\shell\\open\\command",
+          "mscfile\\shell\\open\\command"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "KDX-DYN-039",
+    "title": "Pano / Tuş Kaydedici Veri Toplama Etkinliği",
+    "mitreTechnique": "T1115 (Clipboard Data)",
+    "severity": "medium",
+    "eventKinds": ["process-start"],
+    "matchGroups": [
+      {
+        "all": [],
+        "any": [
+          "get-clipboard",
+          "clip.exe",
+          "setwindowshookex",
+          "getasynckeystate"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "KDX-DYN-040",
+    "title": "Kök Sertifika Ekleme / Ağ PortProxy Tüneli",
+    "mitreTechnique": "T1553.004 (Install Root Certificate)",
+    "severity": "high",
+    "eventKinds": ["process-start"],
+    "matchGroups": [
+      {
+        "all": ["certutil", "-addstore"],
+        "any": ["root", "ca"]
+      },
+      {
+        "all": ["netsh", "portproxy"],
+        "any": []
+      }
+    ]
   }
 ]

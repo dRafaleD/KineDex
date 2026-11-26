@@ -1251,7 +1251,7 @@ mod tests {
             capabilities: Vec::new(),
         };
         let written = export_all_soc_artifacts(&rep, &dir).expect("export all");
-        assert_eq!(written.len(), 8);
+        assert_eq!(written.len(), 9);
         assert!(written.iter().all(|p| p.is_file()));
         let _ = std::fs::remove_dir_all(&dir);
     }

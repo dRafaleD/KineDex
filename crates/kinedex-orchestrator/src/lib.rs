@@ -92,6 +92,8 @@ pub struct AnalysisRequest {
     pub agent_connect_timeout_secs: u64,
     pub execution_policy: ExecutionPolicy,
     pub output_dir: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sinkhole_config: Option<SinkholeConfig>,
     #[serde(default)]
     pub run_vespdex: bool,
     #[serde(default)]
@@ -117,10 +119,44 @@ impl AnalysisRequest {
                 collect_artifacts: true,
             },
             output_dir,
+            sinkhole_config: None,
             run_vespdex: false,
             run_banshee: false,
             run_asphdex_static: false,
         }
+    }
+}
+
+/// Resolve Host sinkhole listeners from an explicit override or the Host adapter IP used for real VM runs.
+pub fn resolve_sinkhole_config(
+    req: &AnalysisRequest,
+    pcap_path: Option<PathBuf>,
+) -> SinkholeConfig {
+    if let Some(mut cfg) = req.sinkhole_config.clone() {
+        cfg.mode = req.network_mode;
+        if pcap_path.is_some() {
+            cfg.pcap_path = pcap_path;
+        }
+        return cfg;
+    }
+    if req.backend != VmBackendKind::DryRun
+        && let std::net::IpAddr::V4(v4) = req.agent_listen_addr.ip()
+        && !v4.is_loopback()
+        && !v4.is_unspecified()
+    {
+        return SinkholeConfig {
+            mode: req.network_mode,
+            dns_bind_addr: SocketAddr::from((v4, 53)),
+            http_bind_addr: SocketAddr::from((v4, 80)),
+            tls_bind_addr: Some(SocketAddr::from((v4, 443))),
+            sinkhole_ip: v4,
+            pcap_path,
+        };
+    }
+    SinkholeConfig {
+        mode: req.network_mode,
+        pcap_path,
+        ..Default::default()
     }
 }
 
@@ -294,15 +330,8 @@ impl Orchestrator {
         let (sink_tx, mut sink_rx) = mpsc::channel::<TelemetryEvent>(512);
         let desired_pcap =
             (req.network_mode != NetworkMode::Disabled).then(|| run_dir.join("network.pcap"));
-        let sink_handle = start_sinkhole(
-            SinkholeConfig {
-                mode: req.network_mode,
-                pcap_path: desired_pcap,
-                ..Default::default()
-            },
-            sink_tx,
-        )
-        .await?;
+        let sink_handle =
+            start_sinkhole(resolve_sinkhole_config(&req, desired_pcap), sink_tx).await?;
         let pcap_path = sink_handle.pcap_path.clone();
 
         let listener = match TcpListener::bind(req.agent_listen_addr).await {
@@ -1344,5 +1373,31 @@ mod tests {
         let second = Orchestrator::run(second_req, None).await.unwrap();
         assert!(!run_dir.join("console-output.log").exists());
         assert!(second.console_log_path.is_none());
+    }
+
+    #[test]
+    fn resolve_sinkhole_config_derives_host_only_ports_for_real_vms() {
+        let mut req =
+            AnalysisRequest::dry_run_default(PathBuf::from("sample.exe"), PathBuf::from("./runs"));
+        let dry_cfg = resolve_sinkhole_config(&req, None);
+        assert_eq!(dry_cfg.sinkhole_ip, std::net::Ipv4Addr::LOCALHOST);
+        assert!(dry_cfg.tls_bind_addr.is_none());
+
+        req.backend = VmBackendKind::HyperV;
+        req.agent_listen_addr = SocketAddr::from(([192, 168, 56, 1], 9440));
+        let hv_cfg = resolve_sinkhole_config(&req, Some(PathBuf::from("out.pcap")));
+        assert_eq!(
+            hv_cfg.dns_bind_addr,
+            SocketAddr::from(([192, 168, 56, 1], 53))
+        );
+        assert_eq!(
+            hv_cfg.http_bind_addr,
+            SocketAddr::from(([192, 168, 56, 1], 80))
+        );
+        assert_eq!(
+            hv_cfg.tls_bind_addr,
+            Some(SocketAddr::from(([192, 168, 56, 1], 443)))
+        );
+        assert_eq!(hv_cfg.sinkhole_ip, std::net::Ipv4Addr::new(192, 168, 56, 1));
     }
 }

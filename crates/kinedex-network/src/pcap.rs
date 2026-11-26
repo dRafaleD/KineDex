@@ -1,6 +1,6 @@
 use std::fs::File;
 use std::io::{BufWriter, Write};
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -144,8 +144,18 @@ pub struct TlsClientHelloInfo {
     pub tls_version: u16,
     pub cipher_count: usize,
     pub extension_ids: Vec<u16>,
+    pub alpn_protocols: Vec<String>,
     pub ja3_string: String,
     pub ja3_hash: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawProtocolProbe {
+    pub protocol: &'static str,
+    pub detail: String,
+    pub target_domain: Option<String>,
+    pub needs_socks5_connect: bool,
+    pub response: Vec<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -210,6 +220,7 @@ pub fn parse_tls_client_hello(buf: &[u8]) -> Option<TlsClientHelloInfo> {
     let mut extension_ids = Vec::new();
     let mut curves = Vec::new();
     let mut ec_points = Vec::new();
+    let mut alpn_protocols = Vec::new();
 
     if let (Some(&ext_hi), Some(&ext_lo)) = (record.get(idx), record.get(idx + 1)) {
         let ext_total = ((ext_hi as usize) << 8) | (ext_lo as usize);
@@ -253,6 +264,24 @@ pub fn parse_tls_client_hello(buf: &[u8]) -> Option<TlsClientHelloInfo> {
                         ec_points.push(u16::from(pt));
                     }
                 }
+            } else if ext_type == 0x0010 && ext_len >= 2 {
+                let list_len = u16::from_be_bytes([ext_body[0], ext_body[1]]) as usize;
+                let mut pos = 2usize;
+                let end = (2 + list_len).min(ext_len);
+                while pos < end {
+                    let proto_len = ext_body[pos] as usize;
+                    pos += 1;
+                    if proto_len == 0 || pos + proto_len > end {
+                        break;
+                    }
+                    if let Ok(proto) = std::str::from_utf8(&ext_body[pos..pos + proto_len]) {
+                        let cleaned = clean_http_field(proto, 32);
+                        if !cleaned.is_empty() && alpn_protocols.len() < 8 {
+                            alpn_protocols.push(cleaned);
+                        }
+                    }
+                    pos += proto_len;
+                }
             }
             idx += ext_len;
         }
@@ -272,6 +301,7 @@ pub fn parse_tls_client_hello(buf: &[u8]) -> Option<TlsClientHelloInfo> {
         tls_version,
         cipher_count,
         extension_ids,
+        alpn_protocols,
         ja3_string,
         ja3_hash,
     })
@@ -416,6 +446,185 @@ pub fn parse_http_request(buf: &[u8]) -> Option<HttpRequestInfo> {
     })
 }
 
+/// Build a valid minimal TLS fatal alert record (`handshake_failure`) for TLS sinkhole peers.
+pub fn build_tls_handshake_failure_alert(tls_version: u16) -> [u8; 7] {
+    let ver = tls_version.to_be_bytes();
+    let minor = if ver[0] == 0x03 && matches!(ver[1], 0x01..=0x03) {
+        ver[1]
+    } else {
+        0x03
+    };
+    [0x15, 0x03, minor, 0x00, 0x02, 0x02, 0x28]
+}
+
+/// Parse a SOCKS5 CONNECT/UDP request following a `05 00` method selection reply.
+pub fn parse_socks5_connect(buf: &[u8]) -> Option<(String, Option<String>)> {
+    if buf.len() < 7 || buf[0] != 0x05 || !matches!(buf[1], 1..=3) {
+        return None;
+    }
+    match buf[3] {
+        0x01 if buf.len() >= 10 => {
+            let ip = Ipv4Addr::new(buf[4], buf[5], buf[6], buf[7]);
+            let port = u16::from_be_bytes([buf[8], buf[9]]);
+            Some((format!("{ip}:{port}"), None))
+        }
+        0x03 => {
+            let dlen = buf[4] as usize;
+            if dlen == 0 || buf.len() < 7 + dlen {
+                return None;
+            }
+            let raw = std::str::from_utf8(&buf[5..5 + dlen]).ok()?;
+            let host = clean_http_field(raw, 128);
+            if host.is_empty() {
+                return None;
+            }
+            let port = u16::from_be_bytes([buf[5 + dlen], buf[6 + dlen]]);
+            Some((format!("{host}:{port}"), Some(host)))
+        }
+        0x04 if buf.len() >= 22 => {
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&buf[4..20]);
+            let ip = Ipv6Addr::from(octets);
+            let port = u16::from_be_bytes([buf[20], buf[21]]);
+            Some((format!("[{ip}]:{port}"), None))
+        }
+        _ => None,
+    }
+}
+
+/// Classify raw non-HTTP/non-TLS C2 or proxy traffic (`SOCKS4/5`, `SMTP`, `FTP`, `IRC`, binary C2).
+pub fn inspect_raw_tcp_protocol(buf: &[u8]) -> Option<RawProtocolProbe> {
+    if buf.is_empty() {
+        return None;
+    }
+    if buf.len() >= 3 && buf[0] == 0x05 && buf[1] >= 1 && usize::from(buf[1]) + 2 <= buf.len() {
+        return Some(RawProtocolProbe {
+            protocol: "socks5",
+            detail: format!("socks5:greeting methods={}", buf[1]),
+            target_domain: None,
+            needs_socks5_connect: true,
+            response: vec![0x05, 0x00],
+        });
+    }
+    if buf.len() >= 9 && buf[0] == 0x04 && matches!(buf[1], 1 | 2) {
+        let port = u16::from_be_bytes([buf[2], buf[3]]);
+        let ip = Ipv4Addr::new(buf[4], buf[5], buf[6], buf[7]);
+        let mut target = format!("{ip}:{port}");
+        let mut domain = None;
+        if buf[4] == 0
+            && buf[5] == 0
+            && buf[6] == 0
+            && buf[7] != 0
+            && let Some(user_end) = buf[8..].iter().position(|&b| b == 0)
+            && let Some(dom_slice) = buf.get(8 + user_end + 1..)
+            && let Some(dom_end) = dom_slice.iter().position(|&b| b == 0)
+            && let Ok(raw_dom) = std::str::from_utf8(&dom_slice[..dom_end])
+        {
+            let cleaned = clean_http_field(raw_dom, 128);
+            if !cleaned.is_empty() {
+                target = format!("{cleaned}:{port}");
+                domain = Some(cleaned);
+            }
+        }
+        return Some(RawProtocolProbe {
+            protocol: "socks4",
+            detail: format!("socks4:connect target={target}"),
+            target_domain: domain,
+            needs_socks5_connect: false,
+            response: vec![0x00, 0x5B, 0, 0, 0, 0, 0, 0],
+        });
+    }
+
+    let lossy = String::from_utf8_lossy(&buf[..buf.len().min(256)]);
+    let first_line = clean_http_field(lossy.lines().next().unwrap_or(""), 160);
+    let upper = first_line.to_ascii_uppercase();
+    if upper.starts_with("EHLO ")
+        || upper.starts_with("HELO ")
+        || upper.starts_with("MAIL FROM:")
+        || upper.starts_with("RCPT TO:")
+        || upper.starts_with("AUTH ")
+    {
+        return Some(RawProtocolProbe {
+            protocol: "smtp",
+            detail: format!("smtp:{first_line}"),
+            target_domain: None,
+            needs_socks5_connect: false,
+            response: b"250 OK\r\n".to_vec(),
+        });
+    }
+    if upper.starts_with("USER ") || upper.starts_with("PASS ") {
+        let resp = if upper.starts_with("USER ") {
+            b"331 Password required\r\n".to_vec()
+        } else {
+            b"230 Login ok\r\n".to_vec()
+        };
+        return Some(RawProtocolProbe {
+            protocol: "ftp",
+            detail: format!("ftp:{first_line}"),
+            target_domain: None,
+            needs_socks5_connect: false,
+            response: resp,
+        });
+    }
+    if upper.starts_with("NICK ") || upper.starts_with("JOIN ") {
+        return Some(RawProtocolProbe {
+            protocol: "irc",
+            detail: format!("irc:{first_line}"),
+            target_domain: None,
+            needs_socks5_connect: false,
+            response: b":kinedex-sink 001 sandbox :Welcome\r\n".to_vec(),
+        });
+    }
+
+    if buf[..buf.len().min(16)]
+        .iter()
+        .any(|&b| b < 0x20 && !matches!(b, b'\r' | b'\n' | b'\t'))
+    {
+        let mut hex_prefix = String::new();
+        for &b in &buf[..buf.len().min(16)] {
+            use std::fmt::Write;
+            let _ = write!(hex_prefix, "{b:02x}");
+        }
+        return Some(RawProtocolProbe {
+            protocol: "binary",
+            detail: format!("bin:{hex_prefix} ({}B)", buf.len()),
+            target_domain: None,
+            needs_socks5_connect: false,
+            response: Vec::new(),
+        });
+    }
+
+    None
+}
+
+/// Build an appropriate synthetic HTTP response based on the requested path.
+pub fn build_synthetic_http_response(req: &HttpRequestInfo) -> Vec<u8> {
+    let lower_path = req.path.to_ascii_lowercase();
+    if lower_path.ends_with(".ps1") || lower_path.ends_with(".bat") || lower_path.ends_with(".cmd")
+    {
+        let body = b"# kinedex sinkhole stub\r\n";
+        return format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            String::from_utf8_lossy(body)
+        )
+        .into_bytes();
+    }
+    if lower_path.ends_with(".json")
+        || lower_path.contains("api")
+        || lower_path.contains("checkin")
+        || lower_path.contains("gate")
+    {
+        let body = r#"{"status":"ok","interval":60}"#;
+        return format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes();
+    }
+    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -445,6 +654,13 @@ mod tests {
         extensions.extend_from_slice(&2u16.to_be_bytes());
         extensions.push(1);
         extensions.push(0);
+        // ALPN (0x0010): "h2" and "http/1.1"
+        extensions.extend_from_slice(&0x0010u16.to_be_bytes());
+        let alpn_entries = b"\x02h2\x08http/1.1";
+        let alpn_ext_len = (2 + alpn_entries.len()) as u16;
+        extensions.extend_from_slice(&alpn_ext_len.to_be_bytes());
+        extensions.extend_from_slice(&(alpn_entries.len() as u16).to_be_bytes());
+        extensions.extend_from_slice(alpn_entries);
 
         let mut body = Vec::new();
         body.extend_from_slice(&[0x03, 0x03]); // TLS 1.2
@@ -473,10 +689,41 @@ mod tests {
         let info = parse_tls_client_hello(&record).expect("valid TLS ClientHello");
         assert_eq!(info.tls_version, 0x0303);
         assert_eq!(info.cipher_count, 2);
-        assert_eq!(info.ja3_string, "771,4865,0-10-11,29,0");
+        assert_eq!(info.alpn_protocols, vec!["h2", "http/1.1"]);
+        assert_eq!(info.ja3_string, "771,4865,0-10-11-16,29,0");
         assert_eq!(md5_hex(b"abc"), "900150983cd24fb0d6963f7d28e17f72");
         assert_eq!(info.ja3_hash.len(), 32);
         assert!(info.ja3_hash.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(
+            build_tls_handshake_failure_alert(info.tls_version),
+            [0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28]
+        );
+    }
+
+    #[test]
+    fn inspects_socks4_smtp_and_binary_probes() {
+        let socks4 = [
+            0x04, 0x01, 0x01, 0xbb, 0, 0, 0, 1, b'u', 0, b'c', b'2', b'.', b'i', b'o', 0,
+        ];
+        let p4 = inspect_raw_tcp_protocol(&socks4).expect("socks4 probe");
+        assert_eq!(p4.protocol, "socks4");
+        assert_eq!(p4.target_domain.as_deref(), Some("c2.io"));
+        assert!(p4.detail.contains("c2.io:443"));
+
+        let smtp = inspect_raw_tcp_protocol(b"EHLO infected.local\r\n").expect("smtp probe");
+        assert_eq!(smtp.protocol, "smtp");
+        assert_eq!(smtp.response, b"250 OK\r\n");
+
+        let bin = inspect_raw_tcp_protocol(&[0x00, 0xff, 0xab, 0xcd, 0xef]).expect("bin probe");
+        assert_eq!(bin.protocol, "binary");
+        assert!(bin.detail.starts_with("bin:00ffabcdef"));
+
+        let s5_conn = [
+            0x05, 0x01, 0x00, 0x03, 7, b't', b'o', b'r', b'.', b'n', b'e', b't', 0x23, 0x5a,
+        ];
+        let (target, dom) = parse_socks5_connect(&s5_conn).expect("socks5 connect");
+        assert_eq!(target, "tor.net:9050");
+        assert_eq!(dom.as_deref(), Some("tor.net"));
     }
 
     #[test]

@@ -552,6 +552,7 @@ impl KineDexApp {
                     .is_none_or(SandboxPreset::collect_artifacts),
             },
             output_dir: self.output_dir.clone(),
+            sinkhole_config: None,
             run_vespdex: self.run_vespdex && self.ecosystem.vespdex.is_some(),
             run_banshee: self.run_banshee && self.ecosystem.banshee.is_some(),
             run_asphdex_static: self.run_asphdex_static && self.ecosystem.asphdex_cli.is_some(),

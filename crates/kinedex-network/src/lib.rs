@@ -3,7 +3,9 @@ pub mod pcap;
 use kinedex_protocol::{EventKind, TelemetryEvent, TelemetrySource};
 use pcap::PcapWriter;
 pub use pcap::{
-    HttpRequestInfo, TlsClientHelloInfo, md5_hex, parse_http_request, parse_tls_client_hello,
+    HttpRequestInfo, RawProtocolProbe, TlsClientHelloInfo, build_synthetic_http_response,
+    build_tls_handshake_failure_alert, inspect_raw_tcp_protocol, md5_hex, parse_http_request,
+    parse_socks5_connect, parse_tls_client_hello,
 };
 use serde::{Deserialize, Serialize};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -11,7 +13,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, UdpSocket};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{mpsc, watch};
 
 #[derive(Debug, Error)]
@@ -33,6 +35,8 @@ pub struct SinkholeConfig {
     pub mode: NetworkMode,
     pub dns_bind_addr: SocketAddr,
     pub http_bind_addr: SocketAddr,
+    #[serde(default)]
+    pub tls_bind_addr: Option<SocketAddr>,
     pub sinkhole_ip: Ipv4Addr,
     #[serde(default)]
     pub pcap_path: Option<PathBuf>,
@@ -44,16 +48,18 @@ impl Default for SinkholeConfig {
             mode: NetworkMode::HostOnlySinkhole,
             dns_bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
             http_bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            tls_bind_addr: None,
             sinkhole_ip: Ipv4Addr::new(127, 0, 0, 1),
             pcap_path: None,
         }
     }
 }
 
-/// Active Host-side DNS & HTTP sinkhole handle. Dropping or calling `shutdown` stops listeners cleanly.
+/// Active Host-side DNS, HTTP & TLS sinkhole handle. Dropping or calling `shutdown` stops listeners cleanly.
 pub struct SinkholeHandle {
     pub dns_addr: Option<SocketAddr>,
     pub http_addr: Option<SocketAddr>,
+    pub tls_addr: Option<SocketAddr>,
     pub pcap_path: Option<PathBuf>,
     shutdown_tx: watch::Sender<bool>,
 }
@@ -70,7 +76,7 @@ impl Drop for SinkholeHandle {
     }
 }
 
-/// Start isolated Host-side DNS/HTTP sinkhole listeners that emit `TelemetryEvent`s without external internet access.
+/// Start isolated Host-side DNS/HTTP/TLS sinkhole listeners that emit `TelemetryEvent`s without external internet access.
 pub async fn start_sinkhole(
     config: SinkholeConfig,
     event_tx: mpsc::Sender<TelemetryEvent>,
@@ -81,6 +87,7 @@ pub async fn start_sinkhole(
         return Ok(SinkholeHandle {
             dns_addr: None,
             http_addr: None,
+            tls_addr: None,
             pcap_path: None,
             shutdown_tx,
         });
@@ -96,6 +103,15 @@ pub async fn start_sinkhole(
 
     let http_listener = TcpListener::bind(config.http_bind_addr).await?;
     let http_addr = http_listener.local_addr()?;
+
+    let tls_listener = match config.tls_bind_addr {
+        Some(addr) => Some(TcpListener::bind(addr).await?),
+        None => None,
+    };
+    let tls_addr = match &tls_listener {
+        Some(l) => Some(l.local_addr()?),
+        None => None,
+    };
 
     // DNS sinkhole loop
     let dns_tx = event_tx.clone();
@@ -144,105 +160,215 @@ pub async fn start_sinkhole(
         }
     });
 
-    // HTTP/TCP/TLS sinkhole loop
-    let http_tx = event_tx;
-    let mut http_shutdown = shutdown_rx;
-    let tcp_pcap = pcap_writer;
+    spawn_tcp_sinkhole_loop(
+        http_listener,
+        http_addr,
+        event_tx.clone(),
+        shutdown_rx.clone(),
+        pcap_writer.clone(),
+    );
+    if let (Some(listener), Some(local_addr)) = (tls_listener, tls_addr) {
+        spawn_tcp_sinkhole_loop(listener, local_addr, event_tx, shutdown_rx, pcap_writer);
+    }
+
+    Ok(SinkholeHandle {
+        dns_addr: Some(dns_addr),
+        http_addr: Some(http_addr),
+        tls_addr,
+        pcap_path: config.pcap_path,
+        shutdown_tx,
+    })
+}
+
+fn spawn_tcp_sinkhole_loop(
+    listener: TcpListener,
+    local_addr: SocketAddr,
+    event_tx: mpsc::Sender<TelemetryEvent>,
+    mut shutdown: watch::Receiver<bool>,
+    pcap_writer: Option<Arc<PcapWriter>>,
+) {
     tokio::spawn(async move {
         loop {
             tokio::select! {
-                _ = http_shutdown.changed() => break,
-                accepted = http_listener.accept() => {
-                    let Ok((mut stream, peer)) = accepted else { break; };
-                    let tx = http_tx.clone();
-                    let writer = tcp_pcap.clone();
+                _ = shutdown.changed() => break,
+                accepted = listener.accept() => {
+                    let Ok((stream, peer)) = accepted else { break; };
+                    let tx = event_tx.clone();
+                    let writer = pcap_writer.clone();
                     tokio::spawn(async move {
-                        let mut buf = [0u8; 4096];
-                        let n = stream.read(&mut buf).await.unwrap_or(0);
-                        let slice = &buf[..n];
-                        if let Some(w) = &writer && n > 0 {
-                            w.write_tcp_packet(peer, http_addr, slice);
-                        }
-                        if let Some(tls) = parse_tls_client_hello(slice) {
-                            if let Some(sni) = &tls.sni {
-                                let dns_ev = TelemetryEvent::new_now(
-                                    EventKind::DnsQuery,
-                                    sni.clone(),
-                                    TelemetrySource::HostNetworkSink,
-                                );
-                                let _ = tx.send(dns_ev).await;
-                            }
-                            let conn_ev = TelemetryEvent::new_now(
-                                EventKind::NetworkConnection,
-                                format!(
-                                    "tls-sni:{} [ver=0x{:04x} ciphers={} ja3_hash={} ja3={}] ({peer})",
-                                    tls.sni.as_deref().unwrap_or("unknown"),
-                                    tls.tls_version,
-                                    tls.cipher_count,
-                                    tls.ja3_hash,
-                                    tls.ja3_string
-                                ),
-                                TelemetrySource::HostNetworkSink,
-                            );
-                            let _ = tx.send(conn_ev).await;
-                        } else if let Some(http) = parse_http_request(slice) {
-                            if let Some(host) = &http.host {
-                                let host_only = host.split(':').next().unwrap_or(host).trim();
-                                if !host_only.is_empty()
-                                    && host_only.parse::<std::net::IpAddr>().is_err()
-                                {
-                                    let dns_ev = TelemetryEvent::new_now(
-                                        EventKind::DnsQuery,
-                                        host_only.to_string(),
-                                        TelemetrySource::HostNetworkSink,
-                                    );
-                                    let _ = tx.send(dns_ev).await;
-                                }
-                            }
-                            let ua = http.user_agent.as_deref().unwrap_or("-");
-                            let host = http.host.as_deref().unwrap_or("-");
-                            let body_part = http
-                                .body_preview
-                                .as_deref()
-                                .map_or_else(String::new, |b| format!("; body={b}"));
-                            let ev = TelemetryEvent::new_now(
-                                EventKind::NetworkConnection,
-                                format!(
-                                    "http {} {}{} [ua={ua}{body_part}] ({peer})",
-                                    http.method, host, http.path
-                                ),
-                                TelemetrySource::HostNetworkSink,
-                            );
-                            let _ = tx.send(ev).await;
-                        } else {
-                            let req_line = String::from_utf8_lossy(slice)
-                                .lines()
-                                .next()
-                                .unwrap_or("tcp-connect")
-                                .to_string();
-                            let detail = format!("{peer} ({req_line})");
-                            let ev = TelemetryEvent::new_now(
-                                EventKind::NetworkConnection,
-                                detail,
-                                TelemetrySource::HostNetworkSink,
-                            );
-                            let _ = tx.send(ev).await;
-                        }
-                        let _ = stream
-                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
-                            .await;
+                        handle_tcp_sinkhole_connection(stream, peer, local_addr, tx, writer).await;
                     });
                 }
             }
         }
     });
+}
 
-    Ok(SinkholeHandle {
-        dns_addr: Some(dns_addr),
-        http_addr: Some(http_addr),
-        pcap_path: config.pcap_path,
-        shutdown_tx,
-    })
+async fn emit_domain_if_hostname(tx: &mpsc::Sender<TelemetryEvent>, raw_host: &str) {
+    let host_only = raw_host.split(':').next().unwrap_or(raw_host).trim();
+    if !host_only.is_empty() && host_only.parse::<std::net::IpAddr>().is_err() {
+        let dns_ev = TelemetryEvent::new_now(
+            EventKind::DnsQuery,
+            host_only.to_string(),
+            TelemetrySource::HostNetworkSink,
+        );
+        let _ = tx.send(dns_ev).await;
+    }
+}
+
+async fn write_reply_and_pcap(
+    stream: &mut TcpStream,
+    local_addr: SocketAddr,
+    peer: SocketAddr,
+    writer: &Option<Arc<PcapWriter>>,
+    bytes: &[u8],
+) {
+    if bytes.is_empty() {
+        return;
+    }
+    if let Some(w) = writer {
+        w.write_tcp_packet(local_addr, peer, bytes);
+    }
+    let _ = stream.write_all(bytes).await;
+}
+
+async fn handle_tcp_sinkhole_connection(
+    mut stream: TcpStream,
+    peer: SocketAddr,
+    local_addr: SocketAddr,
+    tx: mpsc::Sender<TelemetryEvent>,
+    writer: Option<Arc<PcapWriter>>,
+) {
+    let mut buf = [0u8; 4096];
+    let n = stream.read(&mut buf).await.unwrap_or(0);
+    let slice = &buf[..n];
+    if let Some(w) = &writer
+        && n > 0
+    {
+        w.write_tcp_packet(peer, local_addr, slice);
+    }
+
+    if let Some(tls) = parse_tls_client_hello(slice) {
+        if let Some(sni) = &tls.sni {
+            emit_domain_if_hostname(&tx, sni).await;
+        }
+        let alpn_part = if tls.alpn_protocols.is_empty() {
+            String::new()
+        } else {
+            format!(" alpn={}", tls.alpn_protocols.join(","))
+        };
+        let conn_ev = TelemetryEvent::new_now(
+            EventKind::NetworkConnection,
+            format!(
+                "tls-sni:{} [ver=0x{:04x} ciphers={}{} ja3_hash={} ja3={}] ({peer})",
+                tls.sni.as_deref().unwrap_or("unknown"),
+                tls.tls_version,
+                tls.cipher_count,
+                alpn_part,
+                tls.ja3_hash,
+                tls.ja3_string
+            ),
+            TelemetrySource::HostNetworkSink,
+        );
+        let _ = tx.send(conn_ev).await;
+        let alert = build_tls_handshake_failure_alert(tls.tls_version);
+        write_reply_and_pcap(&mut stream, local_addr, peer, &writer, &alert).await;
+        return;
+    }
+
+    if let Some(http) = parse_http_request(slice) {
+        if let Some(host) = &http.host {
+            emit_domain_if_hostname(&tx, host).await;
+        }
+        let ua = http.user_agent.as_deref().unwrap_or("-");
+        let host = http.host.as_deref().unwrap_or("-");
+        let body_part = http
+            .body_preview
+            .as_deref()
+            .map_or_else(String::new, |b| format!("; body={b}"));
+        let ev = TelemetryEvent::new_now(
+            EventKind::NetworkConnection,
+            format!(
+                "http {} {}{} [ua={ua}{body_part}] ({peer})",
+                http.method, host, http.path
+            ),
+            TelemetrySource::HostNetworkSink,
+        );
+        let _ = tx.send(ev).await;
+        let resp = build_synthetic_http_response(&http);
+        write_reply_and_pcap(&mut stream, local_addr, peer, &writer, &resp).await;
+        return;
+    }
+
+    if let Some(probe) = inspect_raw_tcp_protocol(slice) {
+        if probe.needs_socks5_connect {
+            write_reply_and_pcap(&mut stream, local_addr, peer, &writer, &probe.response).await;
+            let mut next_buf = [0u8; 512];
+            if let Ok(Ok(m)) = tokio::time::timeout(
+                std::time::Duration::from_millis(300),
+                stream.read(&mut next_buf),
+            )
+            .await
+                && m > 0
+            {
+                let next_slice = &next_buf[..m];
+                if let Some(w) = &writer {
+                    w.write_tcp_packet(peer, local_addr, next_slice);
+                }
+                if let Some((target, maybe_dom)) = parse_socks5_connect(next_slice) {
+                    if let Some(dom) = &maybe_dom {
+                        emit_domain_if_hostname(&tx, dom).await;
+                    }
+                    let ev = TelemetryEvent::new_now(
+                        EventKind::NetworkConnection,
+                        format!("socks5:connect target={target} ({peer})"),
+                        TelemetrySource::HostNetworkSink,
+                    );
+                    let _ = tx.send(ev).await;
+                    write_reply_and_pcap(
+                        &mut stream,
+                        local_addr,
+                        peer,
+                        &writer,
+                        &[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0],
+                    )
+                    .await;
+                    return;
+                }
+            }
+        }
+        if let Some(dom) = &probe.target_domain {
+            emit_domain_if_hostname(&tx, dom).await;
+        }
+        let ev = TelemetryEvent::new_now(
+            EventKind::NetworkConnection,
+            format!("{} ({peer})", probe.detail),
+            TelemetrySource::HostNetworkSink,
+        );
+        let _ = tx.send(ev).await;
+        write_reply_and_pcap(&mut stream, local_addr, peer, &writer, &probe.response).await;
+        return;
+    }
+
+    let req_line = String::from_utf8_lossy(slice)
+        .lines()
+        .next()
+        .unwrap_or("tcp-connect")
+        .to_string();
+    let ev = TelemetryEvent::new_now(
+        EventKind::NetworkConnection,
+        format!("{peer} ({req_line})"),
+        TelemetrySource::HostNetworkSink,
+    );
+    let _ = tx.send(ev).await;
+    write_reply_and_pcap(
+        &mut stream,
+        local_addr,
+        peer,
+        &writer,
+        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+    )
+    .await;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -438,5 +564,66 @@ mod tests {
         }
         assert!(saw_dns);
         assert!(saw_post_body);
+    }
+
+    #[tokio::test]
+    async fn socks5_handshake_and_tls_listener_emit_telemetry_and_protocol_replies() {
+        let (tx, mut rx) = mpsc::channel(16);
+        let cfg = SinkholeConfig {
+            tls_bind_addr: Some(SocketAddr::from(([127, 0, 0, 1], 0))),
+            ..Default::default()
+        };
+        let handle = start_sinkhole(cfg, tx).await.unwrap();
+        let http_addr = handle.http_addr.unwrap();
+        let tls_addr = handle.tls_addr.unwrap();
+
+        // SOCKS5 greeting -> 05 00 -> CONNECT domain:443 -> 05 05
+        let mut s5 = tokio::net::TcpStream::connect(http_addr).await.unwrap();
+        s5.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        let mut s5_sel = [0u8; 2];
+        s5.read_exact(&mut s5_sel).await.unwrap();
+        assert_eq!(s5_sel, [0x05, 0x00]);
+        let mut req = vec![0x05, 0x01, 0x00, 0x03, 12];
+        req.extend_from_slice(b"socks.c2.net");
+        req.extend_from_slice(&443u16.to_be_bytes());
+        s5.write_all(&req).await.unwrap();
+        let mut s5_rep = [0u8; 10];
+        s5.read_exact(&mut s5_rep).await.unwrap();
+        assert_eq!(s5_rep[0..2], [0x05, 0x05]);
+
+        // Secondary TLS listener returns TLS handshake_failure alert
+        let mut tls_stream = tokio::net::TcpStream::connect(tls_addr).await.unwrap();
+        // Minimal valid TLS 1.2 ClientHello with 0x0303 + zero random + 0 sid + 2B cipher + 1B comp
+        let mut ch = vec![0x16, 0x03, 0x01, 0x00, 45, 0x01, 0x00, 0x00, 41, 0x03, 0x03];
+        ch.extend_from_slice(&[0x22; 32]);
+        ch.extend_from_slice(&[0x00, 0x00, 0x02, 0x13, 0x01, 0x01, 0x00]);
+        tls_stream.write_all(&ch).await.unwrap();
+        let mut alert = [0u8; 7];
+        tls_stream.read_exact(&mut alert).await.unwrap();
+        assert_eq!(alert, [0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28]);
+
+        let mut saw_socks_conn = false;
+        let mut saw_socks_dns = false;
+        let mut saw_tls = false;
+        for _ in 0..8 {
+            if let Ok(Some(ev)) =
+                tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv()).await
+            {
+                if ev.kind == EventKind::DnsQuery && ev.detail == "socks.c2.net" {
+                    saw_socks_dns = true;
+                } else if ev.kind == EventKind::NetworkConnection
+                    && ev.detail.contains("socks5:connect target=socks.c2.net:443")
+                {
+                    saw_socks_conn = true;
+                } else if ev.kind == EventKind::NetworkConnection
+                    && ev.detail.starts_with("tls-sni:")
+                {
+                    saw_tls = true;
+                }
+            }
+        }
+        assert!(saw_socks_dns);
+        assert!(saw_socks_conn);
+        assert!(saw_tls);
     }
 }

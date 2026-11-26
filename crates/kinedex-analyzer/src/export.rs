@@ -1071,6 +1071,7 @@ mod tests {
                 mitre_technique: "T1059.001 (PowerShell)".to_string(),
             }],
             console_preview: Vec::new(),
+            capabilities: vec!["System Persistence".to_string()],
         }
     }
 
@@ -1132,6 +1133,10 @@ mod tests {
             timestomp_hint: None,
             version_info: None,
             is_dotnet: false,
+            mitigations: crate::PeSecurityMitigations::default(),
+            ep_section: Some(".text".to_string()),
+            ep_outside_code_section: false,
+            rwx_sections: Vec::new(),
         });
 
         let yara = render_yara_rule(&rep);

@@ -1167,6 +1167,7 @@ mod tests {
             kill_chain: Vec::new(),
             score_breakdown: Vec::new(),
             console_preview: Vec::new(),
+            capabilities: Vec::new(),
         };
         let dropper = AnalysisReport {
             case_id: "kinedex-dropper".to_string(),
@@ -1192,6 +1193,7 @@ mod tests {
             kill_chain: Vec::new(),
             score_breakdown: Vec::new(),
             console_preview: Vec::new(),
+            capabilities: Vec::new(),
         };
         std::fs::write(
             run_a.join("kinedex-report.json"),
@@ -1246,6 +1248,7 @@ mod tests {
             kill_chain: Vec::new(),
             score_breakdown: Vec::new(),
             console_preview: Vec::new(),
+            capabilities: Vec::new(),
         };
         let written = export_all_soc_artifacts(&rep, &dir).expect("export all");
         assert_eq!(written.len(), 8);
@@ -1302,6 +1305,7 @@ mod tests {
             kill_chain: Vec::new(),
             score_breakdown: Vec::new(),
             console_preview: Vec::new(),
+            capabilities: Vec::new(),
         };
         let rep_b = AnalysisReport {
             case_id: "run-b".to_string(),
@@ -1327,6 +1331,7 @@ mod tests {
             kill_chain: Vec::new(),
             score_breakdown: Vec::new(),
             console_preview: Vec::new(),
+            capabilities: Vec::new(),
         };
         let diff = format_run_diff(&rep_a, &rep_b);
         assert!(diff.contains("New Tags in B: c2-network"));

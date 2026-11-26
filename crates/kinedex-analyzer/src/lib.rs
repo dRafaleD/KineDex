@@ -11,13 +11,14 @@ pub use export::{
     render_sigma_rule, render_stix_bundle, render_yara_rule,
 };
 pub use pe::{
-    PeImportDll, PeMetadata, PeRichEntry, PeSectionInfo, PeVersionInfo, format_pe_timestamp,
-    inspect_pe_bytes, shannon_entropy,
+    PeImportDll, PeMetadata, PeRichEntry, PeSectionInfo, PeSecurityMitigations, PeVersionInfo,
+    format_pe_timestamp, inspect_pe_bytes, shannon_entropy,
 };
 pub use report_html::render_html_report;
 
-use kinedex_protocol::{EventKind, TelemetryEvent};
+use kinedex_protocol::{EventKind, TelemetryEvent, encode_hex};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -717,6 +718,25 @@ pub struct AnalysisReport {
     pub score_breakdown: Vec<ScoreContribution>,
     #[serde(default)]
     pub console_preview: Vec<String>,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+}
+
+/// Host-safe, read-only static triage summary produced without starting a VM.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StaticTriageSummary {
+    pub sample_name: String,
+    pub sample_sha256: String,
+    pub sample_size_bytes: usize,
+    pub risk_score: u8,
+    pub verdict: String,
+    pub pe: PeMetadata,
+    pub indicators: StaticIndicators,
+    pub findings: Vec<BehavioralFinding>,
+    pub decoded_commands: Vec<DecodedPayload>,
+    pub capabilities: Vec<String>,
+    pub score_breakdown: Vec<ScoreContribution>,
 }
 
 impl AnalysisReport {
@@ -832,14 +852,15 @@ fn collect_telemetry_iocs(events: &[TelemetryEvent], extra_mutexes: &[String]) -
     }
 }
 
-/// Evaluate static PE traits + dynamic telemetry events into behavioral findings, IOCs, and risk score.
-pub fn analyze_telemetry(
-    case_id: &str,
-    sample_sha256: &str,
+fn evaluate_static_analysis(
     sample_bytes: &[u8],
-    events: &[TelemetryEvent],
-) -> AnalysisReport {
-    let static_pe = Some(inspect_pe_bytes(sample_bytes));
+) -> (
+    PeMetadata,
+    Option<StaticIndicators>,
+    Vec<BehavioralFinding>,
+    Vec<DecodedPayload>,
+) {
+    let pe = inspect_pe_bytes(sample_bytes);
     let mut findings = Vec::new();
     let static_ind = if sample_bytes.starts_with(b"Microsoft C/C++ MSF") {
         None
@@ -847,10 +868,7 @@ pub fn analyze_telemetry(
         Some(extract_static_indicators(sample_bytes))
     };
 
-    if let Some(pe) = &static_pe
-        && pe.is_pe
-        && pe.high_entropy_packed_hint
-    {
+    if pe.is_pe && pe.high_entropy_packed_hint {
         findings.push(BehavioralFinding {
             rule_id: "KDX-STAT-001".to_string(),
             title: "Yüksek Entropili / Paketlenmiş PE Yapısı".to_string(),
@@ -860,9 +878,7 @@ pub fn analyze_telemetry(
         });
     }
 
-    if let Some(pe) = &static_pe
-        && pe.sections.iter().any(|s| s.executable && s.writable)
-    {
+    if !pe.rwx_sections.is_empty() {
         findings.push(BehavioralFinding {
             rule_id: "KDX-STAT-002".to_string(),
             title: "Hem Yazılabilir Hem Çalıştırılabilir (RWX) PE Section".to_string(),
@@ -877,11 +893,16 @@ pub fn analyze_telemetry(
         });
     }
 
-    if let Some(pe) = &static_pe
-        && pe.is_pe
-    {
-        let ind = extract_static_indicators(sample_bytes);
-        let mut hit_set: std::collections::BTreeSet<String> = ind
+    if pe.is_pe {
+        let fallback_ind;
+        let ind = match static_ind.as_ref() {
+            Some(existing) => existing,
+            None => {
+                fallback_ind = extract_static_indicators(sample_bytes);
+                &fallback_ind
+            }
+        };
+        let mut hit_set: BTreeSet<String> = ind
             .suspicious_apis
             .iter()
             .filter(|api| HIGH_SIGNAL_OFFENSIVE_APIS.contains(&api.as_str()))
@@ -903,14 +924,50 @@ pub fn analyze_telemetry(
                 }
             }
         }
-        let offensive_hits: Vec<String> = hit_set.into_iter().collect();
+        let offensive_hits: Vec<String> = hit_set.iter().cloned().collect();
         if offensive_hits.len() >= 2 {
             findings.push(BehavioralFinding {
                 rule_id: "KDX-STAT-003".to_string(),
                 title: "Yüksek Riskli Win32 / Enjeksiyon veya Kripto API İzleri".to_string(),
                 mitre_technique: "T1106 (Native API)".to_string(),
                 severity: Severity::Medium,
-                evidence: offensive_hits,
+                evidence: offensive_hits.clone(),
+            });
+        }
+
+        let has_alloc = hit_set.contains("VirtualAllocEx");
+        let has_write = hit_set.contains("WriteProcessMemory");
+        let has_exec = ["CreateRemoteThread", "QueueUserAPC", "SetThreadContext"]
+            .iter()
+            .any(|api| hit_set.contains(*api))
+            || bytes_contain_ascii_ci(sample_bytes, b"ntcreatethreadex")
+            || bytes_contain_ascii_ci(sample_bytes, b"ntqueueapcthread");
+        let mut inj_or_ep_ev = Vec::new();
+        if has_alloc && has_write && has_exec {
+            inj_or_ep_ev.push(
+                "Process injection API chain (VirtualAllocEx + WriteProcessMemory + execution)"
+                    .to_string(),
+            );
+        }
+        if pe.ep_outside_code_section {
+            inj_or_ep_ev.push(format!(
+                "EntryPoint outside executable section ({})",
+                pe.ep_section.as_deref().unwrap_or("unmapped")
+            ));
+        }
+        if !pe.rwx_sections.is_empty() && !pe.mitigations.dep_nx && offensive_hits.len() >= 2 {
+            inj_or_ep_ev.push(format!(
+                "RWX sections ({}) + DEP/NX disabled + offensive APIs",
+                pe.rwx_sections.join(", ")
+            ));
+        }
+        if !inj_or_ep_ev.is_empty() {
+            findings.push(BehavioralFinding {
+                rule_id: "KDX-STAT-011".to_string(),
+                title: "Süreç Enjeksiyonu / Giriş Noktası (EP) Anomalisi".to_string(),
+                mitre_technique: "T1055 (Process Injection)".to_string(),
+                severity: Severity::High,
+                evidence: inj_or_ep_ev,
             });
         }
 
@@ -1042,13 +1099,47 @@ pub fn analyze_telemetry(
     }
 
     let mut decoded_commands = Vec::new();
-    if static_pe.as_ref().is_none_or(|pe| !pe.is_pe) {
+    if !pe.is_pe {
         analyze_non_pe_script(sample_bytes, &mut findings, &mut decoded_commands);
     }
     if let Some(sig_finding) = scan_static_signatures(sample_bytes) {
         findings.push(sig_finding);
     }
 
+    (pe, static_ind, findings, decoded_commands)
+}
+
+/// Pure read-only static triage on a sample (never starts a VM or writes to disk).
+pub fn triage_sample(sample_name: &str, sample_bytes: &[u8]) -> StaticTriageSummary {
+    let sample_sha256 = encode_hex(&Sha256::digest(sample_bytes));
+    let (pe, static_ind, findings, decoded_commands) = evaluate_static_analysis(sample_bytes);
+    let indicators = static_ind.unwrap_or_default();
+    let (risk_score, verdict, score_breakdown) = score_findings(&findings);
+    let capabilities = classify_capabilities(&findings);
+    StaticTriageSummary {
+        sample_name: sample_name.to_string(),
+        sample_sha256,
+        sample_size_bytes: sample_bytes.len(),
+        risk_score,
+        verdict,
+        pe,
+        indicators,
+        findings,
+        decoded_commands,
+        capabilities,
+        score_breakdown,
+    }
+}
+
+/// Evaluate static PE traits + dynamic telemetry events into behavioral findings, IOCs, and risk score.
+pub fn analyze_telemetry(
+    case_id: &str,
+    sample_sha256: &str,
+    sample_bytes: &[u8],
+    events: &[TelemetryEvent],
+) -> AnalysisReport {
+    let (pe, static_ind, findings, decoded_commands) = evaluate_static_analysis(sample_bytes);
+    let static_pe = Some(pe);
     let extra_mutexes = static_ind
         .as_ref()
         .map_or(&[][..], |ind| ind.mutex_and_pipe_hints.as_slice());
@@ -1233,26 +1324,9 @@ fn finalize_analysis_report(
         });
     }
 
-    let raw_score: u16 = findings.iter().map(|f| f.severity.weight() as u16).sum();
-    let risk_score = raw_score.min(100) as u8;
-    let verdict = verdict_for_score(risk_score);
+    let (risk_score, verdict, score_breakdown) = score_findings(&findings);
     let kill_chain = build_kill_chain(&findings);
-    let score_breakdown: Vec<ScoreContribution> = findings
-        .iter()
-        .map(|f| ScoreContribution {
-            rule_id: f.rule_id.clone(),
-            category: if f.rule_id.starts_with("KDX-STAT-") {
-                "static".to_string()
-            } else if f.rule_id.starts_with("KDX-NET-") {
-                "network".to_string()
-            } else {
-                "dynamic".to_string()
-            },
-            severity: f.severity,
-            weight: f.severity.weight(),
-            mitre_technique: f.mitre_technique.clone(),
-        })
-        .collect();
+    let capabilities = classify_capabilities(&findings);
     let mut report = AnalysisReport {
         case_id,
         sample_sha256,
@@ -1271,6 +1345,7 @@ fn finalize_analysis_report(
         kill_chain,
         score_breakdown,
         console_preview: Vec::new(),
+        capabilities,
     };
     report.tags = derive_behavioral_tags(
         &report.findings,
@@ -1278,6 +1353,81 @@ fn finalize_analysis_report(
         &report.quarantined_artifacts,
     );
     report
+}
+
+fn score_findings(findings: &[BehavioralFinding]) -> (u8, String, Vec<ScoreContribution>) {
+    let raw_score: u16 = findings.iter().map(|f| f.severity.weight() as u16).sum();
+    let risk_score = raw_score.min(100) as u8;
+    let verdict = verdict_for_score(risk_score);
+    let score_breakdown: Vec<ScoreContribution> = findings
+        .iter()
+        .map(|f| ScoreContribution {
+            rule_id: f.rule_id.clone(),
+            category: if f.rule_id.starts_with("KDX-STAT-") {
+                "static".to_string()
+            } else if f.rule_id.starts_with("KDX-NET-") {
+                "network".to_string()
+            } else {
+                "dynamic".to_string()
+            },
+            severity: f.severity,
+            weight: f.severity.weight(),
+            mitre_technique: f.mitre_technique.clone(),
+        })
+        .collect();
+    (risk_score, verdict, score_breakdown)
+}
+
+fn classify_capabilities(findings: &[BehavioralFinding]) -> Vec<String> {
+    let mut caps = BTreeSet::new();
+    for f in findings {
+        match f.rule_id.as_str() {
+            "KDX-STAT-003" | "KDX-STAT-011" | "KDX-DYN-034" => {
+                caps.insert("Process Injection & Native API".to_string());
+            }
+            "KDX-STAT-001" | "KDX-STAT-002" | "KDX-STAT-005" | "KDX-STAT-007" | "KDX-STAT-008" => {
+                caps.insert("Packing & Obfuscation".to_string());
+            }
+            "KDX-STAT-006" | "KDX-DYN-015" | "KDX-DYN-016" | "KDX-DYN-017" | "KDX-DYN-025"
+            | "KDX-DYN-027" | "KDX-DYN-033" => {
+                caps.insert("Defense Evasion & Anti-Analysis".to_string());
+            }
+            "KDX-STAT-010" | "KDX-DYN-004" | "KDX-DYN-005" | "KDX-DYN-023" | "KDX-DYN-030" => {
+                caps.insert("Crypto & Impact / Ransomware".to_string());
+            }
+            "KDX-STAT-009" => {
+                caps.insert("Known Malware Family Signature".to_string());
+            }
+            "KDX-DYN-037" => {
+                caps.insert("Kernel Driver / BYOVD".to_string());
+            }
+            "KDX-DYN-038" => {
+                caps.insert("UAC Bypass & Privilege Escalation".to_string());
+            }
+            "KDX-DYN-039" => {
+                caps.insert("Input / Clipboard Capture".to_string());
+            }
+            _ => {}
+        }
+        let code = f.mitre_technique.split_whitespace().next().unwrap_or("");
+        if code.starts_with("T1547")
+            || code.starts_with("T1546")
+            || code.starts_with("T1543")
+            || code.starts_with("T1053")
+        {
+            caps.insert("System Persistence".to_string());
+        } else if code.starts_with("T1071")
+            || code.starts_with("T1048")
+            || code.starts_with("T1568")
+        {
+            caps.insert("C2 & Network Communication".to_string());
+        } else if code.starts_with("T1003") {
+            caps.insert("Credential Harvesting".to_string());
+        } else if code.starts_with("T1033") || code.starts_with("T1087") {
+            caps.insert("Host & Domain Discovery".to_string());
+        }
+    }
+    caps.into_iter().collect()
 }
 
 /// Map a MITRE ATT&CK technique identifier (e.g. `T1059.001 (PowerShell)`) to a canonical Kill-Chain tactic.
@@ -1295,11 +1445,15 @@ pub fn classify_mitre_tactic(technique: &str) -> &'static str {
         || code.starts_with("T1053")
     {
         "Persistence"
+    } else if code.starts_with("T1548") || code.starts_with("T1068") {
+        "Privilege Escalation"
     } else if code.starts_with("T1027")
         || code.starts_with("T1562")
         || code.starts_with("T1070")
         || code.starts_with("T1564")
         || code.starts_with("T1497")
+        || code.starts_with("T1055")
+        || code.starts_with("T1553")
     {
         "Defense Evasion"
     } else if code.starts_with("T1003") {
@@ -1308,10 +1462,13 @@ pub fn classify_mitre_tactic(technique: &str) -> &'static str {
         "Discovery"
     } else if code.starts_with("T1021") {
         "Lateral Movement"
+    } else if code.starts_with("T1115") || code.starts_with("T1056") {
+        "Collection"
     } else if code.starts_with("T1071")
         || code.starts_with("T1105")
         || code.starts_with("T1197")
         || code.starts_with("T1568")
+        || code.starts_with("T1572")
     {
         "Command and Control"
     } else if code.starts_with("T1048") {
@@ -1476,10 +1633,12 @@ fn build_kill_chain(findings: &[BehavioralFinding]) -> Vec<KillChainStage> {
     const TACTIC_ORDER: &[&str] = &[
         "Execution",
         "Persistence",
+        "Privilege Escalation",
         "Defense Evasion",
         "Credential Access",
         "Discovery",
         "Lateral Movement",
+        "Collection",
         "Command and Control",
         "Exfiltration",
         "Impact",
@@ -1589,8 +1748,21 @@ fn derive_behavioral_tags(
             "KDX-STAT-006" => {
                 tags.insert("evasion".to_string());
             }
-            "KDX-STAT-003" => {
+            "KDX-STAT-003" | "KDX-STAT-011" => {
                 tags.insert("injection-api".to_string());
+            }
+            "KDX-DYN-037" => {
+                tags.insert("byovd-driver".to_string());
+            }
+            "KDX-DYN-038" => {
+                tags.insert("uac-bypass".to_string());
+            }
+            "KDX-DYN-039" => {
+                tags.insert("collection".to_string());
+            }
+            "KDX-DYN-040" => {
+                tags.insert("evasion".to_string());
+                tags.insert("c2-network".to_string());
             }
             _ => {}
         }
@@ -2323,5 +2495,59 @@ mod tests {
         assert!(re.findings.iter().any(|f| f.rule_id == "KDX-STAT-010"));
         assert!(re.findings.iter().any(|f| f.rule_id == "KDX-NET-005"));
         assert_eq!(re.iocs.ja3_hashes, rep.iocs.ja3_hashes);
+    }
+
+    #[test]
+    fn triage_sample_keeps_clean_pe_zero_and_detects_injection_and_ep_anomaly() {
+        let mut clean_pe = vec![0u8; 0x400];
+        clean_pe[0..2].copy_from_slice(b"MZ");
+        clean_pe[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        clean_pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        clean_pe[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
+        clean_pe[0x86..0x88].copy_from_slice(&1u16.to_le_bytes());
+        clean_pe[0x94..0x96].copy_from_slice(&0xf0u16.to_le_bytes());
+        clean_pe[0x98..0x9a].copy_from_slice(&0x020bu16.to_le_bytes());
+        clean_pe[0x98 + 16..0x98 + 20].copy_from_slice(&0x1010u32.to_le_bytes());
+        clean_pe[0x98 + 70..0x98 + 72].copy_from_slice(&0x4140u16.to_le_bytes());
+        let sec_off = 0x98 + 0xf0;
+        clean_pe[sec_off..sec_off + 5].copy_from_slice(b".text");
+        clean_pe[sec_off + 8..sec_off + 12].copy_from_slice(&0x200u32.to_le_bytes());
+        clean_pe[sec_off + 12..sec_off + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+        clean_pe[sec_off + 36..sec_off + 40].copy_from_slice(&0x6000_0020u32.to_le_bytes());
+
+        let clean_triage = triage_sample("clean.exe", &clean_pe);
+        assert_eq!(clean_triage.risk_score, 0);
+        assert!(clean_triage.findings.is_empty());
+        assert!(clean_triage.capabilities.is_empty());
+        assert!(clean_triage.pe.mitigations.aslr);
+        assert!(clean_triage.pe.mitigations.dep_nx);
+        assert!(!clean_triage.pe.ep_outside_code_section);
+
+        // Injection triplet + EP outside executable code triggers KDX-STAT-011 & capabilities.
+        let mut inj_pe = clean_pe;
+        inj_pe[0x98 + 16..0x98 + 20].copy_from_slice(&0x5000u32.to_le_bytes());
+        inj_pe.extend_from_slice(b" VirtualAllocEx WriteProcessMemory CreateRemoteThread ");
+        let inj_triage = triage_sample("injector.exe", &inj_pe);
+        assert!(inj_triage.pe.ep_outside_code_section);
+        assert!(
+            inj_triage
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "KDX-STAT-011")
+        );
+        assert!(
+            inj_triage
+                .capabilities
+                .contains(&"Process Injection & Native API".to_string())
+        );
+        assert_eq!(
+            classify_mitre_tactic("T1548.002 (UAC Bypass)"),
+            "Privilege Escalation"
+        );
+        assert_eq!(classify_mitre_tactic("T1115 (Clipboard)"), "Collection");
+        assert_eq!(
+            classify_mitre_tactic("T1055 (Process Injection)"),
+            "Defense Evasion"
+        );
     }
 }

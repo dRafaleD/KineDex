@@ -648,6 +648,7 @@ mod tests {
             kill_chain: Vec::new(),
             score_breakdown: Vec::new(),
             console_preview: vec!["[stdout] beacon ok".to_string()],
+            capabilities: Vec::new(),
         };
         let events = vec![TelemetryEvent::new_now(
             EventKind::ProcessStart,

@@ -55,6 +55,17 @@ impl PeVersionInfo {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeSecurityMitigations {
+    pub aslr: bool,
+    pub high_entropy_va: bool,
+    pub dep_nx: bool,
+    pub cfg: bool,
+    pub no_seh: bool,
+    pub raw_dll_characteristics: u16,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PeMetadata {
@@ -97,6 +108,14 @@ pub struct PeMetadata {
     pub version_info: Option<PeVersionInfo>,
     #[serde(default)]
     pub is_dotnet: bool,
+    #[serde(default)]
+    pub mitigations: PeSecurityMitigations,
+    #[serde(default)]
+    pub ep_section: Option<String>,
+    #[serde(default)]
+    pub ep_outside_code_section: bool,
+    #[serde(default)]
+    pub rwx_sections: Vec<String>,
 }
 
 /// Compute Shannon entropy (`0.0..=8.0`) of an arbitrary byte slice safely.
@@ -162,6 +181,10 @@ pub fn inspect_pe_bytes(bytes: &[u8]) -> PeMetadata {
         timestomp_hint: None,
         version_info: None,
         is_dotnet: false,
+        mitigations: PeSecurityMitigations::default(),
+        ep_section: None,
+        ep_outside_code_section: false,
+        rwx_sections: Vec::new(),
     };
 
     if bytes.len() < 64 || &bytes[0..2] != b"MZ" {
@@ -196,10 +219,26 @@ pub fn inspect_pe_bytes(bytes: &[u8]) -> PeMetadata {
     let opt_off = coff_off + 20;
     let opt_magic = read_u16_le(bytes, opt_off);
     let is_pe32_plus = opt_magic == Some(0x20b);
-    let subsystem_offset = match opt_magic {
-        Some(0x10b) | Some(0x20b) => Some(opt_off + 68),
-        _ => None,
+    let is_valid_opt = matches!(opt_magic, Some(0x10b) | Some(0x20b));
+    let entry_point_rva = if is_valid_opt && opt_size >= 20 {
+        read_u32_le(bytes, opt_off + 16).unwrap_or(0)
+    } else {
+        0
     };
+    let raw_dll_characteristics = if is_valid_opt && opt_size >= 72 {
+        read_u16_le(bytes, opt_off + 70).unwrap_or(0)
+    } else {
+        0
+    };
+    let mitigations = PeSecurityMitigations {
+        aslr: (raw_dll_characteristics & 0x0040) != 0,
+        high_entropy_va: (raw_dll_characteristics & 0x0020) != 0,
+        dep_nx: (raw_dll_characteristics & 0x0100) != 0,
+        cfg: (raw_dll_characteristics & 0x4000) != 0,
+        no_seh: (raw_dll_characteristics & 0x0400) != 0,
+        raw_dll_characteristics,
+    };
+    let subsystem_offset = is_valid_opt.then_some(opt_off + 68);
     let subsystem_code = subsystem_offset
         .and_then(|off| read_u16_le(bytes, off))
         .unwrap_or(0);
@@ -401,6 +440,24 @@ pub fn inspect_pe_bytes(bytes: &[u8]) -> PeMetadata {
         false
     };
 
+    let (ep_section, ep_outside_code_section) = if entry_point_rva == 0 || sections.is_empty() {
+        (None, false)
+    } else if let Some((_, sec)) = spans.iter().zip(sections.iter()).find(|(span, sec)| {
+        let span_size = sec.virtual_size.max(sec.raw_size);
+        span_size > 0
+            && entry_point_rva >= span.virtual_address
+            && entry_point_rva < span.virtual_address.saturating_add(span_size)
+    }) {
+        (Some(sec.name.clone()), !sec.executable)
+    } else {
+        (None, true)
+    };
+    let rwx_sections: Vec<String> = sections
+        .iter()
+        .filter(|s| s.executable && s.writable)
+        .map(|s| s.name.clone())
+        .collect();
+
     PeMetadata {
         is_pe: true,
         arch,
@@ -425,6 +482,10 @@ pub fn inspect_pe_bytes(bytes: &[u8]) -> PeMetadata {
         timestomp_hint,
         version_info,
         is_dotnet,
+        mitigations,
+        ep_section,
+        ep_outside_code_section,
+        rwx_sections,
     }
 }
 
@@ -1010,5 +1071,51 @@ mod tests {
 
         let meta = inspect_pe_bytes(&pe);
         assert!(!meta.has_authenticode);
+    }
+
+    #[test]
+    fn extracts_security_mitigations_rwx_and_entry_point_anomaly() {
+        let mut pe = vec![0u8; 0x600];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
+        pe[0x86..0x88].copy_from_slice(&2u16.to_le_bytes()); // 2 sections
+        pe[0x94..0x96].copy_from_slice(&0xf0u16.to_le_bytes());
+        pe[0x98..0x9a].copy_from_slice(&0x020bu16.to_le_bytes());
+        // EP inside .text (0x1000..0x1200), ASLR|DEP|CFG enabled (0x4140).
+        pe[0x98 + 16..0x98 + 20].copy_from_slice(&0x1050u32.to_le_bytes());
+        pe[0x98 + 70..0x98 + 72].copy_from_slice(&0x4140u16.to_le_bytes());
+
+        let sec_off = 0x98 + 0xf0;
+        pe[sec_off..sec_off + 5].copy_from_slice(b".text");
+        pe[sec_off + 8..sec_off + 12].copy_from_slice(&0x200u32.to_le_bytes());
+        pe[sec_off + 12..sec_off + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+        pe[sec_off + 36..sec_off + 40].copy_from_slice(&0x6000_0020u32.to_le_bytes());
+
+        let data_off = sec_off + 40;
+        pe[data_off..data_off + 5].copy_from_slice(b".data");
+        pe[data_off + 8..data_off + 12].copy_from_slice(&0x200u32.to_le_bytes());
+        pe[data_off + 12..data_off + 16].copy_from_slice(&0x2000u32.to_le_bytes());
+        pe[data_off + 36..data_off + 40].copy_from_slice(&0xc000_0040u32.to_le_bytes());
+
+        let clean_meta = inspect_pe_bytes(&pe);
+        assert!(clean_meta.mitigations.aslr);
+        assert!(clean_meta.mitigations.dep_nx);
+        assert!(clean_meta.mitigations.cfg);
+        assert_eq!(clean_meta.ep_section.as_deref(), Some(".text"));
+        assert!(!clean_meta.ep_outside_code_section);
+        assert!(clean_meta.rwx_sections.is_empty());
+
+        // Move EP into non-executable .data and mark .text as RWX with mitigations stripped.
+        pe[0x98 + 16..0x98 + 20].copy_from_slice(&0x2040u32.to_le_bytes());
+        pe[0x98 + 70..0x98 + 72].copy_from_slice(&0u16.to_le_bytes());
+        pe[sec_off + 36..sec_off + 40].copy_from_slice(&0xe000_0020u32.to_le_bytes());
+        let susp_meta = inspect_pe_bytes(&pe);
+        assert!(!susp_meta.mitigations.aslr);
+        assert!(!susp_meta.mitigations.dep_nx);
+        assert_eq!(susp_meta.ep_section.as_deref(), Some(".data"));
+        assert!(susp_meta.ep_outside_code_section);
+        assert_eq!(susp_meta.rwx_sections, vec![".text".to_string()]);
     }
 }

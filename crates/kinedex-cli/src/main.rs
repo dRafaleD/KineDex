@@ -1,10 +1,12 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use kinedex_analyzer::{
-    AnalysisReport, Severity, render_all_soc_artifacts, render_attack_navigator_layer,
-    render_defanged_iocs, render_iocs_json, render_markdown_summary, render_misp_event,
-    render_sigma_rule, render_stix_bundle, render_yara_rule,
+    AnalysisReport, Severity, StaticTriageSummary, render_all_soc_artifacts,
+    render_attack_navigator_layer, render_defanged_iocs, render_iocs_json, render_markdown_summary,
+    render_misp_event, render_sarif_report, render_sigma_rule, render_stix_bundle,
+    render_yara_rule,
     rules::{RuleDefinition, load_rules},
+    triage_sample,
 };
 use kinedex_ecosystem::{VespDexCaptureV1, discover_ecosystem_tools, validate_vespdex_capture};
 use kinedex_network::NetworkMode;
@@ -131,6 +133,12 @@ enum Commands {
         #[arg(long = "arg")]
         args: Vec<String>,
     },
+    /// Host-safe instant static PE, mitigations, capability & signature triage (zero VM execution)
+    Triage {
+        sample: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
     /// Probe hypervisors, sibling Dex ecosystem tools, and optional live VM prerequisites
     Doctor {
         #[arg(long, value_enum)]
@@ -220,6 +228,7 @@ enum ExportFormat {
     Navigator,
     Misp,
     Iocs,
+    Sarif,
     All,
 }
 
@@ -405,6 +414,18 @@ async fn main() -> Result<()> {
                 );
             }
         }
+        Commands::Triage { sample, json } => {
+            let summary = run_triage_file(&sample)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&summary)
+                        .context("failed to serialize static triage JSON")?
+                );
+            } else {
+                print_triage_summary(&summary);
+            }
+        }
         Commands::Doctor {
             backend,
             vm,
@@ -463,6 +484,7 @@ async fn main() -> Result<()> {
                     }
                     ExportFormat::Misp => ("misp-event.json", render_misp_event(&report)),
                     ExportFormat::Iocs => ("iocs.json", render_iocs_json(&report)),
+                    ExportFormat::Sarif => ("sarif-report.json", render_sarif_report(&report)),
                     ExportFormat::All => unreachable!(),
                 };
                 let out_path = out.unwrap_or_else(|| target_dir.join(default_name));
@@ -684,6 +706,75 @@ fn load_report_and_dir(path: &Path) -> Result<(AnalysisReport, PathBuf)> {
             .to_path_buf()
     };
     Ok((report, dir))
+}
+
+fn run_triage_file(sample: &Path) -> Result<StaticTriageSummary> {
+    let meta = std::fs::metadata(sample)
+        .with_context(|| format!("failed to inspect {}", sample.display()))?;
+    if meta.len() > 64 * 1024 * 1024 {
+        anyhow::bail!("sample exceeds 64 MiB static triage limit");
+    }
+    let bytes =
+        std::fs::read(sample).with_context(|| format!("failed to read {}", sample.display()))?;
+    let name = sample
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("sample.bin");
+    Ok(triage_sample(name, &bytes))
+}
+
+fn print_triage_summary(summary: &StaticTriageSummary) {
+    println!("=== KineDex Statik Triyaj (Host Güvenli / Salt-Okunur) ===");
+    println!("Sample       : {}", summary.sample_name);
+    println!("SHA-256      : {}", summary.sample_sha256);
+    println!("Size         : {} B", summary.sample_size_bytes);
+    println!(
+        "Static Risk  : {}/100 ({})",
+        summary.risk_score, summary.verdict
+    );
+    let pe = &summary.pe;
+    if pe.is_pe {
+        println!(
+            "PE Meta      : {} | {} | entropy={:.2} | ASLR={} DEP={} CFG={}",
+            pe.arch,
+            pe.subsystem,
+            pe.file_entropy,
+            pe.mitigations.aslr,
+            pe.mitigations.dep_nx,
+            pe.mitigations.cfg
+        );
+        if let Some(ep) = &pe.ep_section {
+            println!(
+                "Entry Point  : section={} (outside_code={})",
+                ep, pe.ep_outside_code_section
+            );
+        } else if pe.ep_outside_code_section {
+            println!("Entry Point  : UNMAPPED / outside executable section");
+        }
+        if !pe.rwx_sections.is_empty() {
+            println!("RWX Sections : {}", pe.rwx_sections.join(", "));
+        }
+        if let Some(imph) = &pe.import_hash {
+            println!("Import Hash  : {imph}");
+        }
+    } else {
+        println!("Format       : non-pe (entropy={:.2})", pe.file_entropy);
+    }
+    if !summary.capabilities.is_empty() {
+        println!("Capabilities : {}", summary.capabilities.join(", "));
+    }
+    if !summary.findings.is_empty() {
+        println!("\n=== Statik Bulgular ({}) ===", summary.findings.len());
+        for f in &summary.findings {
+            println!(
+                "- [{}] {} | {} | {}",
+                f.severity.label(),
+                f.rule_id,
+                f.mitre_technique,
+                f.title
+            );
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -1253,6 +1344,53 @@ mod tests {
         let written = export_all_soc_artifacts(&rep, &dir).expect("export all");
         assert_eq!(written.len(), 9);
         assert!(written.iter().all(|p| p.is_file()));
+        assert!(dir.join("sarif-report.json").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_triage_file_analyzes_pe_and_rejects_zero_false_positives() {
+        let dir =
+            std::env::temp_dir().join(format!("kinedex-cli-triage-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut pe = vec![0u8; 0x400];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
+        pe[0x86..0x88].copy_from_slice(&1u16.to_le_bytes());
+        pe[0x94..0x96].copy_from_slice(&0xf0u16.to_le_bytes());
+        pe[0x98..0x9a].copy_from_slice(&0x020bu16.to_le_bytes());
+        pe[0x98 + 16..0x98 + 20].copy_from_slice(&0x1010u32.to_le_bytes());
+        pe[0x98 + 70..0x98 + 72].copy_from_slice(&0x4140u16.to_le_bytes());
+        let sec_off = 0x98 + 0xf0;
+        pe[sec_off..sec_off + 5].copy_from_slice(b".text");
+        pe[sec_off + 8..sec_off + 12].copy_from_slice(&0x200u32.to_le_bytes());
+        pe[sec_off + 12..sec_off + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+        pe[sec_off + 36..sec_off + 40].copy_from_slice(&0x6000_0020u32.to_le_bytes());
+
+        let clean_path = dir.join("clean.exe");
+        std::fs::write(&clean_path, &pe).unwrap();
+        let clean = run_triage_file(&clean_path).expect("triage clean");
+        assert_eq!(clean.risk_score, 0);
+        assert!(clean.pe.mitigations.aslr);
+        assert!(clean.capabilities.is_empty());
+
+        let mut evil = pe;
+        evil[0x98 + 16..0x98 + 20].copy_from_slice(&0x4000u32.to_le_bytes());
+        evil.extend_from_slice(b" VirtualAllocEx WriteProcessMemory CreateRemoteThread ");
+        let evil_path = dir.join("evil.exe");
+        std::fs::write(&evil_path, &evil).unwrap();
+        let triaged = run_triage_file(&evil_path).expect("triage evil");
+        assert!(triaged.risk_score > 0);
+        assert!(triaged.pe.ep_outside_code_section);
+        assert!(
+            triaged
+                .capabilities
+                .contains(&"Process Injection & Native API".to_string())
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

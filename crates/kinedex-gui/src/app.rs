@@ -346,8 +346,8 @@ impl KineDexApp {
             "{}: {}",
             t(
                 self.lang,
-                "Tüm SOC paketi (8 dosya) kaydedildi",
-                "Saved full SOC bundle (8 files)"
+                "Tüm SOC paketi (9 dosya) kaydedildi",
+                "Saved full SOC bundle (9 files)"
             ),
             run_dir.display()
         ));

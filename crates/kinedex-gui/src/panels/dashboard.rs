@@ -3,7 +3,8 @@ use crate::i18n::{t, verdict_label};
 use crate::widgets::{card_frame, draw_threat_gauge, pill_badge};
 use eframe::egui;
 use kinedex_analyzer::{
-    render_attack_navigator_layer, render_defanged_iocs, render_iocs_json, render_stix_bundle,
+    render_attack_navigator_layer, render_defanged_iocs, render_iocs_json, render_sarif_report,
+    render_stix_bundle,
 };
 use std::collections::BTreeSet;
 
@@ -173,6 +174,25 @@ pub fn render(app: &mut KineDexApp, ui: &mut egui::Ui) {
                         }
                     }
                 }
+                if ui.button("SARIF 2.1").clicked() {
+                    let run_dir = outcome.html_report_path.parent().map_or_else(
+                        || app.output_dir.join(&outcome.case_id),
+                        std::path::Path::to_path_buf,
+                    );
+                    let sarif_path = run_dir.join("sarif-report.json");
+                    match std::fs::write(&sarif_path, render_sarif_report(&outcome.report)) {
+                        Ok(()) => {
+                            app.status_toast = Some(format!(
+                                "{}: {}",
+                                t(lang, "SARIF 2.1 kaydedildi", "Saved SARIF 2.1"),
+                                sarif_path.display()
+                            ));
+                        }
+                        Err(err) => {
+                            app.last_error = Some(err.to_string());
+                        }
+                    }
+                }
                 if ui.button(t(lang, "Klasör Aç", "Open Folder")).clicked() {
                     if let Some(dir) = outcome.html_report_path.parent() {
                         open_with_os(dir);
@@ -196,6 +216,23 @@ pub fn render(app: &mut KineDexApp, ui: &mut egui::Ui) {
             ui.horizontal_wrapped(|ui| {
                 for tag in &outcome.report.tags {
                     pill_badge(ui, tag, pal.warn, pal.line_hot, pal.active);
+                }
+            });
+        });
+    }
+
+    if !outcome.report.capabilities.is_empty() {
+        ui.add_space(10.0);
+        card_frame(pal).show(ui, |ui| {
+            ui.strong(t(
+                lang,
+                "Tespit Edilen Kapasite Matrisi",
+                "Detected Capability Matrix",
+            ));
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                for cap in &outcome.report.capabilities {
+                    pill_badge(ui, cap, pal.info, pal.line_hot, pal.active);
                 }
             });
         });

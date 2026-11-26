@@ -5,7 +5,8 @@ use eframe::egui;
 use kinedex_analyzer::{
     Severity, classify_mitre_tactic, defang_indicator, format_pe_timestamp,
     render_attack_navigator_layer, render_defanged_iocs, render_iocs_json, render_markdown_summary,
-    render_misp_event, render_sigma_rule, render_stix_bundle, render_yara_rule,
+    render_misp_event, render_sarif_report, render_sigma_rule, render_stix_bundle,
+    render_yara_rule,
 };
 use std::collections::BTreeMap;
 
@@ -395,10 +396,30 @@ pub fn render_iocs(app: &mut KineDexApp, ui: &mut egui::Ui) {
                 }
             }
             if ui
+                .button(t(lang, "SARIF 2.1 Kaydet", "Save SARIF 2.1"))
+                .clicked()
+                && let Some(path) = rfd::FileDialog::new()
+                    .set_file_name("sarif-report.json")
+                    .save_file()
+            {
+                match std::fs::write(&path, render_sarif_report(&report)) {
+                    Ok(()) => {
+                        app.status_toast = Some(format!(
+                            "{}: {}",
+                            t(lang, "SARIF 2.1 kaydedildi", "SARIF 2.1 saved"),
+                            path.display()
+                        ));
+                    }
+                    Err(err) => {
+                        app.last_error = Some(format!("SARIF error: {err}"));
+                    }
+                }
+            }
+            if ui
                 .button(t(
                     lang,
-                    "Tüm SOC Paketini Kaydet (8 Dosya)",
-                    "Export All SOC Formats (8 Files)",
+                    "Tüm SOC Paketini Kaydet (9 Dosya)",
+                    "Export All SOC Formats (9 Files)",
                 ))
                 .clicked()
             {
@@ -572,6 +593,34 @@ pub fn render_pe_and_strings(app: &mut KineDexApp, ui: &mut egui::Ui) {
                 }
                 if pe.is_dotnet {
                     ui.monospace("Runtime   : .NET CLR Managed Assembly");
+                }
+                ui.monospace(format!(
+                    "Mitigate  : ASLR={} | DEP/NX={} | CFG={}",
+                    if pe.mitigations.aslr { "ON" } else { "OFF" },
+                    if pe.mitigations.dep_nx { "ON" } else { "OFF" },
+                    if pe.mitigations.cfg { "ON" } else { "OFF" },
+                ));
+                if let Some(ep) = &pe.ep_section {
+                    ui.monospace(format!(
+                        "EntryPt   : {ep} (outside_code={})",
+                        pe.ep_outside_code_section
+                    ));
+                }
+                if !pe.rwx_sections.is_empty() {
+                    ui.colored_label(
+                        pal.warn,
+                        format!("RWX Sec   : {}", pe.rwx_sections.join(", ")),
+                    );
+                }
+                if pe.ep_outside_code_section {
+                    ui.colored_label(
+                        pal.warn,
+                        t(
+                            lang,
+                            "Uyarı: Entry Point çalıştırılabilir kod bölümü dışında yer alıyor.",
+                            "Warning: Entry Point is outside any executable section.",
+                        ),
+                    );
                 }
             }
             if pe.high_entropy_packed_hint {

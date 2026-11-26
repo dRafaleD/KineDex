@@ -2,6 +2,15 @@
 
 Tüm önemli KineDex değişiklikleri bu dosyada belgelenir.
 
+## [1.4.0] - 2026-11-26
+### Added
+- **PE Delay-Load IAT (`[13]`), Temiz YARA Üreteci & HTML Filtreleri (`kinedex-analyzer`):** Data Directory `[13]` gecikmeli içe aktarma tablosu ayrıştırıcısı (`delay_imports`, modern RVA ve legacy `image_base` VA geri düşüşü ile `KDX-STAT-003`/`006`/`011` entegrasyonu), diskte boş ham boyutlu çalıştırılabilir section kontrolü (`KDX-STAT-007`), `pdb_path` dosya adı ve gecikmeli DLL'leri temizleyip sentetik tanı metinlerini süzen `render_yara_rule`, `tags`/`kill_chain` alanları eklenmiş `StaticTriageSummary` (`T1555`, `T1572`, `T1218.007`, `T1547.002` eşlemeleriyle), `iocs.json` içinde `capabilities` alanı ve `report.html` zaman çizelgesinde etkileşimli şiddet (`#kdx-sev-filters`) & köken (`#kdx-origin-filters`) filtreleri
+- **46 MITRE ATT&CK Kuralı & Windows LSA (`REG_MULTI_SZ`) İzleme (`rules/default_rules.json`, `kinedex-guest-agent`):** `KDX-DYN-041` (`T1555` Tarayıcı/Kimlik kasası veri erişimi), `KDX-DYN-042` (`T1572` `chisel`/`ligolo`/`cloudflared`/`ngrok`/`frpc`/`plink` protokol tünelleme), `KDX-DYN-043` (`T1218.007` `msiexec`/`InstallUtil`/`RegAsm` LOLBin yürütme) ve `KDX-DYN-044` (`T1547.002` LSA Authentication/Security Package kalıcılığı); `win_monitor.rs` içinde UTF-16LE `REG_MULTI_SZ` çözümü (`decode_registry_value_bytes`) ve `HKLM\SYSTEM\CurrentControlSet\Control\Lsa` (`authentication`/`notification`/`security packages`) izleme
+- **Dizin & CI SARIF Triyaj + Anlık GUI Ön-Triyaj & Kapasite Diff'i (`kinedex-cli`, `kinedex-gui`):** `kinedex triage <dosya|dizin> --min-risk <N> --sarif <dosya> [--json]` ile toplu dizin taraması, eşik filtreleme ve birleşik OASIS SARIF v2.1.0 üretimi; GUI **Intake** sekmesinde anlık statik ön-triyaj kartı, **PE & Stringler** altında `Delay-Load IAT` tablosu ve **Run Diff** / `kinedex diff` üzerinde `New Capabilities in B` karşılaştırması
+
+### Changed
+- GUI `dashboard.rs` (`save_dashboard_artifact`) ve `analysis.rs` (`save_ioc_artifact_dialog`) içindeki dosya kaydetme akışları ortak yardımcılarda birleştirildi; `app.rs` içindeki `set_sample` tek `triage_sample` geçişiyle birleştirildi
+
 ## [1.3.0] - 2026-11-26
 ### Added
 - **PE Güvenlik Mitigasyonları, EP/RWX Anomalisi (`KDX-STAT-011`), Kapasite Matrisi & Host-Güvenli Statik Triyaj (`kinedex-analyzer`, `kinedex-cli`):** `PeSecurityMitigations` (`ASLR`, `DEP/NX`, `CFG`, `HighEntropyVA`, `NoSEH`), `AddressOfEntryPoint` kod bölümü kontrolü (`ep_section`, `ep_outside_code_section`) ve `rwx_sections` taraması; süreç enjeksiyonu üçlüsü / EP anomalisi (`KDX-STAT-011` — `T1055`), deterministik `capabilities` matrisi, VM başlatmadan salt-okunur `triage_sample` motoru ve CLI `kinedex triage <sample> [--json]` alt komutu

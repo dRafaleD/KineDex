@@ -5,7 +5,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/Rust-2024_Edition-000000?style=flat-square&logo=rust&logoColor=white" alt="Rust 2024">
   <img src="https://img.shields.io/badge/Platform-Windows_x64-0078D6?style=flat-square&logo=windows&logoColor=white" alt="Windows x64">
-  <img src="https://img.shields.io/badge/Version-1.3.0-28ff73?style=flat-square" alt="Version 1.3.0">
+  <img src="https://img.shields.io/badge/Version-1.4.0-28ff73?style=flat-square" alt="Version 1.4.0">
   <img src="https://img.shields.io/badge/License-ISC-blue?style=flat-square" alt="License: ISC">
 </p>
 
@@ -27,22 +27,25 @@
 crates/
 ├── kinedex-protocol     # Host <-> Guest IPC çerçeveleri, olay şemaları, BMP kare, DroppedArtifact ve ConsoleOutput aktarımı
 ├── kinedex-ecosystem    # VespDex v1 Capture doğrulama ve Dex Ekosistemi (`AsphDex` / `Banshee`) köprüsü
-├── kinedex-analyzer     # Modüler saf Rust (`pe.rs`, `report_html.rs`, `export.rs`, `rules.rs`) analizör, ASLR/DEP/CFG & EP kontrolü (`KDX-STAT-011`), 42 MITRE kuralı, yetenek matrisi, 9 SOC/SARIF formatı, HTML rapor
+├── kinedex-analyzer     # Modüler saf Rust (`pe.rs`, `report_html.rs`, `export.rs`, `rules.rs`) analizör, Delay-Load IAT `[13]`, ASLR/DEP/CFG & EP (`KDX-STAT-011`), 46 MITRE kuralı, temiz YARA/SARIF/SOC ihracı, filtreli HTML rapor
 ├── kinedex-vm           # VmBackend trait'i (Hyper-V, QEMU QMP, VirtualBox, DryRun), SandboxPreset profilleri ve VM ön-kontrol
 ├── kinedex-network      # İzole ağ politikası, PCAP, TLS JA3 (RFC 1321 MD5 `ja3_hash` + SNI), HTTP POST body, DNS A/AAAA/TXT sinkhole
 ├── kinedex-orchestrator # Analiz yaşam döngüsü, temiz run dir, non-blocking suite korelasyonu, SHA-256 karantina (`manifest.json`), `console-output.log` & iptal
-├── kinedex-guest-agent  # Windows VM içinde ETW, Win32 Job, piped stdout/stderr akışı, betik/DLL yürütücü, Services/AppInit/UAC/BYOVD (`.sys`) izleme, ekran & artifact ajanı
-├── kinedex-cli          # Tehdit avı ve otomasyon CLI (`triage`, `analyze`, `batch`, `search`, `diff`, `export --format sarif|all`, `rules`, `doctor --json`)
-└── kinedex-gui          # Native DX12 masaüstü kontrol paneli (`eframe` + `wgpu`, TR/EN, 4 tema, mitigasyon/yetenek matrisi, SARIF 2.1, konsol günlüğü)
+├── kinedex-guest-agent  # Windows VM içinde ETW, Win32 Job, piped stdout/stderr akışı, betik/DLL yürütücü, LSA (`REG_MULTI_SZ`)/Services/AppInit/UAC/BYOVD izleme, ekran & artifact ajanı
+├── kinedex-cli          # Tehdit avı ve otomasyon CLI (`triage <dosya|dizin> --min-risk --sarif`, `analyze`, `batch`, `search`, `diff`, `export --format sarif|all`, `rules`, `doctor --json`)
+└── kinedex-gui          # Native DX12 masaüstü kontrol paneli (`eframe` + `wgpu`, TR/EN, 4 tema, Intake anlık triyaj, Delay-IAT & mitigasyon matrisi, SARIF 2.1, konsol günlüğü)
 ```
 
 ---
 
-## Öne Çıkan Özellikler (`v1.3.0`)
+## Öne Çıkan Özellikler (`v1.4.0`)
 
+- **PE Delay-Load IAT `[13]`, Temiz YARA Üreteci & HTML Şiddet/Köken Filtreleri (`kinedex-analyzer`):** Data Directory `[13]` gecikmeli yüklenen DLL ayrıştırıcısı (modern RVA ve eski VA geri düşüşü ile `delay_imports` → `KDX-STAT-003`/`006`/`011`), diskte boş ham boyutlu çalıştırılabilir bölüm kontrolü (`KDX-STAT-007`), sentetik tanı metinlerinden arındırılmış deterministik `render_yara_rule`, `tags`/`killChain` içeren genişletilmiş `StaticTriageSummary` ve `report.html` zaman çizelgesi için etkileşimli şiddet (`#kdx-sev-filters`) ile kaynak köken (`#kdx-origin-filters`) filtreleri.
+- **46 MITRE ATT&CK Kuralı & Windows LSA (`REG_MULTI_SZ`) Kalıcılık İzleme:** `KDX-DYN-041` (`T1555` Tarayıcı/Kimlik kasası), `KDX-DYN-042` (`T1572` `chisel`/`ligolo`/`cloudflared` ağ tüneli), `KDX-DYN-043` (`T1218.007` `msiexec`/`InstallUtil`/`RegAsm`) ve `KDX-DYN-044` (`T1547.002` LSA paketi kalıcılığı) kuralları + `kinedex-guest-agent` içinde çift-null UTF-16LE `REG_MULTI_SZ` çözümlemesi ve `HKLM\SYSTEM\CurrentControlSet\Control\Lsa` (`authentication`/`notification`/`security packages`) izleme.
+- **Dizin & CI SARIF Triyaj (`kinedex triage`) + Anlık GUI Ön-Triyaj & Kapasite Diff'i:** `kinedex triage <dosya|dizin> --min-risk <N> --sarif <dosya> [--json]` ile VM başlatmadan tüm klasörü tarayıp eşiği geçen hedefleri tek **OASIS SARIF v2.1.0** dosyasında toplama; GUI **Intake** sekmesinde dosya seçilir seçilmez beliren statik ön-triyaj kartı, **PE & Stringler** altında `Delay-Load IAT` tablosu ve **Run Diff** üzerinde `New Capabilities in B` farkı.
 - **Host-Güvenli Anlık Statik Triyaj (`kinedex triage` / `triage_sample`), PE Güvenlik Mitigasyonları & Enjeksiyon Tespiti (`KDX-STAT-011`):** VM başlatmadan milisaniyeler içinde salt-okunur `ASLR`/`DEP (NX)`/`CFG`/`NoSEH` (`PeSecurityMitigations`), Entry Point (`ep_section` / `ep_outside_code_section`) ve `RWX` section analizi; `VirtualAllocEx`+`WriteProcessMemory`+uzak/APC yürütme zinciri veya kod-dışı EP anomalisi (`KDX-STAT-011` — `T1055`) ve otomatik **Kapasite Matrisi** (`capabilities`).
 - **OASIS SARIF v2.1.0 İhracı & 9'lu SOC Paketi (`--format sarif|all`):** DevSecOps ve GitHub Code Scanning uyumlu `sarif-report.json` (`render_sarif_report`) hem `report.html` hızlı indirme çubuğunda hem CLI `--format sarif` / `--format all` (9 dosya) hem GUI Dashboard & IOC panellerinde kullanıma hazır.
-- **42 MITRE ATT&CK Kuralı & UAC / BYOVD Çekirdek Sürücüsü İzleme:** `KDX-DYN-037` (BYOVD / `sc create type= kernel` & `drivers\*.sys`), `KDX-DYN-038` (UAC Atlama — `fodhelper`/`eventvwr`/`ms-settings`), `KDX-DYN-039` (Pano/Tuş kaydedici), `KDX-DYN-040` (Kök sertifika / PortProxy) eklendi; `kinedex-guest-agent` içinde `.sys` sürücü SHA-256/karantina özeti ve `ms-settings`/`mscfile` UAC registry izleme kancaları eklendi.
+- **UAC / BYOVD Çekirdek Sürücüsü İzleme:** `KDX-DYN-037`..`040` kuralları ile `.sys` sürücü SHA-256/karantina özeti ve `ms-settings`/`mscfile` UAC registry izleme kancaları.
 
 - **Canlı Guest Konsol Çıktısı (`Stdout` / `Stderr`) Akışı (`kinedex-protocol`, `kinedex-guest-agent`, `kinedex-orchestrator`):** Çalıştırılan örneğin standart çıktı ve hata akışları UTF-8 güvenli `ConsoleOutput` çerçeveleriyle sınırlandırılmış biçimde (`4 KiB` parça / `64 KiB` çalışma başı) Host'a akıtılır; `console-output.log` olarak diske yazılır, `kinedex-report.json` (`consolePreview`), `report.html` ve GUI **Rapor & Ekosistem** kartında görüntülenir.
 - **Modüler Saf Rust Analizör (`pe.rs`, `report_html.rs`) & Sertleştirilmiş Güvenlik Kontrolleri (`#![forbid(unsafe_code)]`):** PE ikili ayrıştırıcı (`pe.rs`) ve self-contained HTML rapor motoru (`report_html.rs`) ayrı modüllere bölündü; Authenticode sertifika dizin okumasında taşma korumalı sınır doğrulaması (`cert_size >= 8` + `checked_add`), tekrar kullanılmayan tek kaynaklı `classify_mitre_tactic` eşlemesi ve temiz run klasörü (`prepare_clean_run_dir`) eklendi.
@@ -70,13 +73,14 @@ crates/
 # Tüm workspace testlerini, Clippy denetimini ve release derlemesini çalıştır
 cargo test --workspace; if ($LASTEXITCODE -eq 0) { cargo build --release --workspace }
 
-# Ortam, hypervisor ve 42 gömülü MITRE kuralını doğrula (opsiyonel canlı VM ön-kontrolü ile)
+# Ortam, hypervisor ve 46 gömülü MITRE kuralını doğrula (opsiyonel canlı VM ön-kontrolü ile)
 .\target\release\kinedex.exe doctor --json --backend dry-run
 .\target\release\kinedex.exe doctor --backend hyperv --vm kinedex-win11-sandbox --snapshot clean-base
 .\target\release\kinedex.exe rules --validate
 
-# VM başlatmadan anlık host-güvenli statik PE/mitigasyon/yetenek triyajı yap
+# VM başlatmadan anlık host-güvenli statik PE/mitigasyon/yetenek triyajı yap (dosya veya dizin + SARIF)
 .\target\release\kinedex.exe triage .\target\test-samples\trigger_dropper_c2_sim.exe --json
+.\target\release\kinedex.exe triage .\target\test-samples --min-risk 20 --sarif .\target\triage.sarif
 
 # Tek bir örneği profil + özel argümanlarla dry-run simülasyonunda analiz et (--suite ile Dex Suite korelasyonu dahil)
 .\target\release\kinedex.exe analyze .\Cargo.toml --profile standard --arg /silent --backend dry-run --suite --out .\runs
@@ -99,7 +103,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\setup-hyperv-sandbox.ps1 -Dry
 # Masaüstü GUI'yi başlat
 .\target\release\kinedex-gui.exe
 
-# Taşınabilir Windows x64 release arşivi üret (target/dist/KineDex-1.3.0-windows-x64.zip)
+# Taşınabilir Windows x64 release arşivi üret (target/dist/KineDex-1.4.0-windows-x64.zip)
 powershell -ExecutionPolicy Bypass -File .\scripts\package-windows.ps1
 ```
 

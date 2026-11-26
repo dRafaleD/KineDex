@@ -2,6 +2,14 @@
 
 Tüm önemli KineDex değişiklikleri bu dosyada belgelenir.
 
+## [1.0.0] - 2026-11-26
+### Added
+- **Sandbox Yaşam Döngüsü Olgunluğu (`kinedex-vm`):** `SandboxPreset` analiz profilleri (`QuickTriage` 15s, `Standard` 45s, `DeepAnalysis` 120s, `OfflineStatic` 10s), QEMU `-qmp` TCP yaşam döngüsü kapatma (`qmp_capabilities` -> `quit`) ve Hyper-V / QEMU / VirtualBox / DryRun için canlı `verify_vm_prerequisites` ön-kontrol motoru
+- **Genişletilmiş Windows Kalıcılık İzleme (`kinedex-guest-agent`):** 32-bit `WOW6432Node\...\Run` / `RunOnce`, `HKCU\Environment\UserInitMprLogonScript`, Active Setup `StubPath` ve IFEO `Debugger` registry izleme kancaları
+- **36 Kurallık MITRE Paketi (`rules/default_rules.json`):** `KDX-DYN-030..035` eklendi (servis/süreç sonlandırma `taskkill`/`net stop`, COM Hijacking, WOW6432/Active Setup/Logon Script, PowerShell Logging/AMSI tahrifatı, `mavinject` ve WMI EventConsumer kalıcılığı)
+- **Statik İmza Tarayıcısı (`KDX-STAT-009`) & Risk Skoru Dağılımı (`kinedex-analyzer`):** `#![forbid(unsafe_code)]` altında Cobalt Strike named pipe/`ReflectiveLoader`, Mimikatz (`gentilkiwi` + `sekurlsa::`/`lsadump::`), Meterpreter (`metsrv.dll` + `stdapi_`) ve fidye notu imzaları (`.pdb` ve temiz dosyalarda sıfır yanlış pozitif); `AnalysisReport.score_breakdown` (`ScoreContribution`) ile HTML, Markdown ve JSON'da puan şeffaflığı
+- **CLI Profilleri & GUI Ön-Kontrol İş Akışı (`kinedex-cli`, `kinedex-gui`):** `analyze` / `batch` üzerinde `--profile <quick|standard|deep|offline>`, `--qemu-disk`, `--qemu-qmp`; `doctor --backend ...`; kalıcı GUI QEMU Disk/QMP ayarları, tek tıkla Intake analiz profili pill'leri, canlı VM Ön-Kontrol düğmeleri ve Dashboard **Risk Skoru Dağılımı** kartı
+
 ## [0.9.0] - 2026-11-25
 ### Added
 - **Ağ Sinkhole Derinliği (`kinedex-network`):** DNS `A` yanında `AAAA` (IPv6) ve `TXT`/`HTTPS` (`NODATA` + `dns-qtype` telemetrisi) sorgu desteği; `HttpRequestInfo.body_preview` ile HTTP `POST` exfiltration gövde yakalama

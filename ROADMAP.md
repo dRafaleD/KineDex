@@ -61,3 +61,9 @@ KineDex, **Dex Ekosistemi** (AsphDex · KineDex · VespDex · Banshee) içinde d
 - [x] `kinedex-guest-agent`: `.ps1`, `.bat`/`.cmd`, `.vbs`/`.js`/`.jse`/`.wsf`, `.hta`, `.msi`, `.dll` ve `.exe` örnekleri için güvenli VM içi başlatıcı (`build_guest_sample_command`)
 - [x] `kinedex-analyzer`: `.NET CLR` (`Data Directory [14]`) + obfuscator & zararlı betik statik analizi (`KDX-STAT-008`), DNS tüneli / HTTP veri sızdırma sezgisi (`KDX-NET-004`), `@media print` rapor stili ve **`iocs.json`** SOAR/SIEM IOC beslemesi (`render_iocs_json`)
 - [x] CLI `--format iocs` + etiket/`killChainStages` içeren `batch-summary.json`; GUI Timeline köken (`[ETW]`/`[HOOK]`/`[AGENT]`/`[NET]`/`[SIM]`) filtresi, `.NET CLR` rozeti ve Dashboard/IOC JSON düğmeleri
+
+## v1.0.0 — Sandbox Olgu Olgunluğu, Statik İmza Tarayıcısı, 36 MITRE Kuralı & Risk Skoru Şeffaflığı (Tamamlandı)
+- [x] `kinedex-vm`: `SandboxPreset` analiz profilleri (`QuickTriage`, `Standard`, `DeepAnalysis`, `OfflineStatic`), QEMU QMP TCP yaşam döngüsü kapatma (`-qmp`, `qmp_capabilities` → `quit`) ve canlı VM/snapshot ön-kontrolü (`verify_vm_prerequisites`)
+- [x] `kinedex-guest-agent`: `WOW6432Node\...\Run` / `RunOnce`, `HKCU\Environment\UserInitMprLogonScript`, Active Setup `StubPath` ve IFEO `Debugger` alt anahtar kalıcılık izleme
+- [x] `kinedex-analyzer` & `rules`: **36 gömülü MITRE ATT&CK kuralı** (`KDX-DYN-030..035`), saf Rust statik imza tarayıcısı (`KDX-STAT-009` — Cobalt Strike / Mimikatz / Meterpreter / Fidye Notu, `.pdb`/temiz ikililerde sıfır yanlış pozitif) ve şeffaf **Risk Skoru Dağılımı** (`ScoreContribution` / `score_breakdown`)
+- [x] `kinedex-cli` & `kinedex-gui`: `--profile`, `doctor --backend`, QEMU Disk/QMP yapılandırması, tek tıkla Intake analiz profilleri, canlı VM Ön-Kontrol düğmeleri ve Dashboard / HTML / Markdown **Risk Skoru Dağılımı** görünümleri

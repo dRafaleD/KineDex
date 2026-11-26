@@ -24,17 +24,36 @@ New-NetIPAddress -IPAddress 192.168.56.1 -PrefixLength 24 -InterfaceAlias "vEthe
    ```
 5. Windows Defender/Real-time Protection'ı **yalnızca VM içinde** kapatıp VM temiz haldeyken Hyper-V üzerinden **`clean-base`** isimli bir Checkpoint (Snapshot) alın.
 
-## 3. Analiz Çalıştırma
+## 3. Otomatik Kurulum Betiği, Ön-Kontrol ve Analiz Çalıştırma
 
-Host üzerinden:
+Hyper-V anahtarını ve snapshot durumunu otomatik doğrulamak/kurmak için:
 ```powershell
-cargo run -p kinedex-cli -- analyze .\ornek.exe `
+powershell -ExecutionPolicy Bypass -File .\scripts\setup-hyperv-sandbox.ps1 -DryRun
+```
+
+Canlı VM & snapshot ön-kontrolü (`Hyper-V`, `QEMU` veya `VirtualBox`):
+```powershell
+.\target\release\kinedex.exe doctor --backend hyperv --vm kinedex-win11-sandbox --snapshot clean-base
+```
+
+Host üzerinden analiz (Hyper-V):
+```powershell
+.\target\release\kinedex.exe analyze .\ornek.exe `
   --backend hyperv `
+  --profile standard `
   --vm kinedex-win11-sandbox `
   --snapshot clean-base `
   --listen 192.168.56.1:9440 `
-  --timeout 60 `
   --vespdex
 ```
 
-Analiz bittiğinde veya zaman aşımına uğradığında KineDex VM'i zorla kapatır ve otomatik olarak `clean-base` snapshot'ına geri döner.
+## 4. QEMU (.qcow2 + QMP Yaşam Döngüsü) Seçeneği
+
+QEMU backend'i kullanırken `qemu-img snapshot -a clean-base <disk.qcow2>` ile temiz duruma döner ve opsiyonel `--qemu-qmp 127.0.0.1:4444` verildiğinde VM'i `-qmp tcp:127.0.0.1:4444,server,nowait` ile başlatıp analiz sonunda QMP `quit` komutuyla düzenli kapatır (`restrict=on` izole kullanıcı ağı aktif).
+
+```powershell
+.\target\release\kinedex.exe doctor --backend qemu --qemu-disk C:\vms\win11-sandbox.qcow2 --qemu-qmp 127.0.0.1:4444
+.\target\release\kinedex.exe analyze .\ornek.exe --backend qemu --profile quick --qemu-disk C:\vms\win11-sandbox.qcow2 --qemu-qmp 127.0.0.1:4444
+```
+
+Analiz bittiğinde veya zaman aşımına uğradığında KineDex VM'i kapatır ve otomatik olarak `clean-base` snapshot'ına geri döner.

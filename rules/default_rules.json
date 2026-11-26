@@ -625,5 +625,82 @@
         "any": []
       }
     ]
+  },
+  {
+    "id": "KDX-DYN-041",
+    "title": "Tarayıcı / Kimlik Kasası Veri Erişimi",
+    "mitreTechnique": "T1555 (Credentials from Password Stores)",
+    "severity": "high",
+    "eventKinds": ["process-start", "file-write"],
+    "matchGroups": [
+      {
+        "all": [],
+        "any": [
+          "\\login data",
+          "logins.json",
+          "\\web data",
+          "vaultcmd",
+          "cryptunprotectdata",
+          "\\electrum\\wallets"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "KDX-DYN-042",
+    "title": "Ağ Tüneli / Ters Proxy (Protocol Tunneling) Girişimi",
+    "mitreTechnique": "T1572 (Protocol Tunneling)",
+    "severity": "high",
+    "eventKinds": ["process-start"],
+    "matchGroups": [
+      {
+        "all": ["chisel"],
+        "any": ["client", "server", "socks"]
+      },
+      {
+        "all": [],
+        "any": [
+          "cloudflared tunnel",
+          "ngrok ",
+          "ligolo",
+          "frpc ",
+          "plink.exe -r"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "KDX-DYN-043",
+    "title": "MSI / .NET LOLBin Üzerinden Uzak Kod Yürütme",
+    "mitreTechnique": "T1218.007 (Msiexec)",
+    "severity": "high",
+    "eventKinds": ["process-start"],
+    "matchGroups": [
+      {
+        "all": ["msiexec"],
+        "any": ["http://", "https://", "/q"]
+      },
+      {
+        "all": ["/u"],
+        "any": ["installutil", "regasm", "regsvcs"]
+      }
+    ]
+  },
+  {
+    "id": "KDX-DYN-044",
+    "title": "LSA Authentication / Security Package Kalıcılığı",
+    "mitreTechnique": "T1547.002 (Authentication Package)",
+    "severity": "critical",
+    "eventKinds": ["registry-write"],
+    "matchGroups": [
+      {
+        "all": ["\\control\\lsa\\"],
+        "any": [
+          "security packages",
+          "authentication packages",
+          "notification packages"
+        ]
+      }
+    ]
   }
 ]

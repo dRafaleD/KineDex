@@ -262,6 +262,46 @@ pub fn default_watch_dirs(staging_dir: &Path) -> Vec<PathBuf> {
     set.into_iter().collect()
 }
 
+pub fn decode_registry_value_bytes(val_type: u32, data: &[u8]) -> String {
+    if val_type == 4 && data.len() >= 4 {
+        return u32::from_le_bytes([data[0], data[1], data[2], data[3]]).to_string();
+    }
+    if val_type == 7 {
+        let words: Vec<u16> = data
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let mut parts = Vec::new();
+        let mut start = 0usize;
+        let mut double_null = false;
+        for (idx, &w) in words.iter().enumerate() {
+            if w == 0 {
+                if idx > start {
+                    parts.push(String::from_utf16_lossy(&words[start..idx]));
+                    start = idx + 1;
+                } else {
+                    double_null = true;
+                    break;
+                }
+            }
+        }
+        if !double_null && start < words.len() {
+            parts.push(String::from_utf16_lossy(&words[start..]));
+        }
+        return parts.join(", ");
+    }
+    let words: Vec<u16> = data
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .take_while(|&w| w != 0)
+        .collect();
+    String::from_utf16_lossy(&words)
+}
+
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod win32_impl {
@@ -448,6 +488,17 @@ mod win32_impl {
             Some(&["appinit_dlls", "loadappinit_dlls"]),
             &mut out,
         );
+        read_registry_values(
+            HKEY_LOCAL_MACHINE,
+            "HKLM",
+            r"SYSTEM\CurrentControlSet\Control\Lsa",
+            Some(&[
+                "authentication packages",
+                "notification packages",
+                "security packages",
+            ]),
+            &mut out,
+        );
         read_subkey_filtered_values(
             r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options",
             &["debugger"],
@@ -492,7 +543,7 @@ mod win32_impl {
                 let mut name_buf = [0u16; 256];
                 let mut name_len = name_buf.len() as u32;
                 let mut val_type: u32 = 0;
-                let mut data_buf = [0u8; 1024];
+                let mut data_buf = [0u8; 2048];
                 let mut data_len = data_buf.len() as u32;
                 let res = RegEnumValueW(
                     hkey,
@@ -514,19 +565,8 @@ mod win32_impl {
                         continue;
                     }
                 }
-                let value = if val_type == 4 && data_len >= 4 {
-                    u32::from_le_bytes([data_buf[0], data_buf[1], data_buf[2], data_buf[3]])
-                        .to_string()
-                } else {
-                    let words: Vec<u16> = data_buf[..data_len as usize]
-                        .as_chunks::<2>()
-                        .0
-                        .iter()
-                        .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                        .take_while(|&w| w != 0)
-                        .collect();
-                    String::from_utf16_lossy(&words)
-                };
+                let value =
+                    super::decode_registry_value_bytes(val_type, &data_buf[..data_len as usize]);
                 out.insert(format!(r"{root_label}\{subkey}\{name}"), value);
             }
             let _ = RegCloseKey(hkey);
@@ -684,6 +724,27 @@ mod tests {
             .find(|e| e.detail.contains("stage2.ps1"))
             .unwrap();
         assert!(ps1.detail.contains("size=17B]"));
+    }
+
+    #[test]
+    fn decodes_registry_dword_sz_and_multi_sz_values() {
+        let dword = 1u32.to_le_bytes();
+        assert_eq!(decode_registry_value_bytes(4, &dword), "1");
+
+        let sz: Vec<u8> = "cmd.exe\0"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert_eq!(decode_registry_value_bytes(1, &sz), "cmd.exe");
+
+        let multi: Vec<u8> = "kerberos\0msv1_0\0evilssp\0\0"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert_eq!(
+            decode_registry_value_bytes(7, &multi),
+            "kerberos, msv1_0, evilssp"
+        );
     }
 
     #[cfg(windows)]

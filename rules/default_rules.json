@@ -511,5 +511,43 @@
         "any": ["mofcomp", "__eventfilter", "commandlineeventconsumer"]
       }
     ]
+  },
+  {
+    "id": "KDX-DYN-036",
+    "title": "Windows Servis / AppInit_DLLs Registry Kalıcılığı",
+    "mitreTechnique": "T1543.003 (Windows Service)",
+    "severity": "high",
+    "eventKinds": ["registry-write"],
+    "matchGroups": [
+      {
+        "all": ["\\services\\", "\\imagepath"],
+        "any": []
+      },
+      {
+        "all": ["appinit_dlls"],
+        "any": []
+      }
+    ]
+  },
+  {
+    "id": "KDX-NET-005",
+    "title": "Şüpheli Betik / Özel C2 HTTP User-Agent",
+    "mitreTechnique": "T1071.001 (Web Protocols)",
+    "severity": "medium",
+    "eventKinds": ["network-connection"],
+    "matchGroups": [
+      {
+        "all": ["http ", "ua="],
+        "any": [
+          "python-requests/",
+          "curl/",
+          "go-http-client/",
+          "powershell/",
+          "winhttp",
+          "msbuild",
+          "mozilla/4.0 (compatible; msie"
+        ]
+      }
+    ]
   }
 ]

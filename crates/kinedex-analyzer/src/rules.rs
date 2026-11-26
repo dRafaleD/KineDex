@@ -119,7 +119,7 @@ mod tests {
     #[test]
     fn embedded_rules_parse_and_detect_ransomware_lolbins() {
         let rules = load_rules(None);
-        assert!(rules.len() >= 36);
+        assert!(rules.len() >= 38);
         let unique_ids: std::collections::BTreeSet<&str> =
             rules.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(unique_ids.len(), rules.len());
@@ -165,6 +165,16 @@ mod tests {
                 r"HKLM\SOFTWARE\Microsoft\Active Setup\Installed Components\{1111}\StubPath = C:\Temp\evil.exe",
                 TelemetrySource::GuestAgent,
             ),
+            TelemetryEvent::new_now(
+                EventKind::RegistryWrite,
+                r"HKLM\SYSTEM\CurrentControlSet\Services\EvilSvc\ImagePath = C:\Temp\svc.exe",
+                TelemetrySource::GuestAgent,
+            ),
+            TelemetryEvent::new_now(
+                EventKind::NetworkConnection,
+                "http GET evil.invalid/stage [ua=python-requests/2.31] (127.0.0.1:90)",
+                TelemetrySource::HostNetworkSink,
+            ),
         ];
 
         let findings = evaluate_dynamic_rules(&rules, &events);
@@ -177,5 +187,7 @@ mod tests {
         assert!(ids.contains(&"KDX-DYN-021"));
         assert!(ids.contains(&"KDX-DYN-030"));
         assert!(ids.contains(&"KDX-DYN-032"));
+        assert!(ids.contains(&"KDX-DYN-036"));
+        assert!(ids.contains(&"KDX-NET-005"));
     }
 }

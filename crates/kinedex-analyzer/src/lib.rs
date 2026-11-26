@@ -160,6 +160,12 @@ pub struct ExtractedIocs {
     pub dropped_files: Vec<String>,
     pub registry_keys: Vec<String>,
     pub commands: Vec<String>,
+    #[serde(default)]
+    pub http_requests: Vec<String>,
+    #[serde(default)]
+    pub ja3_hashes: Vec<String>,
+    #[serde(default)]
+    pub mutexes_and_pipes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -170,6 +176,10 @@ pub struct StaticIndicators {
     pub notable_strings: Vec<String>,
     #[serde(default)]
     pub decoded_payloads: Vec<String>,
+    #[serde(default)]
+    pub crypto_constants: Vec<String>,
+    #[serde(default)]
+    pub mutex_and_pipe_hints: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -321,6 +331,7 @@ struct IndicatorCollector {
     priority_strings: BTreeSet<String>,
     general_strings: BTreeSet<String>,
     decoded_payloads: BTreeSet<String>,
+    mutex_and_pipe_hints: BTreeSet<String>,
 }
 
 impl IndicatorCollector {
@@ -331,6 +342,7 @@ impl IndicatorCollector {
             priority_strings: BTreeSet::new(),
             general_strings: BTreeSet::new(),
             decoded_payloads: BTreeSet::new(),
+            mutex_and_pipe_hints: BTreeSet::new(),
         }
     }
 
@@ -339,6 +351,13 @@ impl IndicatorCollector {
             return;
         };
         let mut is_priority = false;
+        let prev_mutex_len = self.mutex_and_pipe_hints.len();
+        if prev_mutex_len < 32 {
+            extract_mutex_and_pipe_tokens(s, &mut self.mutex_and_pipe_hints);
+            if self.mutex_and_pipe_hints.len() > prev_mutex_len {
+                is_priority = true;
+            }
+        }
         for &api in SUSPICIOUS_API_KEYWORDS {
             if s.contains(api) {
                 self.suspicious_apis.insert(api.to_string());
@@ -552,9 +571,105 @@ fn find_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> Option<usize> {
         .position(|w| w.eq_ignore_ascii_case(needle_lower))
 }
 
+/// Detect embedded cryptographic S-boxes and stream cipher constants safely (excludes PDB files).
+pub fn detect_crypto_constants(bytes: &[u8]) -> Vec<String> {
+    if bytes.len() < 32 || bytes.starts_with(b"Microsoft C/C++ MSF") {
+        return Vec::new();
+    }
+    const AES_FWD_SBOX: [u8; 16] = [
+        0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab,
+        0x76,
+    ];
+    const AES_INV_SBOX: [u8; 16] = [
+        0x52, 0x09, 0x6a, 0xd5, 0x30, 0x36, 0xa5, 0x38, 0xbf, 0x40, 0xa3, 0x9e, 0x81, 0xf3, 0xd7,
+        0xfb,
+    ];
+    const SHA256_IV_LE: [u8; 8] = [0x67, 0xe6, 0x09, 0x6a, 0x85, 0xae, 0x67, 0xbb];
+    const SHA256_K_LE: [u8; 8] = [0x98, 0x2f, 0x8a, 0x42, 0x91, 0x44, 0x37, 0x71];
+
+    let slice = &bytes[..bytes.len().min(4 * 1024 * 1024)];
+    let contains = |pat: &[u8]| slice.windows(pat.len()).any(|w| w == pat);
+    let mut hits = Vec::new();
+    if contains(&AES_FWD_SBOX) {
+        hits.push("AES Forward S-Box (Rijndael)".to_string());
+    }
+    if contains(&AES_INV_SBOX) {
+        hits.push("AES Inverse S-Box".to_string());
+    }
+    if contains(b"expand 32-byte k") || contains(b"expand 16-byte k") {
+        hits.push("ChaCha20 / Salsa20 Stream Cipher Constant".to_string());
+    }
+    if contains(&SHA256_IV_LE) || contains(&SHA256_K_LE) {
+        hits.push("SHA-256 Constants".to_string());
+    }
+    hits
+}
+
+fn extract_mutex_and_pipe_tokens(text: &str, out: &mut BTreeSet<String>) {
+    const BENIGN_NS_PREFIXES: &[&str] = &[
+        "temp",
+        "microsoft",
+        "windows",
+        "appdata",
+        "program",
+        "packages",
+        "roaming",
+        "cache",
+        "low",
+        "settings",
+        "winstation",
+        "session",
+        "user",
+        "local",
+        "service",
+        "assembly",
+        "rust",
+        "base",
+        "sm",
+        "known",
+        "nls",
+        "cor",
+    ];
+    for raw in text.split_whitespace() {
+        let tok = raw.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ')' | '('));
+        let lower = tok.to_ascii_lowercase();
+        if let Some(pos) = lower.find("\\\\.\\pipe\\") {
+            let candidate = &tok[pos..];
+            let suffix = &candidate[9..];
+            if suffix.len() >= 3
+                && suffix.len() <= 64
+                && suffix
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+            {
+                out.insert(candidate.to_string());
+            }
+            continue;
+        }
+        if let Some(suffix) = tok
+            .strip_prefix("Global\\")
+            .or_else(|| tok.strip_prefix("Local\\"))
+        {
+            let suffix_lower = suffix.to_ascii_lowercase();
+            if suffix.len() >= 5
+                && suffix.len() <= 64
+                && !BENIGN_NS_PREFIXES
+                    .iter()
+                    .any(|p| suffix_lower.starts_with(p))
+                && suffix
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+            {
+                out.insert(tok.to_string());
+            }
+        }
+    }
+}
+
 /// Extract printable ASCII and UTF-16LE strings across the full sample (up to 4 MiB) and match Win32 APIs & URLs.
 pub fn extract_static_indicators(bytes: &[u8]) -> StaticIndicators {
     let slice = &bytes[..bytes.len().min(4 * 1024 * 1024)];
+    let is_pdb = bytes.starts_with(b"Microsoft C/C++ MSF");
     let mut collector = IndicatorCollector::new();
 
     // Printable ASCII sequences >= 5 chars
@@ -618,6 +733,16 @@ pub fn extract_static_indicators(bytes: &[u8]) -> StaticIndicators {
         urls: collector.urls.into_iter().collect(),
         notable_strings,
         decoded_payloads: collector.decoded_payloads.into_iter().collect(),
+        crypto_constants: if is_pdb {
+            Vec::new()
+        } else {
+            detect_crypto_constants(bytes)
+        },
+        mutex_and_pipe_hints: if is_pdb {
+            Vec::new()
+        } else {
+            collector.mutex_and_pipe_hints.into_iter().collect()
+        },
     }
 }
 
@@ -1467,23 +1592,32 @@ fn read_u64_le(bytes: &[u8], offset: usize) -> Option<u64> {
     Some(u64::from_le_bytes(slice))
 }
 
-/// Evaluate static PE traits + dynamic telemetry events into behavioral findings, IOCs, and risk score.
-pub fn analyze_telemetry(
-    case_id: &str,
-    sample_sha256: &str,
-    sample_bytes: &[u8],
-    events: &[TelemetryEvent],
-) -> AnalysisReport {
-    let static_pe = Some(inspect_pe_bytes(sample_bytes));
-    let mut findings = Vec::new();
+fn extract_ja3_hash(detail: &str) -> Option<String> {
+    let idx = detail.find("ja3_hash=")?;
+    let candidate = detail[idx + 9..]
+        .split([' ', ']'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    if candidate.len() == 32 && candidate.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(candidate.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
 
+fn collect_telemetry_iocs(events: &[TelemetryEvent], extra_mutexes: &[String]) -> ExtractedIocs {
     let mut domains = BTreeSet::new();
     let mut network_endpoints = BTreeSet::new();
     let mut dropped_files = BTreeSet::new();
     let mut registry_keys = BTreeSet::new();
     let mut commands = BTreeSet::new();
+    let mut http_requests = BTreeSet::new();
+    let mut ja3_hashes = BTreeSet::new();
+    let mut mutexes_and_pipes: BTreeSet<String> = extra_mutexes.iter().cloned().collect();
 
     for ev in events {
+        extract_mutex_and_pipe_tokens(&ev.detail, &mut mutexes_and_pipes);
         match ev.kind {
             EventKind::ProcessStart => {
                 commands.insert(ev.detail.clone());
@@ -1499,9 +1633,42 @@ pub fn analyze_telemetry(
             }
             EventKind::NetworkConnection => {
                 network_endpoints.insert(ev.detail.clone());
+                if ev.detail.starts_with("http ") {
+                    http_requests.insert(ev.detail.clone());
+                }
+                if let Some(ja3) = extract_ja3_hash(&ev.detail) {
+                    ja3_hashes.insert(ja3);
+                }
             }
         }
     }
+
+    ExtractedIocs {
+        domains: domains.into_iter().collect(),
+        network_endpoints: network_endpoints.into_iter().collect(),
+        dropped_files: dropped_files.into_iter().collect(),
+        registry_keys: registry_keys.into_iter().collect(),
+        commands: commands.into_iter().collect(),
+        http_requests: http_requests.into_iter().collect(),
+        ja3_hashes: ja3_hashes.into_iter().collect(),
+        mutexes_and_pipes: mutexes_and_pipes.into_iter().collect(),
+    }
+}
+
+/// Evaluate static PE traits + dynamic telemetry events into behavioral findings, IOCs, and risk score.
+pub fn analyze_telemetry(
+    case_id: &str,
+    sample_sha256: &str,
+    sample_bytes: &[u8],
+    events: &[TelemetryEvent],
+) -> AnalysisReport {
+    let static_pe = Some(inspect_pe_bytes(sample_bytes));
+    let mut findings = Vec::new();
+    let static_ind = if sample_bytes.starts_with(b"Microsoft C/C++ MSF") {
+        None
+    } else {
+        Some(extract_static_indicators(sample_bytes))
+    };
 
     if let Some(pe) = &static_pe
         && pe.is_pe
@@ -1677,14 +1844,106 @@ pub fn analyze_telemetry(
                 });
             }
         }
+
+        if let Some(ind) = &static_ind {
+            let cipher_hits: Vec<String> = ind
+                .crypto_constants
+                .iter()
+                .filter(|c| *c != "SHA-256 Constants")
+                .cloned()
+                .collect();
+            if !cipher_hits.is_empty() {
+                findings.push(BehavioralFinding {
+                    rule_id: "KDX-STAT-010".to_string(),
+                    title: "Gömülü Simetrik Şifreleme Sabiti (AES / ChaCha20)".to_string(),
+                    mitre_technique: "T1486 (Data Encrypted for Impact)".to_string(),
+                    severity: Severity::High,
+                    evidence: cipher_hits,
+                });
+            }
+        }
     }
 
-    let mut decoded_commands = decode_encoded_commands(events);
+    let mut decoded_commands = Vec::new();
     if static_pe.as_ref().is_none_or(|pe| !pe.is_pe) {
         analyze_non_pe_script(sample_bytes, &mut findings, &mut decoded_commands);
     }
     if let Some(sig_finding) = scan_static_signatures(sample_bytes) {
         findings.push(sig_finding);
+    }
+
+    let extra_mutexes = static_ind
+        .as_ref()
+        .map_or(&[][..], |ind| ind.mutex_and_pipe_hints.as_slice());
+    let iocs = collect_telemetry_iocs(events, extra_mutexes);
+
+    finalize_analysis_report(
+        case_id.to_string(),
+        sample_sha256.to_string(),
+        sample_bytes.len(),
+        static_pe,
+        findings,
+        decoded_commands,
+        iocs,
+        events,
+        Vec::new(),
+        Vec::new(),
+        None,
+    )
+}
+
+/// Re-evaluate an existing archived/completed run against current `rules/` (including custom rules) without re-running VM telemetry.
+pub fn reevaluate_report(existing: &AnalysisReport, events: &[TelemetryEvent]) -> AnalysisReport {
+    let static_findings: Vec<BehavioralFinding> = existing
+        .findings
+        .iter()
+        .filter(|f| f.rule_id.starts_with("KDX-STAT-"))
+        .cloned()
+        .collect();
+    let static_decoded: Vec<DecodedPayload> = existing
+        .decoded_commands
+        .iter()
+        .filter(|d| d.source == "script-static-encoded-command")
+        .cloned()
+        .collect();
+    let iocs = collect_telemetry_iocs(events, &existing.iocs.mutexes_and_pipes);
+
+    finalize_analysis_report(
+        existing.case_id.clone(),
+        existing.sample_sha256.clone(),
+        existing.sample_size_bytes,
+        existing.static_pe.clone(),
+        static_findings,
+        static_decoded,
+        iocs,
+        events,
+        existing.screenshots.clone(),
+        existing.quarantined_artifacts.clone(),
+        existing.suite_correlation.clone(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_analysis_report(
+    case_id: String,
+    sample_sha256: String,
+    sample_size_bytes: usize,
+    static_pe: Option<PeMetadata>,
+    mut findings: Vec<BehavioralFinding>,
+    mut decoded_commands: Vec<DecodedPayload>,
+    iocs: ExtractedIocs,
+    events: &[TelemetryEvent],
+    screenshots: Vec<String>,
+    quarantined_artifacts: Vec<QuarantinedArtifact>,
+    suite_correlation: Option<SuiteCorrelation>,
+) -> AnalysisReport {
+    for dc in decode_encoded_commands(events) {
+        if !decoded_commands
+            .iter()
+            .any(|existing| existing.decoded_text == dc.decoded_text)
+        {
+            decoded_commands.push(dc);
+        }
     }
 
     let extra_rules_dir = Path::new("rules");
@@ -1718,7 +1977,8 @@ pub fn analyze_telemetry(
         }
     }
 
-    let dga_hits: Vec<String> = domains
+    let dga_hits: Vec<String> = iocs
+        .domains
         .iter()
         .filter(|d| is_likely_dga_domain(d))
         .cloned()
@@ -1813,25 +2073,19 @@ pub fn analyze_telemetry(
         })
         .collect();
     let mut report = AnalysisReport {
-        case_id: case_id.to_string(),
-        sample_sha256: sample_sha256.to_string(),
-        sample_size_bytes: sample_bytes.len(),
+        case_id,
+        sample_sha256,
+        sample_size_bytes,
         risk_score,
         verdict,
         static_pe,
         findings,
-        iocs: ExtractedIocs {
-            domains: domains.into_iter().collect(),
-            network_endpoints: network_endpoints.into_iter().collect(),
-            dropped_files: dropped_files.into_iter().collect(),
-            registry_keys: registry_keys.into_iter().collect(),
-            commands: commands.into_iter().collect(),
-        },
+        iocs,
         total_events: events.len(),
-        suite_correlation: None,
-        screenshots: Vec::new(),
+        suite_correlation,
+        screenshots,
         decoded_commands,
-        quarantined_artifacts: Vec::new(),
+        quarantined_artifacts,
         tags: Vec::new(),
         kill_chain,
         score_breakdown,
@@ -1880,7 +2134,11 @@ pub fn classify_mitre_tactic(technique: &str) -> &'static str {
         "Command and Control"
     } else if code.starts_with("T1048") {
         "Exfiltration"
-    } else if code.starts_with("T1490") || code.starts_with("T1565") || code.starts_with("T1489") {
+    } else if code.starts_with("T1490")
+        || code.starts_with("T1565")
+        || code.starts_with("T1489")
+        || code.starts_with("T1486")
+    {
         "Impact"
     } else {
         "Other"
@@ -2127,11 +2385,18 @@ fn derive_behavioral_tags(
             "KDX-STAT-009" => {
                 tags.insert("threat-signature".to_string());
             }
+            "KDX-STAT-010" => {
+                tags.insert("ransomware".to_string());
+                tags.insert("crypto".to_string());
+            }
             "KDX-DYN-030" => {
                 tags.insert("ransomware".to_string());
             }
-            "KDX-DYN-031" | "KDX-DYN-032" | "KDX-DYN-035" => {
+            "KDX-DYN-031" | "KDX-DYN-032" | "KDX-DYN-035" | "KDX-DYN-036" => {
                 tags.insert("persistence".to_string());
+            }
+            "KDX-NET-005" => {
+                tags.insert("c2-network".to_string());
             }
             "KDX-DYN-033" => {
                 tags.insert("evasion".to_string());
@@ -2259,6 +2524,9 @@ pub fn render_html_report(report: &AnalysisReport, events: &[TelemetryEvent]) ->
     for (title, items) in [
         ("Domain / DNS", &report.iocs.domains),
         ("Ağ Bağlantıları", &report.iocs.network_endpoints),
+        ("HTTP İstekleri", &report.iocs.http_requests),
+        ("TLS JA3 Parmak İzleri", &report.iocs.ja3_hashes),
+        ("Mutex / Named Pipes", &report.iocs.mutexes_and_pipes),
         ("Bırakılan Dosyalar", &report.iocs.dropped_files),
         ("Registry Anahtarları", &report.iocs.registry_keys),
     ] {
@@ -3515,5 +3783,83 @@ mod tests {
         let md = export::render_markdown_summary(&rep);
         assert!(md.contains("Risk Skoru Dağılımı"));
         assert!(md.contains("KDX-DYN-030"));
+    }
+
+    #[test]
+    fn detects_crypto_sbox_ja3_http_and_mutex_pipes_and_reevaluates_rules() {
+        // 1. PDB must never trigger crypto or mutex extractors.
+        let mut pdb = b"Microsoft C/C++ MSF 7.00\r\nDS\0".to_vec();
+        pdb.extend_from_slice(&[
+            0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7,
+            0xab, 0x76,
+        ]);
+        pdb.extend_from_slice(b" \\\\.\\pipe\\pdb_ignored ");
+        let pdb_rep = analyze_telemetry("case-pdb-v11", &"a".repeat(64), &pdb, &[]);
+        assert_eq!(pdb_rep.risk_score, 0);
+        assert!(pdb_rep.findings.is_empty());
+        assert!(pdb_rep.iocs.mutexes_and_pipes.is_empty());
+
+        // 2. PE with AES Forward S-Box + ChaCha20 constant + Named Pipe/Mutex triggers KDX-STAT-010.
+        let mut pe = vec![0u8; 0x300];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
+        pe[0x86..0x88].copy_from_slice(&1u16.to_le_bytes());
+        pe[0x94..0x96].copy_from_slice(&0xf0u16.to_le_bytes());
+        pe[0x98..0x9a].copy_from_slice(&0x020bu16.to_le_bytes());
+        pe.extend_from_slice(&[
+            0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7,
+            0xab, 0x76,
+        ]);
+        pe.extend_from_slice(b" expand 32-byte k Global\\KineDexTestMutex \\\\.\\pipe\\kdxsync01 ");
+
+        let events = vec![
+            TelemetryEvent::new_now(
+                EventKind::NetworkConnection,
+                "tls-sni:c2.evil.invalid [ver=0x0303 ciphers=4 ja3_hash=0123456789abcdef0123456789abcdef ja3=771,4865] (127.0.0.1:443)",
+                TelemetrySource::HostNetworkSink,
+            ),
+            TelemetryEvent::new_now(
+                EventKind::NetworkConnection,
+                "http POST c2.evil.invalid/checkin [ua=python-requests/2.31; body=id=1] (127.0.0.1:80)",
+                TelemetrySource::HostNetworkSink,
+            ),
+            TelemetryEvent::new_now(
+                EventKind::RegistryWrite,
+                r"HKLM\SYSTEM\CurrentControlSet\Services\EvilSvc\ImagePath = C:\Temp\svc.exe",
+                TelemetrySource::GuestAgent,
+            ),
+        ];
+
+        let rep = analyze_telemetry("case-v11", &"b".repeat(64), &pe, &events);
+        assert!(rep.findings.iter().any(|f| f.rule_id == "KDX-STAT-010"));
+        assert!(rep.findings.iter().any(|f| f.rule_id == "KDX-DYN-036"));
+        assert!(rep.findings.iter().any(|f| f.rule_id == "KDX-NET-005"));
+        assert!(rep.tags.contains(&"crypto".to_string()));
+        assert!(rep.tags.contains(&"ransomware".to_string()));
+        assert!(
+            rep.iocs
+                .ja3_hashes
+                .contains(&"0123456789abcdef0123456789abcdef".to_string())
+        );
+        assert_eq!(rep.iocs.http_requests.len(), 1);
+        assert!(
+            rep.iocs
+                .mutexes_and_pipes
+                .iter()
+                .any(|m| m == "Global\\KineDexTestMutex")
+        );
+        assert!(
+            rep.iocs
+                .mutexes_and_pipes
+                .iter()
+                .any(|m| m == "\\\\.\\pipe\\kdxsync01")
+        );
+
+        let re = reevaluate_report(&rep, &events);
+        assert!(re.findings.iter().any(|f| f.rule_id == "KDX-STAT-010"));
+        assert!(re.findings.iter().any(|f| f.rule_id == "KDX-NET-005"));
+        assert_eq!(re.iocs.ja3_hashes, rep.iocs.ja3_hashes);
     }
 }

@@ -643,6 +643,16 @@ pub struct KillChainStage {
     pub techniques: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScoreContribution {
+    pub rule_id: String,
+    pub category: String,
+    pub severity: Severity,
+    pub weight: u8,
+    pub mitre_technique: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AnalysisReport {
@@ -667,6 +677,8 @@ pub struct AnalysisReport {
     pub tags: Vec<String>,
     #[serde(default)]
     pub kill_chain: Vec<KillChainStage>,
+    #[serde(default)]
+    pub score_breakdown: Vec<ScoreContribution>,
 }
 
 impl AnalysisReport {
@@ -1671,6 +1683,9 @@ pub fn analyze_telemetry(
     if static_pe.as_ref().is_none_or(|pe| !pe.is_pe) {
         analyze_non_pe_script(sample_bytes, &mut findings, &mut decoded_commands);
     }
+    if let Some(sig_finding) = scan_static_signatures(sample_bytes) {
+        findings.push(sig_finding);
+    }
 
     let extra_rules_dir = Path::new("rules");
     let loaded_rules = rules::load_rules(extra_rules_dir.is_dir().then_some(extra_rules_dir));
@@ -1781,6 +1796,22 @@ pub fn analyze_telemetry(
     let risk_score = raw_score.min(100) as u8;
     let verdict = verdict_for_score(risk_score);
     let kill_chain = build_kill_chain(&findings);
+    let score_breakdown: Vec<ScoreContribution> = findings
+        .iter()
+        .map(|f| ScoreContribution {
+            rule_id: f.rule_id.clone(),
+            category: if f.rule_id.starts_with("KDX-STAT-") {
+                "static".to_string()
+            } else if f.rule_id.starts_with("KDX-NET-") {
+                "network".to_string()
+            } else {
+                "dynamic".to_string()
+            },
+            severity: f.severity,
+            weight: f.severity.weight(),
+            mitre_technique: f.mitre_technique.clone(),
+        })
+        .collect();
     let mut report = AnalysisReport {
         case_id: case_id.to_string(),
         sample_sha256: sample_sha256.to_string(),
@@ -1803,6 +1834,7 @@ pub fn analyze_telemetry(
         quarantined_artifacts: Vec::new(),
         tags: Vec::new(),
         kill_chain,
+        score_breakdown,
     };
     report.tags = derive_behavioral_tags(
         &report.findings,
@@ -1848,10 +1880,55 @@ pub fn classify_mitre_tactic(technique: &str) -> &'static str {
         "Command and Control"
     } else if code.starts_with("T1048") {
         "Exfiltration"
-    } else if code.starts_with("T1490") || code.starts_with("T1565") {
+    } else if code.starts_with("T1490") || code.starts_with("T1565") || code.starts_with("T1489") {
         "Impact"
     } else {
         "Other"
+    }
+}
+
+/// Pure-Rust high-confidence signature scanner (`KDX-STAT-009`) excluding PDB debug files to avoid false positives.
+fn scan_static_signatures(sample_bytes: &[u8]) -> Option<BehavioralFinding> {
+    if sample_bytes.len() < 32 || sample_bytes.starts_with(b"Microsoft C/C++ MSF") {
+        return None;
+    }
+    let slice = &sample_bytes[..sample_bytes.len().min(4 * 1024 * 1024)];
+    let mut hits = Vec::new();
+
+    if bytes_contain_ascii_ci(slice, b"\\pipe\\msagent_")
+        || bytes_contain_ascii_ci(slice, b"\\pipe\\msse-")
+        || (bytes_contain_ascii_ci(slice, b"reflectiveloader")
+            && bytes_contain_ascii_ci(slice, b"beacon.dll"))
+    {
+        hits.push("Signature: CobaltStrike.Beacon.PipeOrReflectiveLoader".to_string());
+    }
+    if (bytes_contain_ascii_ci(slice, b"gentilkiwi")
+        && (bytes_contain_ascii_ci(slice, b"sekurlsa::")
+            || bytes_contain_ascii_ci(slice, b"lsadump::")))
+        || (bytes_contain_ascii_ci(slice, b"mimikatz")
+            && bytes_contain_ascii_ci(slice, b"sekurlsa::"))
+    {
+        hits.push("Signature: HackTool.Win32.Mimikatz".to_string());
+    }
+    if bytes_contain_ascii_ci(slice, b"metsrv.dll") && bytes_contain_ascii_ci(slice, b"stdapi_") {
+        hits.push("Signature: Backdoor.Metasploit.Meterpreter".to_string());
+    }
+    if bytes_contain_ascii_ci(slice, b"all your files have been encrypted")
+        && (bytes_contain_ascii_ci(slice, b".onion") || bytes_contain_ascii_ci(slice, b"bitcoin"))
+    {
+        hits.push("Signature: Ransom.Generic.RansomNotePattern".to_string());
+    }
+
+    if hits.is_empty() {
+        None
+    } else {
+        Some(BehavioralFinding {
+            rule_id: "KDX-STAT-009".to_string(),
+            title: "Yüksek Güvenilirlikli Tehdit İmzası (Statik İmza Motoru)".to_string(),
+            mitre_technique: "T1027 (Obfuscated Files or Information)".to_string(),
+            severity: Severity::Critical,
+            evidence: hits,
+        })
     }
 }
 
@@ -2046,6 +2123,21 @@ fn derive_behavioral_tags(
             "KDX-STAT-008" => {
                 tags.insert("script-or-dotnet".to_string());
                 tags.insert("obfuscation".to_string());
+            }
+            "KDX-STAT-009" => {
+                tags.insert("threat-signature".to_string());
+            }
+            "KDX-DYN-030" => {
+                tags.insert("ransomware".to_string());
+            }
+            "KDX-DYN-031" | "KDX-DYN-032" | "KDX-DYN-035" => {
+                tags.insert("persistence".to_string());
+            }
+            "KDX-DYN-033" => {
+                tags.insert("evasion".to_string());
+            }
+            "KDX-DYN-034" => {
+                tags.insert("injection-api".to_string());
             }
             "KDX-STAT-006" => {
                 tags.insert("evasion".to_string());
@@ -2484,6 +2576,33 @@ pub fn render_html_report(report: &AnalysisReport, events: &[TelemetryEvent]) ->
             "<div class='row' style='margin-top:8px'><strong>Kill-Chain:</strong> {stages}</div>"
         )
     };
+    let score_breakdown_section = if report.score_breakdown.is_empty() {
+        String::new()
+    } else {
+        let rows: String = report
+            .score_breakdown
+            .iter()
+            .map(|c| {
+                let cls = match c.severity {
+                    Severity::Critical | Severity::High => "sev-high",
+                    Severity::Medium => "sev-med",
+                    _ => "sev-low",
+                };
+                format!(
+                    "<tr><td><code>{}</code></td><td>{}</td><td><span class='badge {cls}'>{}</span></td><td><strong>+{}</strong></td><td>{}</td></tr>",
+                    escape_html(&c.rule_id),
+                    escape_html(&c.category),
+                    escape_html(c.severity.label()),
+                    c.weight,
+                    escape_html(&c.mitre_technique),
+                )
+            })
+            .collect();
+        format!(
+            "<h2>Risk Skoru Dağılımı ({})</h2><div class='card'><table><thead><tr><th>Kural</th><th>Kategori</th><th>Şiddet</th><th>Ağırlık</th><th>MITRE ATT&amp;CK</th></tr></thead><tbody>{rows}</tbody></table></div>",
+            report.score_breakdown.len()
+        )
+    };
 
     format!(
         r##"<!doctype html>
@@ -2549,6 +2668,7 @@ pub fn render_html_report(report: &AnalysisReport, events: &[TelemetryEvent]) ->
     </div>
   </div>
   {suite_section}
+  {score_breakdown_section}
   <h2>Bulgular ve MITRE ATT&amp;CK ({finding_count})</h2>
   {findings_html}
   {screenshots_section}
@@ -3332,5 +3452,68 @@ mod tests {
         assert!(rep.findings.iter().any(|f| f.rule_id == "KDX-NET-004"));
         assert!(rep.tags.contains(&"exfiltration".to_string()));
         assert!(rep.kill_chain.iter().any(|k| k.tactic == "Exfiltration"));
+    }
+
+    #[test]
+    fn static_signature_scanner_detects_cobalt_and_ransom_note_without_clean_fp() {
+        // Clean PE-less binary and PDB symbols must remain untouched (zero FP).
+        let clean = b"Hello world benign utility version 1.0\0";
+        let clean_rep = analyze_telemetry("case-clean-sig", &"0".repeat(64), clean, &[]);
+        assert_eq!(clean_rep.risk_score, 0);
+        assert!(clean_rep.findings.is_empty());
+        assert!(clean_rep.score_breakdown.is_empty());
+
+        let pdb = b"Microsoft C/C++ MSF 7.00\r\nDS\0ReflectiveLoader\0metsrv.dll\0";
+        let pdb_rep = analyze_telemetry("case-pdb-sig", &"1".repeat(64), pdb, &[]);
+        assert_eq!(pdb_rep.risk_score, 0);
+        assert!(pdb_rep.findings.is_empty());
+
+        // Cobalt Strike + Mimikatz markers trigger KDX-STAT-009.
+        let cs = b"\x4d\x5a...\0\\\\.\\pipe\\msagent_1234\0ReflectiveLoader\0gentilkiwi\0sekurlsa::logonpasswords\0";
+        let cs_rep = analyze_telemetry("case-cs", &"2".repeat(64), cs, &[]);
+        assert!(cs_rep.findings.iter().any(|f| f.rule_id == "KDX-STAT-009"));
+        assert!(cs_rep.tags.contains(&"threat-signature".to_string()));
+
+        // Ransomware note triggers KDX-STAT-009.
+        let rnote =
+            b"ATTENTION! All your files have been encrypted. Send Bitcoin via http://pay1234.onion";
+        let rn_rep = analyze_telemetry("case-rnote", &"3".repeat(64), rnote, &[]);
+        assert!(rn_rep.findings.iter().any(|f| f.rule_id == "KDX-STAT-009"));
+    }
+
+    #[test]
+    fn computes_score_breakdown_and_renders_in_html_and_markdown() {
+        let events = vec![
+            TelemetryEvent::new_now(
+                EventKind::ProcessStart,
+                r"C:\Windows\System32\taskkill.exe /f /im vss.exe",
+                TelemetrySource::GuestAgent,
+            ),
+            TelemetryEvent::new_now(
+                EventKind::RegistryWrite,
+                r"HKCU\Software\Microsoft\Active Setup\Installed Components\{1111}\StubPath = evil.exe",
+                TelemetrySource::GuestAgent,
+            ),
+            TelemetryEvent::new_now(
+                EventKind::DnsQuery,
+                "beaconing.evil.invalid",
+                TelemetrySource::HostNetworkSink,
+            ),
+        ];
+        let rep = analyze_telemetry("case-bd", &"4".repeat(64), b"plain", &events);
+        assert!(rep.findings.iter().any(|f| f.rule_id == "KDX-DYN-030"));
+        assert!(rep.findings.iter().any(|f| f.rule_id == "KDX-DYN-032"));
+        assert!(rep.tags.contains(&"ransomware".to_string()));
+        assert!(rep.tags.contains(&"persistence".to_string()));
+        assert!(!rep.score_breakdown.is_empty());
+        assert!(rep.score_breakdown.iter().all(|c| c.weight > 0));
+
+        let html = render_html_report(&rep, &events);
+        assert!(html.contains("Risk Skoru Dağılımı"));
+        assert!(html.contains("KDX-DYN-030"));
+
+        let md = export::render_markdown_summary(&rep);
+        assert!(md.contains("Risk Skoru Dağılımı"));
+        assert!(md.contains("KDX-DYN-030"));
     }
 }

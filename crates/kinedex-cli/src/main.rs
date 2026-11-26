@@ -962,6 +962,7 @@ mod tests {
             quarantined_artifacts: Vec::new(),
             tags: Vec::new(),
             kill_chain: Vec::new(),
+            score_breakdown: Vec::new(),
         };
         let dropper = AnalysisReport {
             case_id: "kinedex-dropper".to_string(),
@@ -985,6 +986,7 @@ mod tests {
             quarantined_artifacts: Vec::new(),
             tags: vec!["dropper".to_string()],
             kill_chain: Vec::new(),
+            score_breakdown: Vec::new(),
         };
         std::fs::write(
             run_a.join("kinedex-report.json"),

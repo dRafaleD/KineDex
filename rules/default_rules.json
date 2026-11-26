@@ -420,5 +420,96 @@
         "any": []
       }
     ]
+  },
+  {
+    "id": "KDX-DYN-030",
+    "title": "Yedek / Güvenlik / Veritabanı Servisini Zorla Durdurma",
+    "mitreTechnique": "T1489 (Service Stop)",
+    "severity": "critical",
+    "eventKinds": ["process-start"],
+    "matchGroups": [
+      {
+        "all": ["taskkill", "/f"],
+        "any": ["vss", "sql", "veeam", "defender", "msmpeng", "sophos", "mbam"]
+      },
+      {
+        "all": ["net stop"],
+        "any": ["vss", "sql", "veeam", "windefend", "sdrsvc"]
+      }
+    ]
+  },
+  {
+    "id": "KDX-DYN-031",
+    "title": "COM Hijacking (CLSID / InprocServer32) Kalıcılığı",
+    "mitreTechnique": "T1546.015 (Component Object Model Hijacking)",
+    "severity": "high",
+    "eventKinds": ["registry-write"],
+    "matchGroups": [
+      {
+        "all": ["\\classes\\clsid\\", "inprocserver32"],
+        "any": []
+      }
+    ]
+  },
+  {
+    "id": "KDX-DYN-032",
+    "title": "WOW6432Node / Active Setup / Logon Script Kalıcılığı",
+    "mitreTechnique": "T1547.001 (Registry Run Keys / Startup Folder)",
+    "severity": "high",
+    "eventKinds": ["registry-write"],
+    "matchGroups": [
+      {
+        "all": [],
+        "any": [
+          "\\wow6432node\\microsoft\\windows\\currentversion\\run",
+          "\\active setup\\installed components\\",
+          "userinitmprlogonscript"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "KDX-DYN-033",
+    "title": "PowerShell Geçmiş / ScriptBlock Logging Atlatma",
+    "mitreTechnique": "T1562.001 (Disable or Modify Tools)",
+    "severity": "high",
+    "eventKinds": ["process-start"],
+    "matchGroups": [
+      {
+        "all": [],
+        "any": [
+          "set-psreadlineoption",
+          "-historysavestyle savenothing",
+          "scriptblocklogging",
+          "amsicontext"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "KDX-DYN-034",
+    "title": "LOLBin Süreç Enjeksiyonu (Mavinject)",
+    "mitreTechnique": "T1055 (Process Injection)",
+    "severity": "critical",
+    "eventKinds": ["process-start"],
+    "matchGroups": [
+      {
+        "all": ["mavinject"],
+        "any": ["/injectrunning", "/h"]
+      }
+    ]
+  },
+  {
+    "id": "KDX-DYN-035",
+    "title": "WMI Olay Aboneliği / MOF Kalıcılığı",
+    "mitreTechnique": "T1546.003 (Windows Management Instrumentation Event Subscription)",
+    "severity": "critical",
+    "eventKinds": ["process-start"],
+    "matchGroups": [
+      {
+        "all": [],
+        "any": ["mofcomp", "__eventfilter", "commandlineeventconsumer"]
+      }
+    ]
   }
 ]

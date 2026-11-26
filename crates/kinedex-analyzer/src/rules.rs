@@ -119,7 +119,7 @@ mod tests {
     #[test]
     fn embedded_rules_parse_and_detect_ransomware_lolbins() {
         let rules = load_rules(None);
-        assert!(rules.len() >= 30);
+        assert!(rules.len() >= 36);
         let unique_ids: std::collections::BTreeSet<&str> =
             rules.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(unique_ids.len(), rules.len());
@@ -155,6 +155,16 @@ mod tests {
                 r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\sethc.exe\Debugger = cmd.exe",
                 TelemetrySource::GuestAgent,
             ),
+            TelemetryEvent::new_now(
+                EventKind::ProcessStart,
+                "taskkill /f /im vssvc.exe",
+                TelemetrySource::GuestAgent,
+            ),
+            TelemetryEvent::new_now(
+                EventKind::RegistryWrite,
+                r"HKLM\SOFTWARE\Microsoft\Active Setup\Installed Components\{1111}\StubPath = C:\Temp\evil.exe",
+                TelemetrySource::GuestAgent,
+            ),
         ];
 
         let findings = evaluate_dynamic_rules(&rules, &events);
@@ -165,5 +175,7 @@ mod tests {
         assert!(ids.contains(&"KDX-DYN-015"));
         assert!(ids.contains(&"KDX-DYN-020"));
         assert!(ids.contains(&"KDX-DYN-021"));
+        assert!(ids.contains(&"KDX-DYN-030"));
+        assert!(ids.contains(&"KDX-DYN-032"));
     }
 }

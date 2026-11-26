@@ -163,6 +163,40 @@ pub fn render_markdown_summary(report: &AnalysisReport) -> String {
             let _ = writeln!(out, "- **Import Hash:** `{imph}`");
         }
     }
+    if !report.tags.is_empty() {
+        let _ = writeln!(out, "- **Etiketler:** `{}`", report.tags.join("`, `"));
+    }
+    if !report.kill_chain.is_empty() {
+        let chain: Vec<String> = report
+            .kill_chain
+            .iter()
+            .map(|st| format!("{} ({})", st.tactic, st.finding_count))
+            .collect();
+        let _ = writeln!(out, "- **Kill-Chain:** {}", chain.join(" -> "));
+    }
+    if !report.score_breakdown.is_empty() {
+        let _ = writeln!(
+            out,
+            "\n## Risk Skoru Dağılımı ({})\n",
+            report.score_breakdown.len()
+        );
+        let _ = writeln!(
+            out,
+            "| Kural | Kategori | Şiddet | Ağırlık | MITRE ATT&CK |"
+        );
+        let _ = writeln!(out, "|---|---|---|---|---|");
+        for item in &report.score_breakdown {
+            let _ = writeln!(
+                out,
+                "| `{}` | {} | {} | +{} | {} |",
+                item.rule_id,
+                item.category,
+                item.severity.label(),
+                item.weight,
+                item.mitre_technique
+            );
+        }
+    }
 
     let _ = writeln!(
         out,
@@ -963,6 +997,13 @@ mod tests {
                 finding_count: 1,
                 max_severity: Severity::High,
                 techniques: vec!["T1059.001".to_string()],
+            }],
+            score_breakdown: vec![crate::ScoreContribution {
+                rule_id: "KDX-DYN-001".to_string(),
+                category: "dynamic".to_string(),
+                severity: Severity::High,
+                weight: 30,
+                mitre_technique: "T1059.001 (PowerShell)".to_string(),
             }],
         }
     }

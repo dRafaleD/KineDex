@@ -8,6 +8,29 @@ use kinedex_analyzer::{
 };
 use std::collections::BTreeSet;
 
+fn save_dashboard_artifact(
+    app: &mut KineDexApp,
+    run_dir: &std::path::Path,
+    file_name: &str,
+    content: String,
+    tr_label: &str,
+    en_label: &str,
+) {
+    let target_path = run_dir.join(file_name);
+    match std::fs::write(&target_path, content) {
+        Ok(()) => {
+            app.status_toast = Some(format!(
+                "{}: {}",
+                t(app.lang, tr_label, en_label),
+                target_path.display()
+            ));
+        }
+        Err(err) => {
+            app.last_error = Some(err.to_string());
+        }
+    }
+}
+
 pub fn render(app: &mut KineDexApp, ui: &mut egui::Ui) {
     let pal = app.palette;
     let lang = app.lang;
@@ -103,19 +126,14 @@ pub fn render(app: &mut KineDexApp, ui: &mut egui::Ui) {
                         || app.output_dir.join(&outcome.case_id),
                         std::path::Path::to_path_buf,
                     );
-                    let stix_path = run_dir.join("stix-bundle.json");
-                    match std::fs::write(&stix_path, render_stix_bundle(&outcome.report)) {
-                        Ok(()) => {
-                            app.status_toast = Some(format!(
-                                "{}: {}",
-                                t(lang, "STIX 2.1 kaydedildi", "Saved STIX 2.1"),
-                                stix_path.display()
-                            ));
-                        }
-                        Err(err) => {
-                            app.last_error = Some(err.to_string());
-                        }
-                    }
+                    save_dashboard_artifact(
+                        app,
+                        &run_dir,
+                        "stix-bundle.json",
+                        render_stix_bundle(&outcome.report),
+                        "STIX 2.1 kaydedildi",
+                        "Saved STIX 2.1",
+                    );
                 }
                 if ui
                     .button(t(lang, "Defanged Kopyala", "Defanged Copy"))
@@ -136,62 +154,42 @@ pub fn render(app: &mut KineDexApp, ui: &mut egui::Ui) {
                         || app.output_dir.join(&outcome.case_id),
                         std::path::Path::to_path_buf,
                     );
-                    let nav_path = run_dir.join("attack-layer.json");
-                    match std::fs::write(&nav_path, render_attack_navigator_layer(&outcome.report))
-                    {
-                        Ok(()) => {
-                            app.status_toast = Some(format!(
-                                "{}: {}",
-                                t(
-                                    lang,
-                                    "ATT&CK Navigator katmanı kaydedildi",
-                                    "Saved ATT&CK Navigator layer"
-                                ),
-                                nav_path.display()
-                            ));
-                        }
-                        Err(err) => {
-                            app.last_error = Some(err.to_string());
-                        }
-                    }
+                    save_dashboard_artifact(
+                        app,
+                        &run_dir,
+                        "attack-layer.json",
+                        render_attack_navigator_layer(&outcome.report),
+                        "ATT&CK Navigator katmanı kaydedildi",
+                        "Saved ATT&CK Navigator layer",
+                    );
                 }
                 if ui.button("IOC JSON").clicked() {
                     let run_dir = outcome.html_report_path.parent().map_or_else(
                         || app.output_dir.join(&outcome.case_id),
                         std::path::Path::to_path_buf,
                     );
-                    let iocs_path = run_dir.join("iocs.json");
-                    match std::fs::write(&iocs_path, render_iocs_json(&outcome.report)) {
-                        Ok(()) => {
-                            app.status_toast = Some(format!(
-                                "{}: {}",
-                                t(lang, "IOC JSON kaydedildi", "Saved IOC JSON"),
-                                iocs_path.display()
-                            ));
-                        }
-                        Err(err) => {
-                            app.last_error = Some(err.to_string());
-                        }
-                    }
+                    save_dashboard_artifact(
+                        app,
+                        &run_dir,
+                        "iocs.json",
+                        render_iocs_json(&outcome.report),
+                        "IOC JSON kaydedildi",
+                        "Saved IOC JSON",
+                    );
                 }
                 if ui.button("SARIF 2.1").clicked() {
                     let run_dir = outcome.html_report_path.parent().map_or_else(
                         || app.output_dir.join(&outcome.case_id),
                         std::path::Path::to_path_buf,
                     );
-                    let sarif_path = run_dir.join("sarif-report.json");
-                    match std::fs::write(&sarif_path, render_sarif_report(&outcome.report)) {
-                        Ok(()) => {
-                            app.status_toast = Some(format!(
-                                "{}: {}",
-                                t(lang, "SARIF 2.1 kaydedildi", "Saved SARIF 2.1"),
-                                sarif_path.display()
-                            ));
-                        }
-                        Err(err) => {
-                            app.last_error = Some(err.to_string());
-                        }
-                    }
+                    save_dashboard_artifact(
+                        app,
+                        &run_dir,
+                        "sarif-report.json",
+                        render_sarif_report(&outcome.report),
+                        "SARIF 2.1 kaydedildi",
+                        "Saved SARIF 2.1",
+                    );
                 }
                 if ui.button(t(lang, "Klasör Aç", "Open Folder")).clicked() {
                     if let Some(dir) = outcome.html_report_path.parent() {

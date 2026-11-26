@@ -219,6 +219,33 @@ pub fn render_findings(app: &mut KineDexApp, ui: &mut egui::Ui) {
     }
 }
 
+fn save_ioc_artifact_dialog(
+    app: &mut KineDexApp,
+    default_name: &str,
+    content: String,
+    tr_label: &str,
+    en_label: &str,
+    err_prefix: &str,
+) {
+    if let Some(path) = rfd::FileDialog::new()
+        .set_file_name(default_name)
+        .save_file()
+    {
+        match std::fs::write(&path, content) {
+            Ok(()) => {
+                app.status_toast = Some(format!(
+                    "{}: {}",
+                    t(app.lang, tr_label, en_label),
+                    path.display()
+                ));
+            }
+            Err(err) => {
+                app.last_error = Some(format!("{err_prefix}: {err}"));
+            }
+        }
+    }
+}
+
 pub fn render_iocs(app: &mut KineDexApp, ui: &mut egui::Ui) {
     let pal = app.palette;
     let lang = app.lang;
@@ -246,22 +273,15 @@ pub fn render_iocs(app: &mut KineDexApp, ui: &mut egui::Ui) {
             if ui
                 .button(t(lang, "STIX 2.1 Kaydet", "Save STIX 2.1"))
                 .clicked()
-                && let Some(path) = rfd::FileDialog::new()
-                    .set_file_name("stix-bundle.json")
-                    .save_file()
             {
-                match std::fs::write(&path, render_stix_bundle(&report)) {
-                    Ok(()) => {
-                        app.status_toast = Some(format!(
-                            "{}: {}",
-                            t(lang, "STIX 2.1 kaydedildi", "STIX 2.1 saved"),
-                            path.display()
-                        ));
-                    }
-                    Err(err) => {
-                        app.last_error = Some(format!("STIX error: {err}"));
-                    }
-                }
+                save_ioc_artifact_dialog(
+                    app,
+                    "stix-bundle.json",
+                    render_stix_bundle(&report),
+                    "STIX 2.1 kaydedildi",
+                    "STIX 2.1 saved",
+                    "STIX error",
+                );
             }
             if ui
                 .button(t(lang, "Defanged IOC Kopyala", "Copy Defanged IOCs"))
@@ -294,20 +314,15 @@ pub fn render_iocs(app: &mut KineDexApp, ui: &mut egui::Ui) {
             if ui
                 .button(t(lang, "YARA Kuralı Kaydet", "Save YARA Rule"))
                 .clicked()
-                && let Some(path) = rfd::FileDialog::new().set_file_name("rule.yar").save_file()
             {
-                match std::fs::write(&path, render_yara_rule(&report)) {
-                    Ok(()) => {
-                        app.status_toast = Some(format!(
-                            "{}: {}",
-                            t(lang, "YARA kuralı kaydedildi", "YARA rule saved"),
-                            path.display()
-                        ));
-                    }
-                    Err(err) => {
-                        app.last_error = Some(format!("YARA error: {err}"));
-                    }
-                }
+                save_ioc_artifact_dialog(
+                    app,
+                    "rule.yar",
+                    render_yara_rule(&report),
+                    "YARA kuralı kaydedildi",
+                    "YARA rule saved",
+                    "YARA error",
+                );
             }
             if ui.button(t(lang, "YARA Kopyala", "Copy YARA")).clicked() {
                 ui.ctx().copy_text(render_yara_rule(&report));
@@ -334,86 +349,54 @@ pub fn render_iocs(app: &mut KineDexApp, ui: &mut egui::Ui) {
             if ui
                 .button(t(lang, "ATT&CK Navigator Kaydet", "Save ATT&CK Navigator"))
                 .clicked()
-                && let Some(path) = rfd::FileDialog::new()
-                    .set_file_name("attack-layer.json")
-                    .save_file()
             {
-                match std::fs::write(&path, render_attack_navigator_layer(&report)) {
-                    Ok(()) => {
-                        app.status_toast = Some(format!(
-                            "{}: {}",
-                            t(
-                                lang,
-                                "ATT&CK Navigator kaydedildi",
-                                "ATT&CK Navigator saved"
-                            ),
-                            path.display()
-                        ));
-                    }
-                    Err(err) => {
-                        app.last_error = Some(format!("Navigator error: {err}"));
-                    }
-                }
+                save_ioc_artifact_dialog(
+                    app,
+                    "attack-layer.json",
+                    render_attack_navigator_layer(&report),
+                    "ATT&CK Navigator kaydedildi",
+                    "ATT&CK Navigator saved",
+                    "Navigator error",
+                );
             }
             if ui
                 .button(t(lang, "MISP JSON Kaydet", "Save MISP JSON"))
                 .clicked()
-                && let Some(path) = rfd::FileDialog::new()
-                    .set_file_name("misp-event.json")
-                    .save_file()
             {
-                match std::fs::write(&path, render_misp_event(&report)) {
-                    Ok(()) => {
-                        app.status_toast = Some(format!(
-                            "{}: {}",
-                            t(lang, "MISP JSON kaydedildi", "MISP JSON saved"),
-                            path.display()
-                        ));
-                    }
-                    Err(err) => {
-                        app.last_error = Some(format!("MISP error: {err}"));
-                    }
-                }
+                save_ioc_artifact_dialog(
+                    app,
+                    "misp-event.json",
+                    render_misp_event(&report),
+                    "MISP JSON kaydedildi",
+                    "MISP JSON saved",
+                    "MISP error",
+                );
             }
             if ui
                 .button(t(lang, "IOC JSON Kaydet", "Save IOC JSON"))
                 .clicked()
-                && let Some(path) = rfd::FileDialog::new()
-                    .set_file_name("iocs.json")
-                    .save_file()
             {
-                match std::fs::write(&path, render_iocs_json(&report)) {
-                    Ok(()) => {
-                        app.status_toast = Some(format!(
-                            "{}: {}",
-                            t(lang, "IOC JSON kaydedildi", "IOC JSON saved"),
-                            path.display()
-                        ));
-                    }
-                    Err(err) => {
-                        app.last_error = Some(format!("IOC JSON error: {err}"));
-                    }
-                }
+                save_ioc_artifact_dialog(
+                    app,
+                    "iocs.json",
+                    render_iocs_json(&report),
+                    "IOC JSON kaydedildi",
+                    "IOC JSON saved",
+                    "IOC JSON error",
+                );
             }
             if ui
                 .button(t(lang, "SARIF 2.1 Kaydet", "Save SARIF 2.1"))
                 .clicked()
-                && let Some(path) = rfd::FileDialog::new()
-                    .set_file_name("sarif-report.json")
-                    .save_file()
             {
-                match std::fs::write(&path, render_sarif_report(&report)) {
-                    Ok(()) => {
-                        app.status_toast = Some(format!(
-                            "{}: {}",
-                            t(lang, "SARIF 2.1 kaydedildi", "SARIF 2.1 saved"),
-                            path.display()
-                        ));
-                    }
-                    Err(err) => {
-                        app.last_error = Some(format!("SARIF error: {err}"));
-                    }
-                }
+                save_ioc_artifact_dialog(
+                    app,
+                    "sarif-report.json",
+                    render_sarif_report(&report),
+                    "SARIF 2.1 kaydedildi",
+                    "SARIF 2.1 saved",
+                    "SARIF error",
+                );
             }
             if ui
                 .button(t(
@@ -567,13 +550,14 @@ pub fn render_pe_and_strings(app: &mut KineDexApp, ui: &mut egui::Ui) {
             }
             if pe.is_pe {
                 ui.monospace(format!(
-                    "AuthCode  : {} | Exports: {}",
+                    "AuthCode  : {} | Exports: {} | Delay-IAT: {} DLL",
                     if pe.has_authenticode {
                         t(lang, "İmzalı", "Signed")
                     } else {
                         t(lang, "İmzasız", "Unsigned")
                     },
-                    pe.exports.len()
+                    pe.exports.len(),
+                    pe.delay_imports.len()
                 ));
                 if pe.overlay_bytes > 0 {
                     ui.monospace(format!(
@@ -768,6 +752,45 @@ pub fn render_pe_and_strings(app: &mut KineDexApp, ui: &mut egui::Ui) {
                     .max_height(180.0)
                     .show(ui, |ui| {
                         for imp in &pe.imports {
+                            let preview = if imp.functions.len() > 24 {
+                                format!(
+                                    "{}, ... (+{})",
+                                    imp.functions[..24].join(", "),
+                                    imp.functions.len() - 24
+                                )
+                            } else {
+                                imp.functions.join(", ")
+                            };
+                            ui.monospace(format!(
+                                "• {} ({}): {}",
+                                imp.dll,
+                                imp.functions.len(),
+                                preview
+                            ));
+                        }
+                    });
+            });
+        }
+        if !pe.delay_imports.is_empty() {
+            ui.add_space(8.0);
+            card_frame(pal).show(ui, |ui| {
+                let total_fns: usize = pe.delay_imports.iter().map(|d| d.functions.len()).sum();
+                ui.strong(format!(
+                    "{} ({} DLL / {} fn)",
+                    t(
+                        lang,
+                        "PE Gecikmeli İçe Aktarma Tablosu (Delay-Load IAT)",
+                        "PE Delay-Load Import Table"
+                    ),
+                    pe.delay_imports.len(),
+                    total_fns
+                ));
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("pe_delay_iat_scroll")
+                    .max_height(150.0)
+                    .show(ui, |ui| {
+                        for imp in &pe.delay_imports {
                             let preview = if imp.functions.len() > 24 {
                                 format!(
                                     "{}, ... (+{})",

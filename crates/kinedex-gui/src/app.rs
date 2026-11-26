@@ -6,8 +6,8 @@ use crate::widgets::{card_frame, load_bmp_texture, pill_badge};
 use eframe::egui;
 use kinedex_analyzer::rules::{RuleDefinition, load_rules};
 use kinedex_analyzer::{
-    AnalysisReport, PeMetadata, Severity, StaticIndicators, extract_static_indicators,
-    inspect_pe_bytes, reevaluate_report, render_all_soc_artifacts, render_html_report,
+    AnalysisReport, PeMetadata, Severity, StaticIndicators, StaticTriageSummary, reevaluate_report,
+    render_all_soc_artifacts, render_html_report, triage_sample,
 };
 use kinedex_ecosystem::{
     EcosystemTools, VespDexCaptureV1, discover_ecosystem_tools, parse_asphdex_static_summary,
@@ -16,7 +16,7 @@ use kinedex_ecosystem::{
 use kinedex_network::NetworkMode;
 use kinedex_orchestrator::{
     AnalysisOutcome, AnalysisRequest, AnalysisStage, CancellationHandle, Orchestrator,
-    OrchestratorEvent, cancellation_pair, compute_sha256_hex,
+    OrchestratorEvent, cancellation_pair,
 };
 use kinedex_protocol::{EventKind, ExecutionPolicy, TelemetryEvent, TelemetrySource};
 use kinedex_vm::{
@@ -100,6 +100,7 @@ pub struct KineDexApp {
     pub sample_size: Option<usize>,
     pub static_pe: Option<PeMetadata>,
     pub static_indicators: Option<StaticIndicators>,
+    pub static_triage: Option<StaticTriageSummary>,
     pub string_filter: String,
     _demo_tempfile: Option<tempfile::NamedTempFile>,
 
@@ -199,6 +200,7 @@ impl KineDexApp {
             sample_size: None,
             static_pe: None,
             static_indicators: None,
+            static_triage: None,
             string_filter: String::new(),
             _demo_tempfile: None,
             backend: cfg.backend,
@@ -438,10 +440,16 @@ impl KineDexApp {
         self.status_toast = None;
         match std::fs::read(&path) {
             Ok(bytes) => {
-                self.sample_sha256 = Some(compute_sha256_hex(&bytes));
-                self.sample_size = Some(bytes.len());
-                self.static_pe = Some(inspect_pe_bytes(&bytes));
-                self.static_indicators = Some(extract_static_indicators(&bytes));
+                let sample_name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("sample.bin");
+                let triage = triage_sample(sample_name, &bytes);
+                self.sample_sha256 = Some(triage.sample_sha256.clone());
+                self.sample_size = Some(triage.sample_size_bytes);
+                self.static_pe = Some(triage.pe.clone());
+                self.static_indicators = Some(triage.indicators.clone());
+                self.static_triage = Some(triage);
                 self.sample_path = Some(path);
             }
             Err(err) => {
@@ -618,6 +626,7 @@ impl KineDexApp {
         self.sample_size = Some(report.sample_size_bytes);
         self.static_pe = report.static_pe.clone();
         self.static_indicators = None;
+        self.static_triage = None;
         self.sample_path = None;
         let beh_path = run_dir.join("behavior.json");
         let banshee_path = run_dir.join("banshee-iocs.json");

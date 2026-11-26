@@ -1,6 +1,6 @@
-use crate::app::KineDexApp;
-use crate::i18n::{Lang, t};
-use crate::widgets::{card_frame, draw_dropzone_border};
+use crate::app::{KineDexApp, NavPanel};
+use crate::i18n::{Lang, t, verdict_label};
+use crate::widgets::{card_frame, draw_dropzone_border, pill_badge};
 use eframe::egui;
 use kinedex_vm::{SandboxPreset, VmBackendKind};
 
@@ -129,6 +129,73 @@ pub fn render(app: &mut KineDexApp, ui: &mut egui::Ui, ctx: &egui::Context, hove
         });
     });
     draw_dropzone_border(ui, drop_resp.response.rect, hovering, pal);
+
+    if let Some(tri) = app.static_triage.clone() {
+        ui.add_space(10.0);
+        card_frame(pal).show(ui, |ui| {
+            let score_col = if tri.risk_score >= 70 {
+                pal.error
+            } else if tri.risk_score >= 35 {
+                pal.warn
+            } else {
+                pal.accent
+            };
+            ui.horizontal_wrapped(|ui| {
+                pill_badge(
+                    ui,
+                    &format!("{} {}/100", t(lang, "STATİK", "STATIC"), tri.risk_score),
+                    score_col,
+                    score_col,
+                    pal.active,
+                );
+                ui.strong(&tri.sample_name);
+                ui.label(
+                    egui::RichText::new(verdict_label(lang, tri.risk_score))
+                        .size(12.0)
+                        .color(pal.muted),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .small_button(t(lang, "PE & Stringler ↗", "PE & Strings ↗"))
+                        .clicked()
+                    {
+                        app.active_panel = NavPanel::PeAndStrings;
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            let pe_line = if tri.pe.is_pe {
+                format!(
+                    "PE: {} | {} | ASLR={} DEP={} CFG={} | IAT={} | Delay-IAT={} | {}: {}",
+                    tri.pe.arch,
+                    tri.pe.subsystem,
+                    tri.pe.mitigations.aslr,
+                    tri.pe.mitigations.dep_nx,
+                    tri.pe.mitigations.cfg,
+                    tri.pe.imports.len(),
+                    tri.pe.delay_imports.len(),
+                    t(lang, "Statik Bulgu", "Static Findings"),
+                    tri.findings.len()
+                )
+            } else {
+                format!(
+                    "non-pe | entropy={:.2} | {}: {}",
+                    tri.pe.file_entropy,
+                    t(lang, "Statik Bulgu", "Static Findings"),
+                    tri.findings.len()
+                )
+            };
+            ui.monospace(pe_line);
+            if !tri.capabilities.is_empty() {
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    for cap in &tri.capabilities {
+                        pill_badge(ui, cap, pal.info, pal.line_hot, pal.surface);
+                    }
+                });
+            }
+        });
+    }
 
     ui.add_space(12.0);
     ui.columns(2, |cols| {

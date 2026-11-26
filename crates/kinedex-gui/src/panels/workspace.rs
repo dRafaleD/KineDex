@@ -464,6 +464,10 @@ fn diff_summary_rows<'a>(
             added_in_b(&rep_a.tags, &rep_b.tags),
         ),
         (
+            t(lang, "B'deki Yeni Kapasiteler", "New Capabilities in B"),
+            added_in_b(&rep_a.capabilities, &rep_b.capabilities),
+        ),
+        (
             t(lang, "B'deki Yeni JA3", "New JA3 Hashes in B"),
             added_in_b(&rep_a.iocs.ja3_hashes, &rep_b.iocs.ja3_hashes),
         ),

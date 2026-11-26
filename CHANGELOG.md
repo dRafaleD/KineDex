@@ -2,6 +2,16 @@
 
 Tüm önemli KineDex değişiklikleri bu dosyada belgelenir.
 
+## [1.2.0] - 2026-11-26
+### Added
+- **Canlı Guest Konsol Çıktısı Akışı (`kinedex-protocol`, `kinedex-guest-agent`, `kinedex-orchestrator`):** Çocuk süreç `stdout`/`stderr` akışları `Stdio::piped()` ile yakalanır, UTF-8 sınırlarına göre temizlenerek `WireMessage::ConsoleOutput` ile Host'a gönderilir (`4 KiB` parça / `64 KiB` tavan), `console-output.log` dosyasına yazılır ve `AnalysisReport.console_preview` olarak Markdown, HTML ve GUI'de gösterilir
+- **Modüler Saf Rust Analizör (`pe.rs` & `report_html.rs`):** `#![forbid(unsafe_code)]` güvencesini koruyarak PE ayrıştırıcıyı `pe.rs` modülüne, self-contained HTML rapor motorunu `report_html.rs` modülüne ayırma; HTML zaman çizelgesine anlık `#kdx-search` metin araması ve olay kaynağı köken rozeti (`[ETW]`/`[HOOK]`/`[AGENT]`/`[NET]`/`[SIM]`) sütunu ekleme
+- **Makine Dostu `doctor --json`, GUI Konsol Kartı & Zenginleştirilmiş Run Diff:** `kinedex doctor --json` ile JSON ortam/ekosistem raporu (`EcosystemTools` serde desteği), GUI **Rapor & Ekosistem** sekmesinde kopyalanabilir/açılabilir **Örnek Konsol Çıktısı (Stdout / Stderr)** kartı ve CLI `diff` + GUI **Run Diff** içinde `tags`, `ja3_hashes`, `http_requests` ve `mutexes_and_pipes` farkları
+
+### Fixed
+- **Orkestratör Dayanıklılığı & HTML Filtre Seçici Düzeltmesi:** Vaka klasörü yeniden kullanılmadan önce eski ekran görüntüsü, artifact, konsol günlüğü, PCAP ve suite JSON dosyalarını temizleyen `prepare_clean_run_dir`; başarısız `vm.start()` sonrası temizlik + snapshot kurtarma; `spawn_blocking` üzerinde bloklamayan VespDex/Banshee/AsphDex yürütme ve `report.html` içindeki global `tbody tr` yerine scoped `#kdx-timeline-body tr` filtre seçicisi + Authenticode sertifika dizini sınır denetimi (`cert_size >= 8` ve taşma kontrolü)
+- **Tek Kaynaklı MITRE Taktik Eşleme:** GUI `analysis.rs` içindeki yinelenen `mitre_tactic` işlevi kaldırılarak `kinedex_analyzer::classify_mitre_tactic` ortak kaynağına bağlandı
+
 ## [1.1.0] - 2026-11-26
 ### Added
 - **TLS JA3 MD5 Parmak İzi & HTTP/Mutex IOC Çıkarımı (`kinedex-network`, `kinedex-analyzer`):** Saf Rust RFC 1321 MD5 (`md5_hex`) ile standart 32 karakterli `ja3_hash` üretimi (`tls-sni:... ja3_hash=...`); `ExtractedIocs` altında yapısal `httpRequests`, `ja3Hashes` ve `mutexesAndPipes` (`\\.\pipe\...`, `Global\`/`Local\`) + MISP (`ja3-fingerprint-md5`, `mutex`), HTML, Markdown ve `iocs-defanged.txt` entegrasyonu

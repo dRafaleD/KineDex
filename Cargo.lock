@@ -1247,7 +1247,7 @@ checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 
 [[package]]
 name = "kinedex-analyzer"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "kinedex-protocol",
  "serde",
@@ -1258,7 +1258,7 @@ dependencies = [
 
 [[package]]
 name = "kinedex-cli"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1275,7 +1275,7 @@ dependencies = [
 
 [[package]]
 name = "kinedex-ecosystem"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "kinedex-protocol",
  "serde",
@@ -1286,7 +1286,7 @@ dependencies = [
 
 [[package]]
 name = "kinedex-guest-agent"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1303,7 +1303,7 @@ dependencies = [
 
 [[package]]
 name = "kinedex-gui"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "anyhow",
  "eframe",
@@ -1323,7 +1323,7 @@ dependencies = [
 
 [[package]]
 name = "kinedex-network"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "kinedex-protocol",
  "serde",
@@ -1335,7 +1335,7 @@ dependencies = [
 
 [[package]]
 name = "kinedex-orchestrator"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "kinedex-analyzer",
  "kinedex-ecosystem",
@@ -1355,7 +1355,7 @@ dependencies = [
 
 [[package]]
 name = "kinedex-protocol"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1367,7 +1367,7 @@ dependencies = [
 
 [[package]]
 name = "kinedex-vm"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "serde",
  "thiserror 2.0.21",

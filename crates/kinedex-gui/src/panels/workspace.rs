@@ -708,6 +708,21 @@ pub fn render_settings(app: &mut KineDexApp, ui: &mut egui::Ui) {
             ui.label("Snapshot:");
             changed |= ui.text_edit_singleline(&mut app.snapshot_name).changed();
         });
+        ui.horizontal(|ui| {
+            ui.label("QEMU Disk (.qcow2):");
+            changed |= ui
+                .add(
+                    egui::TextEdit::singleline(&mut app.qemu_disk_image)
+                        .hint_text(r"C:\vms\win11-sandbox.qcow2"),
+                )
+                .changed();
+        });
+        ui.horizontal(|ui| {
+            ui.label("QEMU QMP:");
+            changed |= ui
+                .add(egui::TextEdit::singleline(&mut app.qemu_qmp_addr).hint_text("127.0.0.1:4444"))
+                .changed();
+        });
         changed |= ui
             .add(egui::Slider::new(&mut app.timeout_secs, 5..=300).text("Timeout (sn)"))
             .changed();
@@ -777,6 +792,29 @@ pub fn render_settings(app: &mut KineDexApp, ui: &mut egui::Ui) {
                 app.compare_run_a = None;
                 app.compare_run_b = None;
                 changed = true;
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .button(t(lang, "VM Ön-Kontrol Çalıştır", "Run VM Pre-Flight"))
+                .clicked()
+            {
+                app.run_vm_preflight(ui.ctx());
+            }
+            if let Some(health) = &app.vm_preflight {
+                let col = if health.available {
+                    pal.accent
+                } else {
+                    pal.error
+                };
+                ui.colored_label(
+                    col,
+                    format!(
+                        "[{}] {}",
+                        if health.available { "OK" } else { "HATA" },
+                        health.detail
+                    ),
+                );
             }
         });
         if changed {

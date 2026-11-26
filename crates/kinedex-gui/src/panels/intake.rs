@@ -1,8 +1,8 @@
 use crate::app::KineDexApp;
-use crate::i18n::t;
+use crate::i18n::{Lang, t};
 use crate::widgets::{card_frame, draw_dropzone_border};
 use eframe::egui;
-use kinedex_vm::VmBackendKind;
+use kinedex_vm::{SandboxPreset, VmBackendKind};
 
 pub fn render(app: &mut KineDexApp, ui: &mut egui::Ui, ctx: &egui::Context, hovering: bool) {
     let pal = app.palette;
@@ -192,6 +192,31 @@ pub fn render(app: &mut KineDexApp, ui: &mut egui::Ui, ctx: &egui::Context, hove
                     }
                 });
             ui.add_space(6.0);
+            ui.label(
+                egui::RichText::new(t(lang, "Analiz Profili:", "Analysis Preset:"))
+                    .size(11.5)
+                    .color(pal.muted),
+            );
+            ui.horizontal_wrapped(|ui| {
+                for preset in [
+                    SandboxPreset::QuickTriage,
+                    SandboxPreset::Standard,
+                    SandboxPreset::DeepAnalysis,
+                    SandboxPreset::OfflineStatic,
+                ] {
+                    let label = match lang {
+                        Lang::Tr => preset.label_tr(),
+                        Lang::En => preset.label_en(),
+                    };
+                    if ui
+                        .selectable_label(app.active_preset == Some(preset), label)
+                        .clicked()
+                    {
+                        app.apply_preset(preset);
+                    }
+                }
+            });
+            ui.add_space(6.0);
             changed |= ui
                 .checkbox(
                     &mut app.network_isolated,
@@ -269,14 +294,22 @@ pub fn render(app: &mut KineDexApp, ui: &mut egui::Ui, ctx: &egui::Context, hove
     if app.backend != VmBackendKind::DryRun {
         ui.add_space(10.0);
         card_frame(pal).show(ui, |ui| {
-            ui.strong(
-                egui::RichText::new(t(
-                    lang,
-                    "VM Ön-Kontrol Uyarısı (Canlı Sandbox)",
-                    "VM Pre-Flight Check (Live Sandbox)",
-                ))
-                .color(pal.warn),
-            );
+            ui.horizontal_wrapped(|ui| {
+                ui.strong(
+                    egui::RichText::new(t(
+                        lang,
+                        "VM Ön-Kontrol Uyarısı (Canlı Sandbox)",
+                        "VM Pre-Flight Check (Live Sandbox)",
+                    ))
+                    .color(pal.warn),
+                );
+                if ui
+                    .button(t(lang, "Ön-Kontrol Çalıştır", "Run Pre-Flight"))
+                    .clicked()
+                {
+                    app.run_vm_preflight(ctx);
+                }
+            });
             ui.add_space(4.0);
             let sinkhole_txt = if app.network_isolated {
                 t(lang, "aktif (izole)", "enabled (isolated)")
@@ -290,6 +323,21 @@ pub fn render(app: &mut KineDexApp, ui: &mut egui::Ui, ctx: &egui::Context, hove
                 app.snapshot_name,
                 sinkhole_txt
             ));
+            if let Some(health) = &app.vm_preflight {
+                let col = if health.available {
+                    pal.accent
+                } else {
+                    pal.error
+                };
+                ui.colored_label(
+                    col,
+                    format!(
+                        "[{}] {}",
+                        if health.available { "OK" } else { "HATA" },
+                        health.detail
+                    ),
+                );
+            }
             ui.label(
                 egui::RichText::new(t(
                     lang,

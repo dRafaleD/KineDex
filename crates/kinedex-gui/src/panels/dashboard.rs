@@ -228,6 +228,28 @@ pub fn render(app: &mut KineDexApp, ui: &mut egui::Ui) {
         });
     }
 
+    if !outcome.report.score_breakdown.is_empty() {
+        ui.add_space(10.0);
+        card_frame(pal).show(ui, |ui| {
+            ui.strong(t(
+                lang,
+                "Risk Skoru Dağılımı (Kural Katkısı)",
+                "Risk Score Breakdown (Rule Contributions)",
+            ));
+            ui.add_space(4.0);
+            for item in &outcome.report.score_breakdown {
+                let col = severity_color(item.severity, pal);
+                ui.horizontal_wrapped(|ui| {
+                    pill_badge(ui, &format!("+{}", item.weight), col, col, pal.active);
+                    ui.monospace(format!(
+                        "{:<12} | {:<7} | {}",
+                        item.rule_id, item.category, item.mitre_technique
+                    ));
+                });
+            }
+        });
+    }
+
     let techniques: BTreeSet<&str> = outcome
         .report
         .findings

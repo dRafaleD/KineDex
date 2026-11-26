@@ -23,6 +23,10 @@ pub struct AppConfig {
     pub run_banshee: bool,
     pub run_asphdex_static: bool,
     pub output_dir: PathBuf,
+    #[serde(default)]
+    pub qemu_disk_image: String,
+    #[serde(default)]
+    pub qemu_qmp_addr: String,
 }
 
 impl Default for AppConfig {
@@ -39,6 +43,8 @@ impl Default for AppConfig {
             run_banshee: true,
             run_asphdex_static: true,
             output_dir: default_output_dir(),
+            qemu_disk_image: String::new(),
+            qemu_qmp_addr: String::new(),
         }
     }
 }

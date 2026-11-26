@@ -10,7 +10,9 @@ use kinedex_ecosystem::{VespDexCaptureV1, discover_ecosystem_tools, validate_ves
 use kinedex_network::NetworkMode;
 use kinedex_orchestrator::{AnalysisRequest, Orchestrator, OrchestratorEvent};
 use kinedex_protocol::ExecutionPolicy;
-use kinedex_vm::{VmBackendKind, VmConfig, probe_hypervisors};
+use kinedex_vm::{
+    SandboxPreset, VmBackendKind, VmConfig, probe_hypervisors, verify_vm_prerequisites,
+};
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -49,6 +51,48 @@ impl From<BackendArg> for VmBackendKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum ProfileArg {
+    Quick,
+    Standard,
+    Deep,
+    Offline,
+}
+
+impl From<ProfileArg> for SandboxPreset {
+    fn from(val: ProfileArg) -> Self {
+        match val {
+            ProfileArg::Quick => Self::QuickTriage,
+            ProfileArg::Standard => Self::Standard,
+            ProfileArg::Deep => Self::DeepAnalysis,
+            ProfileArg::Offline => Self::OfflineStatic,
+        }
+    }
+}
+
+fn resolve_execution_settings(
+    profile: Option<ProfileArg>,
+    timeout: Option<u64>,
+    no_network: bool,
+) -> (u64, NetworkMode, bool, bool) {
+    let preset = profile.map(SandboxPreset::from);
+    let resolved_timeout =
+        timeout.unwrap_or_else(|| preset.map_or(30, SandboxPreset::timeout_secs));
+    let network_mode = if no_network || preset == Some(SandboxPreset::OfflineStatic) {
+        NetworkMode::Disabled
+    } else {
+        NetworkMode::HostOnlySinkhole
+    };
+    let capture_screenshots = preset.is_none_or(SandboxPreset::capture_screenshots);
+    let collect_artifacts = preset.is_none_or(SandboxPreset::collect_artifacts);
+    (
+        resolved_timeout,
+        network_mode,
+        capture_screenshots,
+        collect_artifacts,
+    )
+}
+
 #[derive(Debug, Subcommand)]
 enum Commands {
     /// Analyze a sample inside an isolated VM (defaults to safe dry-run simulator)
@@ -57,12 +101,18 @@ enum Commands {
         sample: PathBuf,
         #[arg(long, value_enum, default_value_t = BackendArg::DryRun)]
         backend: BackendArg,
+        #[arg(long, value_enum)]
+        profile: Option<ProfileArg>,
         #[arg(long, default_value = "kinedex-win11-sandbox")]
         vm: String,
         #[arg(long, default_value = "clean-base")]
         snapshot: String,
-        #[arg(long, default_value_t = 30)]
-        timeout: u64,
+        #[arg(long)]
+        qemu_disk: Option<String>,
+        #[arg(long)]
+        qemu_qmp: Option<String>,
+        #[arg(long)]
+        timeout: Option<u64>,
         #[arg(long, default_value = "./runs")]
         out: PathBuf,
         #[arg(long)]
@@ -81,8 +131,19 @@ enum Commands {
         #[arg(long = "arg")]
         args: Vec<String>,
     },
-    /// Probe hypervisors and sibling Dex ecosystem tools (AsphDex, VespDex, Banshee)
-    Doctor,
+    /// Probe hypervisors, sibling Dex ecosystem tools, and optional live VM prerequisites
+    Doctor {
+        #[arg(long, value_enum)]
+        backend: Option<BackendArg>,
+        #[arg(long, default_value = "kinedex-win11-sandbox")]
+        vm: String,
+        #[arg(long, default_value = "clean-base")]
+        snapshot: String,
+        #[arg(long)]
+        qemu_disk: Option<String>,
+        #[arg(long)]
+        qemu_qmp: Option<String>,
+    },
     /// Validate a VespDex v1 capture.json file
     Validate { capture_file: PathBuf },
     /// Export an analysis run as STIX 2.1 bundle, defanged IOCs, Markdown, YARA, or Sigma rule
@@ -101,12 +162,18 @@ enum Commands {
         inputs: Vec<PathBuf>,
         #[arg(long, value_enum, default_value_t = BackendArg::DryRun)]
         backend: BackendArg,
+        #[arg(long, value_enum)]
+        profile: Option<ProfileArg>,
         #[arg(long, default_value = "kinedex-win11-sandbox")]
         vm: String,
         #[arg(long, default_value = "clean-base")]
         snapshot: String,
-        #[arg(long, default_value_t = 30)]
-        timeout: u64,
+        #[arg(long)]
+        qemu_disk: Option<String>,
+        #[arg(long)]
+        qemu_qmp: Option<String>,
+        #[arg(long)]
+        timeout: Option<u64>,
         #[arg(long, default_value = "./runs")]
         out: PathBuf,
         #[arg(long)]
@@ -185,8 +252,11 @@ async fn main() -> Result<()> {
         Commands::Analyze {
             sample,
             backend,
+            profile,
             vm,
             snapshot,
+            qemu_disk,
+            qemu_qmp,
             timeout,
             out,
             case_id,
@@ -196,6 +266,8 @@ async fn main() -> Result<()> {
             suite,
             args,
         } => {
+            let (resolved_timeout, network_mode, capture_screenshots, collect_artifacts) =
+                resolve_execution_settings(profile, timeout, no_network);
             let req = AnalysisRequest {
                 sample_path: sample,
                 case_id,
@@ -203,20 +275,18 @@ async fn main() -> Result<()> {
                 vm_config: VmConfig {
                     vm_name: vm,
                     snapshot_name: snapshot,
+                    qemu_disk_image: qemu_disk.filter(|s| !s.trim().is_empty()),
+                    qemu_qmp_addr: qemu_qmp.filter(|s| !s.trim().is_empty()),
                     ..Default::default()
                 },
-                network_mode: if no_network {
-                    NetworkMode::Disabled
-                } else {
-                    NetworkMode::HostOnlySinkhole
-                },
+                network_mode,
                 agent_listen_addr: listen,
                 agent_connect_timeout_secs: 30,
                 execution_policy: ExecutionPolicy {
-                    timeout_secs: timeout,
+                    timeout_secs: resolved_timeout,
                     args,
-                    capture_screenshots: true,
-                    collect_artifacts: true,
+                    capture_screenshots,
+                    collect_artifacts,
                 },
                 output_dir: out,
                 run_vespdex: vespdex || suite,
@@ -317,7 +387,13 @@ async fn main() -> Result<()> {
                 );
             }
         }
-        Commands::Doctor => {
+        Commands::Doctor {
+            backend,
+            vm,
+            snapshot,
+            qemu_disk,
+            qemu_qmp,
+        } => {
             println!("=== KineDex Ortam & Hypervisor Kontrolü ===");
             for health in probe_hypervisors().await {
                 let status = if health.available { "OK" } else { "YOK" };
@@ -326,6 +402,20 @@ async fn main() -> Result<()> {
                     health.backend.label(),
                     health.detail
                 );
+            }
+            if let Some(target_backend) = backend {
+                let kind: VmBackendKind = target_backend.into();
+                let cfg = VmConfig {
+                    vm_name: vm,
+                    snapshot_name: snapshot,
+                    qemu_disk_image: qemu_disk.filter(|s| !s.trim().is_empty()),
+                    qemu_qmp_addr: qemu_qmp.filter(|s| !s.trim().is_empty()),
+                    ..Default::default()
+                };
+                let pre = verify_vm_prerequisites(kind, &cfg).await;
+                let st = if pre.available { "OK" } else { "HATA" };
+                println!("\n=== VM Ön-Kontrol (Pre-Flight) ===");
+                println!("[{st:4}] {:<34} - {}", pre.backend.label(), pre.detail);
             }
             println!("\n=== Dex Ekosistemi (Kardeş Araçlar) ===");
             let tools = discover_ecosystem_tools();
@@ -396,8 +486,11 @@ async fn main() -> Result<()> {
         Commands::Batch {
             inputs,
             backend,
+            profile,
             vm,
             snapshot,
+            qemu_disk,
+            qemu_qmp,
             timeout,
             out,
             no_network,
@@ -411,10 +504,13 @@ async fn main() -> Result<()> {
                 .with_context(|| format!("failed to create {}", out.display()))?;
 
             let mut summary_rows = Vec::with_capacity(targets.len());
+            let (resolved_timeout, network_mode, capture_screenshots, collect_artifacts) =
+                resolve_execution_settings(profile, timeout, no_network);
             println!(
-                "=== KineDex Batch Triage ({} samples, backend={:?}) ===",
+                "=== KineDex Batch Triage ({} samples, backend={:?}, timeout={}s) ===",
                 targets.len(),
-                backend
+                backend,
+                resolved_timeout
             );
             println!(
                 "{:<32} | {:>7} | {:>8} | {:<18} | Case ID",
@@ -423,11 +519,8 @@ async fn main() -> Result<()> {
             println!("{}", "-".repeat(92));
 
             let backend_kind: VmBackendKind = backend.into();
-            let network_mode = if no_network {
-                NetworkMode::Disabled
-            } else {
-                NetworkMode::HostOnlySinkhole
-            };
+            let vm_disk = qemu_disk.filter(|s| !s.trim().is_empty());
+            let vm_qmp = qemu_qmp.filter(|s| !s.trim().is_empty());
 
             for sample_path in targets {
                 let name = sample_path
@@ -442,16 +535,18 @@ async fn main() -> Result<()> {
                     vm_config: VmConfig {
                         vm_name: vm.clone(),
                         snapshot_name: snapshot.clone(),
+                        qemu_disk_image: vm_disk.clone(),
+                        qemu_qmp_addr: vm_qmp.clone(),
                         ..Default::default()
                     },
                     network_mode,
                     agent_listen_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
                     agent_connect_timeout_secs: 30,
                     execution_policy: ExecutionPolicy {
-                        timeout_secs: timeout,
+                        timeout_secs: resolved_timeout,
                         args: Vec::new(),
-                        capture_screenshots: true,
-                        collect_artifacts: true,
+                        capture_screenshots,
+                        collect_artifacts,
                     },
                     output_dir: out.clone(),
                     run_vespdex: suite,
@@ -934,6 +1029,26 @@ mod tests {
     fn validates_embedded_repo_rules_directory() {
         let repo_rules = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rules");
         validate_rules_dir(&repo_rules).expect("default_rules.json validates cleanly");
+    }
+
+    #[test]
+    fn profile_arg_maps_to_expected_sandbox_presets_and_settings() {
+        assert_eq!(
+            resolve_execution_settings(Some(ProfileArg::Quick), None, false),
+            (15, NetworkMode::HostOnlySinkhole, false, true)
+        );
+        assert_eq!(
+            resolve_execution_settings(Some(ProfileArg::Standard), None, false),
+            (45, NetworkMode::HostOnlySinkhole, true, true)
+        );
+        assert_eq!(
+            resolve_execution_settings(Some(ProfileArg::Deep), Some(90), false),
+            (90, NetworkMode::HostOnlySinkhole, true, true)
+        );
+        assert_eq!(
+            resolve_execution_settings(Some(ProfileArg::Offline), None, false),
+            (10, NetworkMode::Disabled, false, false)
+        );
     }
 
     #[test]

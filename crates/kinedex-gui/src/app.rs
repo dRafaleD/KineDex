@@ -19,7 +19,9 @@ use kinedex_orchestrator::{
     OrchestratorEvent, cancellation_pair, compute_sha256_hex,
 };
 use kinedex_protocol::{EventKind, ExecutionPolicy, TelemetryEvent, TelemetrySource};
-use kinedex_vm::{VmBackendKind, VmConfig, VmHealth, probe_hypervisors};
+use kinedex_vm::{
+    SandboxPreset, VmBackendKind, VmConfig, VmHealth, probe_hypervisors, verify_vm_prerequisites,
+};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -104,9 +106,14 @@ pub struct KineDexApp {
     pub backend: VmBackendKind,
     pub vm_name: String,
     pub snapshot_name: String,
+    pub qemu_disk_image: String,
+    pub qemu_qmp_addr: String,
     pub timeout_secs: u64,
     pub network_isolated: bool,
     pub capture_screenshots: bool,
+    pub active_preset: Option<SandboxPreset>,
+    pub vm_preflight: Option<VmHealth>,
+    preflight_rx: Option<tokio::sync::oneshot::Receiver<VmHealth>>,
     pub run_vespdex: bool,
     pub run_banshee: bool,
     pub run_asphdex_static: bool,
@@ -197,9 +204,14 @@ impl KineDexApp {
             backend: cfg.backend,
             vm_name: cfg.vm_name,
             snapshot_name: cfg.snapshot_name,
+            qemu_disk_image: cfg.qemu_disk_image,
+            qemu_qmp_addr: cfg.qemu_qmp_addr,
             timeout_secs: cfg.timeout_secs,
             network_isolated: cfg.network_isolated,
             capture_screenshots: cfg.capture_screenshots,
+            active_preset: None,
+            vm_preflight: None,
+            preflight_rx: None,
             run_vespdex: cfg.run_vespdex,
             run_banshee: cfg.run_banshee,
             run_asphdex_static: cfg.run_asphdex_static,
@@ -296,8 +308,57 @@ impl KineDexApp {
             run_banshee: self.run_banshee,
             run_asphdex_static: self.run_asphdex_static,
             output_dir: self.output_dir.clone(),
+            qemu_disk_image: self.qemu_disk_image.clone(),
+            qemu_qmp_addr: self.qemu_qmp_addr.clone(),
         }
         .save();
+    }
+
+    pub fn build_vm_config(&self) -> VmConfig {
+        let opt = |raw: &str| {
+            let trimmed = raw.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        };
+        VmConfig {
+            vm_name: self.vm_name.clone(),
+            snapshot_name: self.snapshot_name.clone(),
+            qemu_disk_image: opt(&self.qemu_disk_image),
+            qemu_qmp_addr: opt(&self.qemu_qmp_addr),
+            ..Default::default()
+        }
+    }
+
+    pub fn apply_preset(&mut self, preset: SandboxPreset) {
+        self.active_preset = Some(preset);
+        self.timeout_secs = preset.timeout_secs();
+        self.network_isolated = preset.network_isolated();
+        self.capture_screenshots = preset.capture_screenshots();
+        self.save_config();
+        let label = match self.lang {
+            Lang::Tr => preset.label_tr(),
+            Lang::En => preset.label_en(),
+        };
+        self.status_toast = Some(format!(
+            "{}: {label}",
+            t(
+                self.lang,
+                "Analiz profili uygulandı",
+                "Analysis preset applied"
+            )
+        ));
+    }
+
+    pub fn run_vm_preflight(&mut self, ctx: &egui::Context) {
+        let kind = self.backend;
+        let cfg = self.build_vm_config();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.preflight_rx = Some(rx);
+        let ctx_clone = ctx.clone();
+        self.runtime.spawn(async move {
+            let health = verify_vm_prerequisites(kind, &cfg).await;
+            let _ = tx.send(health);
+            ctx_clone.request_repaint();
+        });
     }
 
     pub fn enqueue_files(&mut self, paths: Vec<PathBuf>, ctx: &egui::Context) {
@@ -404,11 +465,7 @@ impl KineDexApp {
             sample_path,
             case_id: None,
             backend: self.backend,
-            vm_config: VmConfig {
-                vm_name: self.vm_name.clone(),
-                snapshot_name: self.snapshot_name.clone(),
-                ..Default::default()
-            },
+            vm_config: self.build_vm_config(),
             network_mode: if self.network_isolated {
                 NetworkMode::HostOnlySinkhole
             } else {
@@ -424,7 +481,9 @@ impl KineDexApp {
                     .map(str::to_string)
                     .collect(),
                 capture_screenshots: self.capture_screenshots,
-                collect_artifacts: true,
+                collect_artifacts: self
+                    .active_preset
+                    .is_none_or(SandboxPreset::collect_artifacts),
             },
             output_dir: self.output_dir.clone(),
             run_vespdex: self.run_vespdex && self.ecosystem.vespdex.is_some(),
@@ -629,6 +688,18 @@ impl KineDexApp {
                 Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
                 Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
                     self.hypervisor_rx = None;
+                }
+            }
+        }
+        if let Some(pf_rx) = &mut self.preflight_rx {
+            match pf_rx.try_recv() {
+                Ok(health) => {
+                    self.vm_preflight = Some(health);
+                    self.preflight_rx = None;
+                }
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                    self.preflight_rx = None;
                 }
             }
         }

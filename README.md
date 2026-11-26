@@ -5,7 +5,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/Rust-2024_Edition-000000?style=flat-square&logo=rust&logoColor=white" alt="Rust 2024">
   <img src="https://img.shields.io/badge/Platform-Windows_x64-0078D6?style=flat-square&logo=windows&logoColor=white" alt="Windows x64">
-  <img src="https://img.shields.io/badge/Version-1.4.0-28ff73?style=flat-square" alt="Version 1.4.0">
+  <img src="https://img.shields.io/badge/Version-1.5.0-28ff73?style=flat-square" alt="Version 1.5.0">
   <img src="https://img.shields.io/badge/License-ISC-blue?style=flat-square" alt="License: ISC">
 </p>
 
@@ -27,22 +27,24 @@
 crates/
 ├── kinedex-protocol     # Host <-> Guest IPC çerçeveleri, olay şemaları, BMP kare, DroppedArtifact ve ConsoleOutput aktarımı
 ├── kinedex-ecosystem    # VespDex v1 Capture doğrulama ve Dex Ekosistemi (`AsphDex` / `Banshee`) köprüsü
-├── kinedex-analyzer     # Modüler saf Rust (`pe.rs`, `report_html.rs`, `export.rs`, `rules.rs`) analizör, Delay-Load IAT `[13]`, ASLR/DEP/CFG & EP (`KDX-STAT-011`), 46 MITRE kuralı, temiz YARA/SARIF/SOC ihracı, filtreli HTML rapor
+├── kinedex-analyzer     # Modüler saf Rust (`pe.rs`, `report_html.rs`, `export.rs`, `rules.rs`) analizör, Masquerading (`KDX-STAT-012`), Overlay/Delay-Load `[13]`, 50 MITRE kuralı, SARIF birleştirme
 ├── kinedex-vm           # VmBackend trait'i (Hyper-V, QEMU QMP, VirtualBox, DryRun), SandboxPreset profilleri ve VM ön-kontrol
-├── kinedex-network      # İzole ağ politikası, PCAP, TLS JA3 (RFC 1321 MD5 `ja3_hash` + SNI), HTTP POST body, DNS A/AAAA/TXT sinkhole
-├── kinedex-orchestrator # Analiz yaşam döngüsü, temiz run dir, non-blocking suite korelasyonu, SHA-256 karantina (`manifest.json`), `console-output.log` & iptal
-├── kinedex-guest-agent  # Windows VM içinde ETW, Win32 Job, piped stdout/stderr akışı, betik/DLL yürütücü, LSA (`REG_MULTI_SZ`)/Services/AppInit/UAC/BYOVD izleme, ekran & artifact ajanı
-├── kinedex-cli          # Tehdit avı ve otomasyon CLI (`triage <dosya|dizin> --min-risk --sarif`, `analyze`, `batch`, `search`, `diff`, `export --format sarif|all`, `rules`, `doctor --json`)
-└── kinedex-gui          # Native DX12 masaüstü kontrol paneli (`eframe` + `wgpu`, TR/EN, 4 tema, Intake anlık triyaj, Delay-IAT & mitigasyon matrisi, SARIF 2.1, konsol günlüğü)
+├── kinedex-network      # İzole VM Sinkhole (DNS :53, HTTP :80, TLS :443), PCAP, TLS ALPN + JA3 MD5 + SNI, SOCKS4/5, SMTP/FTP/IRC & ham C2 tespiti
+├── kinedex-orchestrator # Analiz yaşam döngüsü, otomatik VM Host IP sinkhole yönlendirmesi, karantina (`manifest.json`), `console-output.log` & iptal
+├── kinedex-guest-agent  # Windows VM içinde ETW, Win32 Job, stdout/stderr akışı, COM CLSID / Print Monitor / LSA (`REG_MULTI_SZ`) / Services / UAC izleme
+├── kinedex-cli          # Tehdit avı CLI (`triage`, `batch --sarif`, `rules --tactic`, `--dns-listen`/`--sinkhole-ip`, `search`, `diff`, `export --format sarif|all`, `doctor --json`)
+└── kinedex-gui          # Native DX12 masaüstü kontrol paneli (`eframe` + `wgpu`, TR/EN, 4 tema, YARA/Sigma/SARIF önizleme modalı, Masquerade uyarısı, Host Listen / Sinkhole ayarları)
 ```
 
 ---
 
-## Öne Çıkan Özellikler (`v1.4.0`)
+## Öne Çıkan Özellikler (`v1.5.0`)
 
+- **Gerçek VM Ağ Sinkhole Yönlendirmesi, TLS ALPN/Alert & Raw C2 Protokol Zekâsı (`kinedex-network`, `kinedex-orchestrator`):** `HyperV`/`VirtualBox` gibi gerçek VM arka uçlarında `--listen 192.168.56.1:9440` üzerinden DNS (`:53`), HTTP (`:80`) ve TLS (`:443`) dinleyicileri + `sinkhole_ip` otomatik yapılandırılır (`--dns-listen`, `--http-listen`, `--tls-listen`, `--sinkhole-ip` ile özelleştirilebilir); TLS `ClientHello` **ALPN** çıkarımı (`h2`, `http/1.1`) + geçerli TLS `handshake_failure` uyarısı, **SOCKS4/SOCKS5** tam Connect hedefi (`socks5:connect`), **SMTP**, **FTP**, **IRC** ve ham ikili C2 payload (`bin:`) ayrıştırıcısı ile akıllı sentetik HTTP yanıtları PCAP'e çift yönlü yazılır.
+- **İmzasız PE Kimlik Taklidi (`KDX-STAT-012`), Gömülü Overlay İmza & 50 MITRE ATT&CK Kuralı:** Authenticode imzasız ikililerin `Microsoft Corporation` / `svchost.exe`/`lsass.exe` gibi sistem dosyalarını taklit etmesini yakalayan `KDX-STAT-012` (`T1036.005`), overlay sonunda saklanan `Embedded PE (MZ)` / `ZIP` / `MSCF` / `7z` / `RAR` / `GZip` yük imzaları (`KDX-STAT-005`), dosya sonu kesik bölüm kontrolü (`truncated_sections`), `GzipStream`/XOR betik deobfuskasyonu, **50 MITRE ATT&CK kuralı** (`KDX-DYN-045` DCSync/Kerberoasting, `KDX-DYN-046` Ekran/Ses Toplama, `KDX-DYN-047` Defender Exclusion/WMI ShadowCopy, `KDX-DYN-048` COM CLSID / Print Monitor Kalıcılığı, `KDX-NET-006` SOCKS/Tor/SMTP tüneli) ve Guest Agent `HKCU\Software\Classes\CLSID\...\InprocServer32` + `Print\Monitors` izlemesi.
+- **Birleşik `batch --sarif`, Taktik Filtreli `rules --tactic` & GUI YARA/Sigma/SARIF Önizleme Modalı:** `kinedex batch ... --sarif <dosya>` ile tüm dinamik batch koşularından tek **OASIS SARIF v2.1.0** çıktısı (`merge_sarif_reports`), `kinedex rules --tactic <taktik>` ile MITRE taktiğine göre listeleme; GUI üzerinde **Önizle: YARA / Sigma / SARIF** penceresi, Intake/PE panellerinde Masquerading/Overlay uyarıları ve `VM & Ayarlar` sekmesinde kalıcı `Host Listen` & `Sinkhole IP` alanları.
 - **PE Delay-Load IAT `[13]`, Temiz YARA Üreteci & HTML Şiddet/Köken Filtreleri (`kinedex-analyzer`):** Data Directory `[13]` gecikmeli yüklenen DLL ayrıştırıcısı (modern RVA ve eski VA geri düşüşü ile `delay_imports` → `KDX-STAT-003`/`006`/`011`), diskte boş ham boyutlu çalıştırılabilir bölüm kontrolü (`KDX-STAT-007`), sentetik tanı metinlerinden arındırılmış deterministik `render_yara_rule`, `tags`/`killChain` içeren genişletilmiş `StaticTriageSummary` ve `report.html` zaman çizelgesi için etkileşimli şiddet (`#kdx-sev-filters`) ile kaynak köken (`#kdx-origin-filters`) filtreleri.
-- **46 MITRE ATT&CK Kuralı & Windows LSA (`REG_MULTI_SZ`) Kalıcılık İzleme:** `KDX-DYN-041` (`T1555` Tarayıcı/Kimlik kasası), `KDX-DYN-042` (`T1572` `chisel`/`ligolo`/`cloudflared` ağ tüneli), `KDX-DYN-043` (`T1218.007` `msiexec`/`InstallUtil`/`RegAsm`) ve `KDX-DYN-044` (`T1547.002` LSA paketi kalıcılığı) kuralları + `kinedex-guest-agent` içinde çift-null UTF-16LE `REG_MULTI_SZ` çözümlemesi ve `HKLM\SYSTEM\CurrentControlSet\Control\Lsa` (`authentication`/`notification`/`security packages`) izleme.
-- **Dizin & CI SARIF Triyaj (`kinedex triage`) + Anlık GUI Ön-Triyaj & Kapasite Diff'i:** `kinedex triage <dosya|dizin> --min-risk <N> --sarif <dosya> [--json]` ile VM başlatmadan tüm klasörü tarayıp eşiği geçen hedefleri tek **OASIS SARIF v2.1.0** dosyasında toplama; GUI **Intake** sekmesinde dosya seçilir seçilmez beliren statik ön-triyaj kartı, **PE & Stringler** altında `Delay-Load IAT` tablosu ve **Run Diff** üzerinde `New Capabilities in B` farkı.
+- **Windows LSA (`REG_MULTI_SZ`) Kalıcılık İzleme & Dizin SARIF Triyaj:** `kinedex-guest-agent` içinde çift-null UTF-16LE `REG_MULTI_SZ` çözümlemesiyle `Control\Lsa` paket izleme + `kinedex triage <dosya|dizin> --min-risk <N> --sarif <dosya> [--json]` ile VM başlatmadan tüm klasörü tarayıp tek SARIF üretme ve **Run Diff** üzerinde `New Capabilities in B` farkı.
 - **Host-Güvenli Anlık Statik Triyaj (`kinedex triage` / `triage_sample`), PE Güvenlik Mitigasyonları & Enjeksiyon Tespiti (`KDX-STAT-011`):** VM başlatmadan milisaniyeler içinde salt-okunur `ASLR`/`DEP (NX)`/`CFG`/`NoSEH` (`PeSecurityMitigations`), Entry Point (`ep_section` / `ep_outside_code_section`) ve `RWX` section analizi; `VirtualAllocEx`+`WriteProcessMemory`+uzak/APC yürütme zinciri veya kod-dışı EP anomalisi (`KDX-STAT-011` — `T1055`) ve otomatik **Kapasite Matrisi** (`capabilities`).
 - **OASIS SARIF v2.1.0 İhracı & 9'lu SOC Paketi (`--format sarif|all`):** DevSecOps ve GitHub Code Scanning uyumlu `sarif-report.json` (`render_sarif_report`) hem `report.html` hızlı indirme çubuğunda hem CLI `--format sarif` / `--format all` (9 dosya) hem GUI Dashboard & IOC panellerinde kullanıma hazır.
 - **UAC / BYOVD Çekirdek Sürücüsü İzleme:** `KDX-DYN-037`..`040` kuralları ile `.sys` sürücü SHA-256/karantina özeti ve `ms-settings`/`mscfile` UAC registry izleme kancaları.
@@ -73,10 +75,11 @@ crates/
 # Tüm workspace testlerini, Clippy denetimini ve release derlemesini çalıştır
 cargo test --workspace; if ($LASTEXITCODE -eq 0) { cargo build --release --workspace }
 
-# Ortam, hypervisor ve 46 gömülü MITRE kuralını doğrula (opsiyonel canlı VM ön-kontrolü ile)
+# Ortam, hypervisor ve 50 gömülü MITRE kuralını doğrula (opsiyonel canlı VM ön-kontrolü ve taktik filtresi ile)
 .\target\release\kinedex.exe doctor --json --backend dry-run
 .\target\release\kinedex.exe doctor --backend hyperv --vm kinedex-win11-sandbox --snapshot clean-base
 .\target\release\kinedex.exe rules --validate
+.\target\release\kinedex.exe rules --tactic persistence
 
 # VM başlatmadan anlık host-güvenli statik PE/mitigasyon/yetenek triyajı yap (dosya veya dizin + SARIF)
 .\target\release\kinedex.exe triage .\target\test-samples\trigger_dropper_c2_sim.exe --json
@@ -85,8 +88,8 @@ cargo test --workspace; if ($LASTEXITCODE -eq 0) { cargo build --release --works
 # Tek bir örneği profil + özel argümanlarla dry-run simülasyonunda analiz et (--suite ile Dex Suite korelasyonu dahil)
 .\target\release\kinedex.exe analyze .\Cargo.toml --profile standard --arg /silent --backend dry-run --suite --out .\runs
 
-# Bir klasördeki tüm örnekleri hızlı profille toplu tara (batch-summary.json üretir)
-.\target\release\kinedex.exe batch .\target\test-samples --profile quick --backend dry-run --suite --out .\runs
+# Bir klasördeki tüm örnekleri hızlı profille toplu tara ve birleşik SARIF 2.1.0 üret
+.\target\release\kinedex.exe batch .\target\test-samples --profile quick --backend dry-run --suite --out .\runs --sarif .\target\batch.sarif
 
 # Arşivlenmiş analizler arasında tehdit avı araması yap
 .\target\release\kinedex.exe search .\runs --tag dropper --min-risk 50
@@ -103,7 +106,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\setup-hyperv-sandbox.ps1 -Dry
 # Masaüstü GUI'yi başlat
 .\target\release\kinedex-gui.exe
 
-# Taşınabilir Windows x64 release arşivi üret (target/dist/KineDex-1.4.0-windows-x64.zip)
+# Taşınabilir Windows x64 release arşivi üret (target/dist/KineDex-1.5.0-windows-x64.zip)
 powershell -ExecutionPolicy Bypass -File .\scripts\package-windows.ps1
 ```
 

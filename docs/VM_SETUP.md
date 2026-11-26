@@ -36,7 +36,7 @@ Canlı VM & snapshot ön-kontrolü (`Hyper-V`, `QEMU` veya `VirtualBox`):
 .\target\release\kinedex.exe doctor --backend hyperv --vm kinedex-win11-sandbox --snapshot clean-base
 ```
 
-Host üzerinden analiz (Hyper-V):
+Host üzerinden analiz (Hyper-V — `--listen` Host IP'sinden DNS `:53`, HTTP `:80`, TLS `:443` ve `sinkhole_ip` otomatik yapılandırılır, istenirse `--dns-listen` / `--http-listen` / `--tls-listen` / `--sinkhole-ip` ile özelleştirilebilir):
 ```powershell
 .\target\release\kinedex.exe analyze .\ornek.exe `
   --backend hyperv `

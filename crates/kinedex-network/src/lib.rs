@@ -2,7 +2,9 @@ pub mod pcap;
 
 use kinedex_protocol::{EventKind, TelemetryEvent, TelemetrySource};
 use pcap::PcapWriter;
-pub use pcap::{HttpRequestInfo, TlsClientHelloInfo, parse_http_request, parse_tls_client_hello};
+pub use pcap::{
+    HttpRequestInfo, TlsClientHelloInfo, md5_hex, parse_http_request, parse_tls_client_hello,
+};
 use serde::{Deserialize, Serialize};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
@@ -173,10 +175,11 @@ pub async fn start_sinkhole(
                             let conn_ev = TelemetryEvent::new_now(
                                 EventKind::NetworkConnection,
                                 format!(
-                                    "tls-sni:{} [ver=0x{:04x} ciphers={} ja3={}] ({peer})",
+                                    "tls-sni:{} [ver=0x{:04x} ciphers={} ja3_hash={} ja3={}] ({peer})",
                                     tls.sni.as_deref().unwrap_or("unknown"),
                                     tls.tls_version,
                                     tls.cipher_count,
+                                    tls.ja3_hash,
                                     tls.ja3_string
                                 ),
                                 TelemetrySource::HostNetworkSink,

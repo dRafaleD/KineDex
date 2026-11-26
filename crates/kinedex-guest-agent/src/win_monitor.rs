@@ -434,6 +434,13 @@ mod win32_impl {
             Some(&["userinit", "shell"]),
             &mut out,
         );
+        read_registry_values(
+            HKEY_LOCAL_MACHINE,
+            "HKLM",
+            r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Windows",
+            Some(&["appinit_dlls", "loadappinit_dlls"]),
+            &mut out,
+        );
         read_subkey_filtered_values(
             r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options",
             &["debugger"],
@@ -442,6 +449,11 @@ mod win32_impl {
         read_subkey_filtered_values(
             r"SOFTWARE\Microsoft\Active Setup\Installed Components",
             &["stubpath"],
+            &mut out,
+        );
+        read_subkey_filtered_values(
+            r"SYSTEM\CurrentControlSet\Services",
+            &["imagepath"],
             &mut out,
         );
         out
@@ -495,14 +507,19 @@ mod win32_impl {
                         continue;
                     }
                 }
-                let words: Vec<u16> = data_buf[..data_len as usize]
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                    .take_while(|&w| w != 0)
-                    .collect();
-                let value = String::from_utf16_lossy(&words);
+                let value = if val_type == 4 && data_len >= 4 {
+                    u32::from_le_bytes([data_buf[0], data_buf[1], data_buf[2], data_buf[3]])
+                        .to_string()
+                } else {
+                    let words: Vec<u16> = data_buf[..data_len as usize]
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                        .take_while(|&w| w != 0)
+                        .collect();
+                    String::from_utf16_lossy(&words)
+                };
                 out.insert(format!(r"{root_label}\{subkey}\{name}"), value);
             }
             let _ = RegCloseKey(hkey);
@@ -530,7 +547,7 @@ mod win32_impl {
             {
                 return;
             }
-            for idx in 0..512u32 {
+            for idx in 0..2048u32 {
                 let mut sub_buf = [0u16; 256];
                 let mut sub_len = sub_buf.len() as u32;
                 let res = RegEnumKeyExW(

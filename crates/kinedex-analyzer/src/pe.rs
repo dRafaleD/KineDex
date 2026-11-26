@@ -83,6 +83,8 @@ pub struct PeMetadata {
     #[serde(default)]
     pub imports: Vec<PeImportDll>,
     #[serde(default)]
+    pub delay_imports: Vec<PeImportDll>,
+    #[serde(default)]
     pub import_hash: Option<String>,
     #[serde(default)]
     pub export_dll_name: Option<String>,
@@ -168,6 +170,7 @@ pub fn inspect_pe_bytes(bytes: &[u8]) -> PeMetadata {
         compile_timestamp: None,
         pdb_path: None,
         imports: Vec::new(),
+        delay_imports: Vec::new(),
         import_hash: None,
         export_dll_name: None,
         exports: Vec::new(),
@@ -220,6 +223,13 @@ pub fn inspect_pe_bytes(bytes: &[u8]) -> PeMetadata {
     let opt_magic = read_u16_le(bytes, opt_off);
     let is_pe32_plus = opt_magic == Some(0x20b);
     let is_valid_opt = matches!(opt_magic, Some(0x10b) | Some(0x20b));
+    let image_base = if is_pe32_plus && opt_size >= 32 {
+        read_u64_le(bytes, opt_off + 24).unwrap_or(0)
+    } else if !is_pe32_plus && is_valid_opt && opt_size >= 32 {
+        read_u32_le(bytes, opt_off + 28).map_or(0, u64::from)
+    } else {
+        0
+    };
     let entry_point_rva = if is_valid_opt && opt_size >= 20 {
         read_u32_le(bytes, opt_off + 16).unwrap_or(0)
     } else {
@@ -329,6 +339,24 @@ pub fn inspect_pe_bytes(bytes: &[u8]) -> PeMetadata {
             Some(import_rva) if import_rva != 0 => {
                 parse_imports(bytes, &spans, header_limit, import_rva, is_pe32_plus)
             }
+            _ => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
+    let delay_imports = if let Some((dd_base, num_dd)) = dd_layout
+        && num_dd >= 14
+        && dd_base + 112 <= opt_end
+    {
+        match read_u32_le(bytes, dd_base + 104) {
+            Some(delay_rva) if delay_rva != 0 => parse_delay_imports(
+                bytes,
+                &spans,
+                header_limit,
+                delay_rva,
+                is_pe32_plus,
+                image_base,
+            ),
             _ => Vec::new(),
         }
     } else {
@@ -469,6 +497,7 @@ pub fn inspect_pe_bytes(bytes: &[u8]) -> PeMetadata {
         compile_timestamp,
         pdb_path,
         imports,
+        delay_imports,
         import_hash,
         export_dll_name,
         exports,
@@ -758,6 +787,145 @@ fn read_cstr_bounded(bytes: &[u8], offset: usize, max_len: usize) -> Option<Stri
     std::str::from_utf8(&slice[..end]).ok().map(str::to_string)
 }
 
+fn read_thunk_functions(
+    bytes: &[u8],
+    spans: &[RawSectionSpan],
+    header_limit: u32,
+    thunk_rva: u32,
+    is_pe32_plus: bool,
+    va_base: Option<u64>,
+    total_funcs: &mut usize,
+) -> Vec<String> {
+    let mut functions = Vec::new();
+    let Some(thunk_base) = rva_to_offset(spans, header_limit, thunk_rva, bytes.len()) else {
+        return functions;
+    };
+    let stride = if is_pe32_plus { 8 } else { 4 };
+    for t_idx in 0..128usize {
+        if *total_funcs >= 512 {
+            break;
+        }
+        let Some(t_off) = thunk_base.checked_add(t_idx * stride) else {
+            break;
+        };
+        let val = if is_pe32_plus {
+            read_u64_le(bytes, t_off)
+        } else {
+            read_u32_le(bytes, t_off).map(u64::from)
+        };
+        let Some(thunk_val) = val else {
+            break;
+        };
+        if thunk_val == 0 {
+            break;
+        }
+        let is_ordinal = if is_pe32_plus {
+            (thunk_val & (1u64 << 63)) != 0
+        } else {
+            (thunk_val & 0x8000_0000) != 0
+        };
+        if is_ordinal {
+            functions.push(format!("Ordinal#{}", thunk_val & 0xffff));
+            *total_funcs += 1;
+        } else {
+            let hint_name_rva = if let Some(base) = va_base {
+                let Some(delta) = thunk_val.checked_sub(base) else {
+                    continue;
+                };
+                let Ok(rva) = u32::try_from(delta) else {
+                    continue;
+                };
+                rva
+            } else {
+                (thunk_val & 0x7fff_ffff) as u32
+            };
+            if let Some(hn_off) = rva_to_offset(spans, header_limit, hint_name_rva, bytes.len())
+                && let Some(fn_name) = read_cstr_bounded(bytes, hn_off + 2, 128)
+            {
+                functions.push(fn_name);
+                *total_funcs += 1;
+            }
+        }
+    }
+    functions
+}
+
+fn delay_addr_to_rva(addr: u32, uses_rva: bool, image_base: u64) -> Option<u32> {
+    if addr == 0 {
+        return None;
+    }
+    if uses_rva {
+        Some(addr)
+    } else {
+        let delta = u64::from(addr).checked_sub(image_base)?;
+        u32::try_from(delta).ok().filter(|&v| v != 0)
+    }
+}
+
+/// Parse PE Data Directory `[13]` Delay-Load Import Descriptor table safely within bounds.
+fn parse_delay_imports(
+    bytes: &[u8],
+    spans: &[RawSectionSpan],
+    header_limit: u32,
+    delay_rva: u32,
+    is_pe32_plus: bool,
+    image_base: u64,
+) -> Vec<PeImportDll> {
+    let Some(base_off) = rva_to_offset(spans, header_limit, delay_rva, bytes.len()) else {
+        return Vec::new();
+    };
+    let mut dlls = Vec::new();
+    let mut total_funcs = 0usize;
+
+    for idx in 0..64usize {
+        if total_funcs >= 512 {
+            break;
+        }
+        let Some(desc_off) = base_off.checked_add(idx * 32) else {
+            break;
+        };
+        if desc_off + 32 > bytes.len() {
+            break;
+        }
+        let gr_attrs = read_u32_le(bytes, desc_off).unwrap_or(0);
+        let dll_name_addr = read_u32_le(bytes, desc_off + 4).unwrap_or(0);
+        let iat_addr = read_u32_le(bytes, desc_off + 12).unwrap_or(0);
+        let int_addr = read_u32_le(bytes, desc_off + 16).unwrap_or(0);
+        if dll_name_addr == 0 && iat_addr == 0 && int_addr == 0 {
+            break;
+        }
+
+        let uses_rva = (gr_attrs & 1) != 0;
+        let Some(name_rva) = delay_addr_to_rva(dll_name_addr, uses_rva, image_base) else {
+            continue;
+        };
+        let Some(name_off) = rva_to_offset(spans, header_limit, name_rva, bytes.len()) else {
+            continue;
+        };
+        let Some(dll) = read_cstr_bounded(bytes, name_off, 128) else {
+            continue;
+        };
+
+        let thunk_addr = if int_addr != 0 { int_addr } else { iat_addr };
+        let functions = if let Some(thunk_rva) = delay_addr_to_rva(thunk_addr, uses_rva, image_base)
+        {
+            read_thunk_functions(
+                bytes,
+                spans,
+                header_limit,
+                thunk_rva,
+                is_pe32_plus,
+                (!uses_rva).then_some(image_base),
+                &mut total_funcs,
+            )
+        } else {
+            Vec::new()
+        };
+        dlls.push(PeImportDll { dll, functions });
+    }
+    dlls
+}
+
 fn parse_imports(
     bytes: &[u8],
     spans: &[RawSectionSpan],
@@ -795,54 +963,24 @@ fn parse_imports(
             continue;
         };
 
-        let mut functions = Vec::new();
         let thunk_rva = if orig_first_thunk != 0 {
             orig_first_thunk
         } else {
             first_thunk
         };
-        if thunk_rva != 0
-            && let Some(thunk_base) = rva_to_offset(spans, header_limit, thunk_rva, bytes.len())
-        {
-            let stride = if is_pe32_plus { 8 } else { 4 };
-            for t_idx in 0..128usize {
-                if total_funcs >= 512 {
-                    break;
-                }
-                let Some(t_off) = thunk_base.checked_add(t_idx * stride) else {
-                    break;
-                };
-                let val = if is_pe32_plus {
-                    read_u64_le(bytes, t_off)
-                } else {
-                    read_u32_le(bytes, t_off).map(u64::from)
-                };
-                let Some(thunk_val) = val else {
-                    break;
-                };
-                if thunk_val == 0 {
-                    break;
-                }
-                let is_ordinal = if is_pe32_plus {
-                    (thunk_val & (1u64 << 63)) != 0
-                } else {
-                    (thunk_val & 0x8000_0000) != 0
-                };
-                if is_ordinal {
-                    functions.push(format!("Ordinal#{}", thunk_val & 0xffff));
-                    total_funcs += 1;
-                } else {
-                    let hint_name_rva = (thunk_val & 0x7fff_ffff) as u32;
-                    if let Some(hn_off) =
-                        rva_to_offset(spans, header_limit, hint_name_rva, bytes.len())
-                        && let Some(fn_name) = read_cstr_bounded(bytes, hn_off + 2, 128)
-                    {
-                        functions.push(fn_name);
-                        total_funcs += 1;
-                    }
-                }
-            }
-        }
+        let functions = if thunk_rva != 0 {
+            read_thunk_functions(
+                bytes,
+                spans,
+                header_limit,
+                thunk_rva,
+                is_pe32_plus,
+                None,
+                &mut total_funcs,
+            )
+        } else {
+            Vec::new()
+        };
         dlls.push(PeImportDll { dll, functions });
     }
     dlls
@@ -1117,5 +1255,54 @@ mod tests {
         assert_eq!(susp_meta.ep_section.as_deref(), Some(".data"));
         assert!(susp_meta.ep_outside_code_section);
         assert_eq!(susp_meta.rwx_sections, vec![".text".to_string()]);
+    }
+
+    #[test]
+    fn parses_pe64_delay_load_imports_and_survives_bad_rvas() {
+        let mut pe = vec![0u8; 0x800];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
+        pe[0x86..0x88].copy_from_slice(&1u16.to_le_bytes());
+        pe[0x94..0x96].copy_from_slice(&0xf0u16.to_le_bytes());
+        pe[0x98..0x9a].copy_from_slice(&0x020bu16.to_le_bytes());
+        pe[0x98 + 60..0x98 + 64].copy_from_slice(&0x400u32.to_le_bytes());
+        pe[0x98 + 108..0x98 + 112].copy_from_slice(&16u32.to_le_bytes());
+        // Data Directory [13] (Delay Import Descriptor) at dd_base + 104
+        pe[0x98 + 112 + 104..0x98 + 112 + 108].copy_from_slice(&0x2000u32.to_le_bytes());
+        pe[0x98 + 112 + 108..0x98 + 112 + 112].copy_from_slice(&64u32.to_le_bytes());
+
+        let sec_off = 0x98 + 0xf0;
+        pe[sec_off..sec_off + 6].copy_from_slice(b".rdata");
+        pe[sec_off + 8..sec_off + 12].copy_from_slice(&0x400u32.to_le_bytes());
+        pe[sec_off + 12..sec_off + 16].copy_from_slice(&0x2000u32.to_le_bytes());
+        pe[sec_off + 16..sec_off + 20].copy_from_slice(&0x400u32.to_le_bytes());
+        pe[sec_off + 20..sec_off + 24].copy_from_slice(&0x400u32.to_le_bytes());
+
+        // IMAGE_DELAYLOAD_DESCRIPTOR at 0x400 (RVA 0x2000): grAttrs=1 (RVA-based)
+        pe[0x400..0x404].copy_from_slice(&1u32.to_le_bytes());
+        pe[0x404..0x408].copy_from_slice(&0x2060u32.to_le_bytes()); // rvaDLLName
+        pe[0x410..0x414].copy_from_slice(&0x2040u32.to_le_bytes()); // rvaINT
+        // INT thunks at 0x440 (RVA 0x2040)
+        pe[0x440..0x448].copy_from_slice(&0x2080u64.to_le_bytes());
+        pe[0x448..0x450].copy_from_slice(&0x20a0u64.to_le_bytes());
+        pe[0x460..0x46c].copy_from_slice(b"winhttp.dll\0");
+        pe[0x482..0x48e].copy_from_slice(b"WinHttpOpen\0");
+        pe[0x4a2..0x4b1].copy_from_slice(b"VirtualAllocEx\0");
+
+        let meta = inspect_pe_bytes(&pe);
+        assert_eq!(meta.delay_imports.len(), 1);
+        assert_eq!(meta.delay_imports[0].dll, "winhttp.dll");
+        assert_eq!(
+            meta.delay_imports[0].functions,
+            vec!["WinHttpOpen".to_string(), "VirtualAllocEx".to_string()]
+        );
+        assert!(meta.import_hash.is_none());
+
+        // Out-of-bounds delay import RVA survives safely without panicking
+        pe[0x98 + 112 + 104..0x98 + 112 + 108].copy_from_slice(&0xffff_ee00u32.to_le_bytes());
+        let bad = inspect_pe_bytes(&pe);
+        assert!(bad.delay_imports.is_empty());
     }
 }

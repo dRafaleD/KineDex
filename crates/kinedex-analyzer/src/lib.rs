@@ -737,6 +737,10 @@ pub struct StaticTriageSummary {
     pub decoded_commands: Vec<DecodedPayload>,
     pub capabilities: Vec<String>,
     pub score_breakdown: Vec<ScoreContribution>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub kill_chain: Vec<KillChainStage>,
 }
 
 impl AnalysisReport {
@@ -908,7 +912,7 @@ fn evaluate_static_analysis(
             .filter(|api| HIGH_SIGNAL_OFFENSIVE_APIS.contains(&api.as_str()))
             .cloned()
             .collect();
-        for dll in &pe.imports {
+        for dll in pe.imports.iter().chain(pe.delay_imports.iter()) {
             for func in &dll.functions {
                 if let Some(&exact) = HIGH_SIGNAL_OFFENSIVE_APIS
                     .iter()
@@ -1006,7 +1010,7 @@ fn evaluate_static_analysis(
                 evasion_hits.insert(indicator.to_string());
             }
         }
-        for dll in &pe.imports {
+        for dll in pe.imports.iter().chain(pe.delay_imports.iter()) {
             for func in &dll.functions {
                 if let Some(&matched) = ANTI_VM_EVASION_INDICATORS
                     .iter()
@@ -1032,6 +1036,14 @@ fn evaluate_static_analysis(
                 "packer sections: {}",
                 pe.packer_sections.join(", ")
             ));
+        }
+        for sec in &pe.sections {
+            if sec.executable && sec.raw_size == 0 && sec.virtual_size >= 4096 {
+                pe_anomalies.push(format!(
+                    "empty-raw executable section: {} (vsize={})",
+                    sec.name, sec.virtual_size
+                ));
+            }
         }
         if let Some(hint) = &pe.timestomp_hint {
             pe_anomalies.push(hint.clone());
@@ -1116,6 +1128,8 @@ pub fn triage_sample(sample_name: &str, sample_bytes: &[u8]) -> StaticTriageSumm
     let indicators = static_ind.unwrap_or_default();
     let (risk_score, verdict, score_breakdown) = score_findings(&findings);
     let capabilities = classify_capabilities(&findings);
+    let tags = derive_behavioral_tags(&findings, &decoded_commands, &[]);
+    let kill_chain = build_kill_chain(&findings);
     StaticTriageSummary {
         sample_name: sample_name.to_string(),
         sample_sha256,
@@ -1128,6 +1142,8 @@ pub fn triage_sample(sample_name: &str, sample_bytes: &[u8]) -> StaticTriageSumm
         decoded_commands,
         capabilities,
         score_breakdown,
+        tags,
+        kill_chain,
     }
 }
 
@@ -1419,12 +1435,15 @@ fn classify_capabilities(findings: &[BehavioralFinding]) -> Vec<String> {
         } else if code.starts_with("T1071")
             || code.starts_with("T1048")
             || code.starts_with("T1568")
+            || code.starts_with("T1572")
         {
             caps.insert("C2 & Network Communication".to_string());
-        } else if code.starts_with("T1003") {
+        } else if code.starts_with("T1003") || code.starts_with("T1555") {
             caps.insert("Credential Harvesting".to_string());
         } else if code.starts_with("T1033") || code.starts_with("T1087") {
             caps.insert("Host & Domain Discovery".to_string());
+        } else if code.starts_with("T1218") {
+            caps.insert("Signed Binary Proxy Execution (LOLBin)".to_string());
         }
     }
     caps.into_iter().collect()
@@ -1456,7 +1475,7 @@ pub fn classify_mitre_tactic(technique: &str) -> &'static str {
         || code.starts_with("T1553")
     {
         "Defense Evasion"
-    } else if code.starts_with("T1003") {
+    } else if code.starts_with("T1003") || code.starts_with("T1555") {
         "Credential Access"
     } else if code.starts_with("T1033") || code.starts_with("T1087") {
         "Discovery"
@@ -1764,6 +1783,19 @@ fn derive_behavioral_tags(
                 tags.insert("evasion".to_string());
                 tags.insert("c2-network".to_string());
             }
+            "KDX-DYN-041" => {
+                tags.insert("credential-access".to_string());
+            }
+            "KDX-DYN-042" => {
+                tags.insert("c2-network".to_string());
+                tags.insert("tunneling".to_string());
+            }
+            "KDX-DYN-043" => {
+                tags.insert("lolbin".to_string());
+            }
+            "KDX-DYN-044" => {
+                tags.insert("persistence".to_string());
+            }
             _ => {}
         }
         if code.starts_with("T1490") {
@@ -1772,6 +1804,9 @@ fn derive_behavioral_tags(
             tags.insert("dropper".to_string());
         } else if code.starts_with("T1071") {
             tags.insert("c2-network".to_string());
+        } else if code.starts_with("T1572") {
+            tags.insert("c2-network".to_string());
+            tags.insert("tunneling".to_string());
         } else if code.starts_with("T1048") {
             tags.insert("exfiltration".to_string());
         } else if code.starts_with("T1568") {
@@ -1790,7 +1825,7 @@ fn derive_behavioral_tags(
             || code.starts_with("T1497")
         {
             tags.insert("evasion".to_string());
-        } else if code.starts_with("T1003") {
+        } else if code.starts_with("T1003") || code.starts_with("T1555") {
             tags.insert("credential-access".to_string());
         } else if code.starts_with("T1033") {
             tags.insert("discovery".to_string());
@@ -2549,5 +2584,47 @@ mod tests {
             classify_mitre_tactic("T1055 (Process Injection)"),
             "Defense Evasion"
         );
+        assert_eq!(
+            classify_mitre_tactic("T1555 (Credentials from Password Stores)"),
+            "Credential Access"
+        );
+    }
+
+    #[test]
+    fn delay_load_imports_trigger_stat_rules_and_triage_populates_tags() {
+        let mut pe = vec![0u8; 0x800];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
+        pe[0x86..0x88].copy_from_slice(&1u16.to_le_bytes());
+        pe[0x94..0x96].copy_from_slice(&0xf0u16.to_le_bytes());
+        pe[0x98..0x9a].copy_from_slice(&0x020bu16.to_le_bytes());
+        pe[0x98 + 60..0x98 + 64].copy_from_slice(&0x400u32.to_le_bytes());
+        pe[0x98 + 108..0x98 + 112].copy_from_slice(&16u32.to_le_bytes());
+        pe[0x98 + 112 + 104..0x98 + 112 + 108].copy_from_slice(&0x2000u32.to_le_bytes());
+        pe[0x98 + 112 + 108..0x98 + 112 + 112].copy_from_slice(&64u32.to_le_bytes());
+
+        let sec_off = 0x98 + 0xf0;
+        pe[sec_off..sec_off + 6].copy_from_slice(b".rdata");
+        pe[sec_off + 8..sec_off + 12].copy_from_slice(&0x400u32.to_le_bytes());
+        pe[sec_off + 12..sec_off + 16].copy_from_slice(&0x2000u32.to_le_bytes());
+        pe[sec_off + 16..sec_off + 20].copy_from_slice(&0x400u32.to_le_bytes());
+        pe[sec_off + 20..sec_off + 24].copy_from_slice(&0x400u32.to_le_bytes());
+
+        pe[0x400..0x404].copy_from_slice(&1u32.to_le_bytes());
+        pe[0x404..0x408].copy_from_slice(&0x2060u32.to_le_bytes());
+        pe[0x410..0x414].copy_from_slice(&0x2040u32.to_le_bytes());
+        pe[0x440..0x448].copy_from_slice(&0x2080u64.to_le_bytes());
+        pe[0x448..0x450].copy_from_slice(&0x20a0u64.to_le_bytes());
+        pe[0x460..0x46d].copy_from_slice(b"advapi32.dll\0");
+        pe[0x482..0x491].copy_from_slice(b"VirtualAllocEx\0");
+        pe[0x4a2..0x4af].copy_from_slice(b"CryptEncrypt\0");
+
+        let triage = triage_sample("delayed.exe", &pe);
+        assert_eq!(triage.pe.delay_imports.len(), 1);
+        assert!(triage.findings.iter().any(|f| f.rule_id == "KDX-STAT-003"));
+        assert!(triage.tags.contains(&"injection-api".to_string()));
+        assert!(!triage.kill_chain.is_empty());
     }
 }

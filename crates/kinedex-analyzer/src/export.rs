@@ -155,14 +155,17 @@ pub fn render_markdown_summary(report: &AnalysisReport) -> String {
     }
     if let Some(pe) = &report.static_pe {
         let total_fns: usize = pe.imports.iter().map(|d| d.functions.len()).sum();
+        let delay_fns: usize = pe.delay_imports.iter().map(|d| d.functions.len()).sum();
         let _ = writeln!(
             out,
-            "- **Statik PE:** is_pe=`{}`, arch=`{}`, entropy=`{:.2}`, imports=`{} DLL / {} fn`, exports=`{}`, authenticode=`{}`, overlay=`{} B`, ASLR=`{}`, DEP/NX=`{}`, CFG=`{}`",
+            "- **Statik PE:** is_pe=`{}`, arch=`{}`, entropy=`{:.2}`, imports=`{} DLL / {} fn`, delay_imports=`{} DLL / {} fn`, exports=`{}`, authenticode=`{}`, overlay=`{} B`, ASLR=`{}`, DEP/NX=`{}`, CFG=`{}`",
             pe.is_pe,
             pe.arch,
             pe.file_entropy,
             pe.imports.len(),
             total_fns,
+            pe.delay_imports.len(),
+            delay_fns,
             pe.exports.len(),
             pe.has_authenticode,
             pe.overlay_bytes,
@@ -493,6 +496,78 @@ fn deterministic_stix_id(prefix: &str, seed: &str) -> String {
     )
 }
 
+fn normalize_yara_endpoint(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("tls-sni:") {
+        let host = rest.split_whitespace().next().unwrap_or("").trim();
+        return (!host.is_empty()).then(|| host.to_string());
+    }
+    if let Some(rest) = trimmed.strip_prefix("http ") {
+        let mut parts = rest.split_whitespace();
+        let _method = parts.next();
+        let target = parts.next().unwrap_or("").trim();
+        return (!target.is_empty()).then(|| target.to_string());
+    }
+    if !trimmed.contains(' ')
+        && let Some((host, port)) = trimmed.rsplit_once(':')
+        && port.chars().all(|c| c.is_ascii_digit())
+        && host.parse::<std::net::Ipv4Addr>().is_ok()
+    {
+        return Some(host.to_string());
+    }
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn normalize_yara_observable(raw: &str) -> Option<String> {
+    let mut s = raw.split(" [sha256=").next().unwrap_or(raw).trim();
+    for prefix in ["DNS Tunneling: ", "DNS: ", "NET: "] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.trim();
+        }
+    }
+    if let Some(no_paren) = s.strip_suffix(')')
+        && let Some((head, count_part)) = no_paren.rsplit_once(" (x")
+        && !count_part.is_empty()
+        && count_part.chars().all(|c| c.is_ascii_digit())
+    {
+        s = head.trim();
+    }
+
+    const SYNTHETIC_PREFIXES: &[&str] = &[
+        "file_entropy=",
+        "overlay_bytes=",
+        "section=",
+        "packer sections:",
+        "empty-raw executable section:",
+        "Signature:",
+        "Managed .NET CLR + ",
+        "EntryPoint outside ",
+        "Process injection API chain",
+        "RWX sections (",
+        "TLS Callback Directory",
+        "Delphi classic forged",
+        "Pre-1995 suspicious",
+        "Future (>2035)",
+        "AES ",
+        "ChaCha20 ",
+        "SHA-256 Constants",
+    ];
+    if SYNTHETIC_PREFIXES.iter().any(|p| s.starts_with(p)) {
+        return None;
+    }
+
+    let clean: String = s
+        .chars()
+        .filter(|c| c.is_ascii() && !c.is_ascii_control())
+        .collect();
+    let final_str = clean.trim();
+    if (4..=120).contains(&final_str.len()) {
+        Some(final_str.to_string())
+    } else {
+        None
+    }
+}
+
 /// Generate a starter YARA detection rule (`rule.yar`) from static & dynamic analysis artifacts.
 pub fn render_yara_rule(report: &AnalysisReport) -> String {
     let ident = sanitize_yara_ident(&report.case_id);
@@ -511,14 +586,8 @@ pub fn render_yara_rule(report: &AnalysisReport) -> String {
         if candidate_strings.len() >= 16 {
             return;
         }
-        let base = raw.split(" [sha256=").next().unwrap_or(raw).trim();
-        let clean: String = base
-            .chars()
-            .filter(|c| c.is_ascii() && !c.is_ascii_control())
-            .collect();
-        let trimmed = clean.trim();
-        if trimmed.len() >= 4 && trimmed.len() <= 120 {
-            candidate_strings.insert(trimmed.to_string());
+        if let Some(obs) = normalize_yara_observable(raw) {
+            candidate_strings.insert(obs);
         }
     };
 
@@ -526,7 +595,12 @@ pub fn render_yara_rule(report: &AnalysisReport) -> String {
         push_clean(d);
     }
     for ep in &report.iocs.network_endpoints {
-        push_clean(ep);
+        if let Some(norm) = normalize_yara_endpoint(ep) {
+            push_clean(&norm);
+        }
+    }
+    for mutx in &report.iocs.mutexes_and_pipes {
+        push_clean(mutx);
     }
     for file in &report.iocs.dropped_files {
         let base = file.split(" [sha256=").next().unwrap_or(file).trim();
@@ -539,6 +613,18 @@ pub fn render_yara_rule(report: &AnalysisReport) -> String {
     for reg in &report.iocs.registry_keys {
         let key_part = reg.split(" = ").next().unwrap_or(reg);
         push_clean(key_part);
+    }
+    if let Some(pe) = &report.static_pe {
+        if let Some(pdb) = &pe.pdb_path {
+            let fname = std::path::Path::new(pdb)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(pdb);
+            push_clean(fname);
+        }
+        for dll in &pe.delay_imports {
+            push_clean(&dll.dll);
+        }
     }
     for f in &report.findings {
         for ev in &f.evidence {
@@ -993,6 +1079,7 @@ pub fn render_iocs_json(report: &AnalysisReport) -> String {
         "riskScore": report.risk_score,
         "verdict": report.verdict,
         "tags": report.tags,
+        "capabilities": report.capabilities,
         "importHash": report.static_pe.as_ref().and_then(|p| p.import_hash.as_deref()),
         "richHash": report.static_pe.as_ref().and_then(|p| p.rich_hash.as_deref()),
         "versionInfo": report.static_pe.as_ref().and_then(|p| p.version_info.as_ref()),
@@ -1228,6 +1315,7 @@ mod tests {
             compile_timestamp: None,
             pdb_path: None,
             imports: Vec::new(),
+            delay_imports: Vec::new(),
             import_hash: Some("deadbeef".repeat(8)),
             export_dll_name: None,
             exports: Vec::new(),
@@ -1309,5 +1397,51 @@ mod tests {
         assert_eq!(runs[0]["results"][0]["ruleId"], "KDX-DYN-001");
         assert_eq!(runs[0]["results"][0]["level"], "error");
         assert_eq!(render_all_soc_artifacts(&rep).len(), 9);
+    }
+
+    #[test]
+    fn yara_rule_filters_synthetic_diagnostics_and_strips_prefixes() {
+        let mut rep = sample_report();
+        rep.findings.push(BehavioralFinding {
+            rule_id: "KDX-STAT-011".to_string(),
+            title: "Injection".to_string(),
+            mitre_technique: "T1055 (Process Injection)".to_string(),
+            severity: Severity::High,
+            evidence: vec![
+                "Process injection API chain (VirtualAllocEx + WriteProcessMemory + execution)"
+                    .to_string(),
+                "EntryPoint outside executable section (.data)".to_string(),
+            ],
+        });
+        rep.findings.push(BehavioralFinding {
+            rule_id: "KDX-NET-003".to_string(),
+            title: "Beaconing".to_string(),
+            mitre_technique: "T1071".to_string(),
+            severity: Severity::Medium,
+            evidence: vec!["DNS: c2.beacon.invalid (x4)".to_string()],
+        });
+        rep.findings.push(BehavioralFinding {
+            rule_id: "KDX-STAT-001".to_string(),
+            title: "Entropy".to_string(),
+            mitre_technique: "T1027.002".to_string(),
+            severity: Severity::Medium,
+            evidence: vec!["file_entropy=7.91".to_string()],
+        });
+        rep.iocs
+            .mutexes_and_pipes
+            .push(r"Global\KdxPipeTest".to_string());
+
+        let yara = render_yara_rule(&rep);
+        assert!(!yara.contains("Process injection API chain"));
+        assert!(!yara.contains("EntryPoint outside"));
+        assert!(!yara.contains("file_entropy="));
+        assert!(!yara.contains("DNS: "));
+        assert!(!yara.contains("(x4)"));
+        assert!(yara.contains("c2.beacon.invalid"));
+        assert!(yara.contains("Global\\\\KdxPipeTest"));
+        assert!(yara.contains("\"198.51.100.10\""));
+
+        let iocs_json: Value = serde_json::from_str(&render_iocs_json(&rep)).expect("json");
+        assert_eq!(iocs_json["capabilities"][0], "System Persistence");
     }
 }

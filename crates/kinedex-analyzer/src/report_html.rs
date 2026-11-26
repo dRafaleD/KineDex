@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use crate::{
-    AnalysisReport, Severity, format_pe_timestamp, render_attack_navigator_layer,
+    AnalysisReport, PeImportDll, Severity, format_pe_timestamp, render_attack_navigator_layer,
     render_defanged_iocs, render_iocs_json, render_misp_event, render_sarif_report,
     render_sigma_rule, render_yara_rule,
 };
@@ -15,6 +15,28 @@ fn origin_badge(origin: TelemetrySource) -> &'static str {
         TelemetrySource::HostNetworkSink => "NET",
         TelemetrySource::Simulator => "SIM",
     }
+}
+
+fn render_import_list(dlls: &[PeImportDll]) -> String {
+    let mut items = String::new();
+    for imp in dlls {
+        let preview = if imp.functions.len() > 16 {
+            format!(
+                "{}, ... (+{})",
+                imp.functions[..16].join(", "),
+                imp.functions.len() - 16
+            )
+        } else {
+            imp.functions.join(", ")
+        };
+        items.push_str(&format!(
+            "<li><strong>{}</strong> ({}) — <code>{}</code></li>",
+            escape_html(&imp.dll),
+            imp.functions.len(),
+            escape_html(&preview)
+        ));
+    }
+    items
 }
 
 /// Render a self-contained AsphDex-themed single-file HTML report (all dynamic text HTML-escaped).
@@ -34,8 +56,13 @@ pub fn render_html_report(report: &AnalysisReport, events: &[TelemetryEvent]) ->
                 Severity::Medium => "sev-med",
                 _ => "sev-low",
             };
+            let sev_attr = match f.severity {
+                Severity::Critical | Severity::High => "high",
+                Severity::Medium => "medium",
+                _ => "low",
+            };
             findings_html.push_str(&format!(
-                "<div class='card'><div class='row'><span class='badge {sev_cls}'>{} · {}</span><strong>{}</strong><span class='tag'>{}</span></div><ul>{}</ul></div>",
+                "<div class='card finding-card' data-sev='{sev_attr}'><div class='row'><span class='badge {sev_cls}'>{} · {}</span><strong>{}</strong><span class='tag'>{}</span></div><ul>{}</ul></div>",
                 escape_html(f.severity.label()),
                 escape_html(&f.rule_id),
                 escape_html(&f.title),
@@ -96,8 +123,9 @@ pub fn render_html_report(report: &AnalysisReport, events: &[TelemetryEvent]) ->
         let kind_str = ev.kind.as_str();
         let src_str = origin_badge(ev.origin);
         rows_html.push_str(&format!(
-            "<tr data-kind='{}'><td><code>{}</code></td><td><span class='badge sev-low'>{}</span></td><td><span class='tag'>{}</span></td><td><code>{}</code></td></tr>\n",
+            "<tr data-kind='{}' data-origin='{}'><td><code>{}</code></td><td><span class='badge sev-low'>{}</span></td><td><span class='tag'>{}</span></td><td><code>{}</code></td></tr>\n",
             escape_html(kind_str),
+            escape_html(src_str),
             escape_html(&ev.timestamp),
             escape_html(src_str),
             escape_html(kind_str),
@@ -108,6 +136,7 @@ pub fn render_html_report(report: &AnalysisReport, events: &[TelemetryEvent]) ->
     let pe_summary = match &report.static_pe {
         Some(pe) if pe.is_pe => {
             let total_fns: usize = pe.imports.iter().map(|d| d.functions.len()).sum();
+            let delay_fns: usize = pe.delay_imports.iter().map(|d| d.functions.len()).sum();
             let mut base = format!(
                 "PE {} | {} | Entropy: {:.2} | Sections: {} | IAT: {} DLL ({} fn)",
                 escape_html(&pe.arch),
@@ -117,6 +146,13 @@ pub fn render_html_report(report: &AnalysisReport, events: &[TelemetryEvent]) ->
                 pe.imports.len(),
                 total_fns
             );
+            if !pe.delay_imports.is_empty() {
+                base.push_str(&format!(
+                    " | Delay-IAT: {} DLL ({} fn)",
+                    pe.delay_imports.len(),
+                    delay_fns
+                ));
+            }
             if let Some(ts) = pe.compile_timestamp {
                 base.push_str(&format!(
                     "<br><strong>Derleme Zamanı:</strong> <code>{}</code>",
@@ -281,26 +317,15 @@ pub fn render_html_report(report: &AnalysisReport, events: &[TelemetryEvent]) ->
     }
     if let Some(pe) = &report.static_pe {
         if !pe.imports.is_empty() {
-            let mut items = String::new();
-            for imp in &pe.imports {
-                let preview = if imp.functions.len() > 16 {
-                    format!(
-                        "{}, ... (+{})",
-                        imp.functions[..16].join(", "),
-                        imp.functions.len() - 16
-                    )
-                } else {
-                    imp.functions.join(", ")
-                };
-                items.push_str(&format!(
-                    "<li><strong>{}</strong> ({}) — <code>{}</code></li>",
-                    escape_html(&imp.dll),
-                    imp.functions.len(),
-                    escape_html(&preview)
-                ));
-            }
+            let items = render_import_list(&pe.imports);
             iat_section.push_str(&format!(
                 "<h2>PE İçe Aktarma Tablosu (IAT)</h2><div class='card'><ul>{items}</ul></div>"
+            ));
+        }
+        if !pe.delay_imports.is_empty() {
+            let items = render_import_list(&pe.delay_imports);
+            iat_section.push_str(&format!(
+                "<h2>PE Gecikmeli İçe Aktarma Tablosu (Delay-Load IAT)</h2><div class='card'><ul>{items}</ul></div>"
             ));
         }
         if !pe.exports.is_empty() {
@@ -547,7 +572,13 @@ pub fn render_html_report(report: &AnalysisReport, events: &[TelemetryEvent]) ->
   {score_breakdown_section}
   {console_section}
   <h2>Bulgular ve MITRE ATT&amp;CK ({finding_count})</h2>
-  {findings_html}
+  <div class="row filter-row" style="margin-bottom:8px" id="kdx-sev-filters">
+    <button class="btn active" onclick="filterSev('all', this)">Tümü</button>
+    <button class="btn" onclick="filterSev('high', this)">CRITICAL / HIGH</button>
+    <button class="btn" onclick="filterSev('medium', this)">MEDIUM</button>
+    <button class="btn" onclick="filterSev('low', this)">LOW / INFO</button>
+  </div>
+  <div id="kdx-findings-list">{findings_html}</div>
   {screenshots_section}
   {iat_section}
   <h2>Process Ağacı</h2>
@@ -555,7 +586,7 @@ pub fn render_html_report(report: &AnalysisReport, events: &[TelemetryEvent]) ->
   <h2>IOC Özeti</h2>
   {ioc_sections}
   <h2>Telemetri Zaman Çizelgesi ({total_events})</h2>
-  <div class="row filter-row" style="margin-bottom:8px">
+  <div class="row filter-row" style="margin-bottom:8px" id="kdx-kind-filters">
     <button class="btn active" onclick="filterKind('all', this)">Tümü</button>
     <button class="btn" onclick="filterKind('process-start', this)">process-start</button>
     <button class="btn" onclick="filterKind('file-write', this)">file-write</button>
@@ -563,6 +594,14 @@ pub fn render_html_report(report: &AnalysisReport, events: &[TelemetryEvent]) ->
     <button class="btn" onclick="filterKind('network-connection', this)">network-connection</button>
     <button class="btn" onclick="filterKind('dns-query', this)">dns-query</button>
     <input id="kdx-search" class="search-input" type="search" placeholder="Olaylarda ara..." oninput="applyTimelineFilter()">
+  </div>
+  <div class="row filter-row" style="margin-bottom:8px" id="kdx-origin-filters">
+    <button class="btn active" onclick="filterOrigin('all', this)">Kaynak: Tümü</button>
+    <button class="btn" onclick="filterOrigin('ETW', this)">ETW</button>
+    <button class="btn" onclick="filterOrigin('HOOK', this)">HOOK</button>
+    <button class="btn" onclick="filterOrigin('AGENT', this)">AGENT</button>
+    <button class="btn" onclick="filterOrigin('NET', this)">NET</button>
+    <button class="btn" onclick="filterOrigin('SIM', this)">SIM</button>
   </div>
   <table>
     <thead><tr><th>Zaman</th><th>Kaynak</th><th>Tür</th><th>Detay</th></tr></thead>
@@ -579,17 +618,32 @@ pub fn render_html_report(report: &AnalysisReport, events: &[TelemetryEvent]) ->
 <script type="application/json" id="kdx-sarif">{sarif_json}</script>
 <script>
 let activeKind = 'all';
+let activeOrigin = 'all';
+function filterSev(sev, btn) {{
+  btn.parentElement.querySelectorAll('.btn').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
+  document.querySelectorAll('#kdx-findings-list .finding-card').forEach(c => {{
+    c.style.display = (sev === 'all' || c.dataset.sev === sev) ? '' : 'none';
+  }});
+}}
 function applyTimelineFilter() {{
   const input = document.getElementById('kdx-search');
   const q = input ? input.value.trim().toLowerCase() : '';
   document.querySelectorAll('#kdx-timeline-body tr').forEach(r => {{
     const kindOk = activeKind === 'all' || r.dataset.kind === activeKind;
+    const originOk = activeOrigin === 'all' || r.dataset.origin === activeOrigin;
     const textOk = !q || (r.textContent || '').toLowerCase().includes(q);
-    r.style.display = (kindOk && textOk) ? '' : 'none';
+    r.style.display = (kindOk && originOk && textOk) ? '' : 'none';
   }});
 }}
 function filterKind(kind, btn) {{
   activeKind = kind;
+  btn.parentElement.querySelectorAll('.btn').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
+  applyTimelineFilter();
+}}
+function filterOrigin(origin, btn) {{
+  activeOrigin = origin;
   btn.parentElement.querySelectorAll('.btn').forEach(b => b.classList.remove('active'));
   btn.classList.add('active');
   applyTimelineFilter();
@@ -710,6 +764,10 @@ mod tests {
         let html = render_html_report(&rep, &events);
         assert!(html.contains("<tbody id=\"kdx-timeline-body\">"));
         assert!(html.contains("#kdx-timeline-body tr"));
+        assert!(html.contains("data-origin='ETW'"));
+        assert!(html.contains("id=\"kdx-findings-list\""));
+        assert!(html.contains("filterSev('high'"));
+        assert!(html.contains("filterOrigin('HOOK'"));
         assert!(html.contains("id=\"kdx-search\""));
         assert!(html.contains(">ETW<"));
         assert!(html.contains("Örnek Konsol Çıktısı (Stdout / Stderr)"));

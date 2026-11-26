@@ -313,6 +313,59 @@ pub fn render_reports(app: &mut KineDexApp, ui: &mut egui::Ui) {
         });
     }
 
+    if outcome.console_log_path.is_some() || !outcome.report.console_preview.is_empty() {
+        let preview_text = outcome.report.console_preview.join("\n");
+        let log_path_opt = outcome.console_log_path.clone();
+        ui.add_space(8.0);
+        card_frame(pal).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.strong(t(
+                    lang,
+                    "Örnek Konsol Çıktısı (Stdout / Stderr)",
+                    "Sample Console Output (Stdout / Stderr)",
+                ));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if let Some(log_path) = &log_path_opt
+                        && log_path.is_file()
+                        && ui.small_button(t(lang, "Dosyayı Aç", "Open Log")).clicked()
+                    {
+                        open_with_os(log_path);
+                    }
+                    if !preview_text.is_empty()
+                        && ui.small_button(t(lang, "Kopyala", "Copy")).clicked()
+                    {
+                        ui.ctx().copy_text(preview_text.clone());
+                        app.status_toast = Some(
+                            t(
+                                lang,
+                                "Konsol önizlemesi panoya kopyalandı.",
+                                "Console preview copied to clipboard.",
+                            )
+                            .to_string(),
+                        );
+                    }
+                });
+            });
+            if let Some(log_path) = &log_path_opt {
+                ui.label(
+                    egui::RichText::new(format!("{}", log_path.display()))
+                        .monospace()
+                        .size(11.0)
+                        .color(pal.muted),
+                );
+            }
+            if !preview_text.is_empty() {
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("console_output_preview_scroll")
+                    .max_height(180.0)
+                    .show(ui, |ui| {
+                        ui.monospace(&preview_text);
+                    });
+            }
+        });
+    }
+
     let notes_run_dir = outcome
         .capture_path
         .parent()
@@ -382,6 +435,47 @@ pub fn render_reports(app: &mut KineDexApp, ui: &mut egui::Ui) {
             "2. Import `behavior.json` (asphdex-behavior-report v1) into AsphDex to correlate static + dynamic findings by SHA-256.",
         ));
     });
+}
+
+fn added_in_b<'a>(a: &'a [String], b: &'a [String]) -> Vec<&'a str> {
+    let set_a: BTreeSet<&str> = a.iter().map(String::as_str).collect();
+    b.iter()
+        .map(String::as_str)
+        .filter(|item| !set_a.contains(item))
+        .collect()
+}
+
+fn diff_summary_rows<'a>(
+    lang: crate::i18n::Lang,
+    rep_a: &'a AnalysisReport,
+    rep_b: &'a AnalysisReport,
+) -> Vec<(&'static str, Vec<&'a str>)> {
+    vec![
+        (
+            t(lang, "B'deki Yeni Domainler", "New Domains in B"),
+            added_in_b(&rep_a.iocs.domains, &rep_b.iocs.domains),
+        ),
+        (
+            t(lang, "B'deki Yeni Dosyalar", "New Dropped Files in B"),
+            added_in_b(&rep_a.iocs.dropped_files, &rep_b.iocs.dropped_files),
+        ),
+        (
+            t(lang, "B'deki Yeni Etiketler", "New Tags in B"),
+            added_in_b(&rep_a.tags, &rep_b.tags),
+        ),
+        (
+            t(lang, "B'deki Yeni JA3", "New JA3 Hashes in B"),
+            added_in_b(&rep_a.iocs.ja3_hashes, &rep_b.iocs.ja3_hashes),
+        ),
+        (
+            t(lang, "B'deki Yeni HTTP İstekleri", "New HTTP Requests in B"),
+            added_in_b(&rep_a.iocs.http_requests, &rep_b.iocs.http_requests),
+        ),
+        (
+            t(lang, "B'deki Yeni Mutex/Pipe", "New Mutexes/Pipes in B"),
+            added_in_b(&rep_a.iocs.mutexes_and_pipes, &rep_b.iocs.mutexes_and_pipes),
+        ),
+    ]
 }
 
 pub fn render_history(app: &mut KineDexApp, ui: &mut egui::Ui) {
@@ -472,27 +566,7 @@ pub fn render_history(app: &mut KineDexApp, ui: &mut egui::Ui) {
             .collect();
         let only_a: Vec<&String> = rules_a.difference(&rules_b).collect();
         let only_b: Vec<&String> = rules_b.difference(&rules_a).collect();
-        let doms_a: BTreeSet<&str> = rep_a.iocs.domains.iter().map(String::as_str).collect();
-        let new_doms: Vec<&str> = rep_b
-            .iocs
-            .domains
-            .iter()
-            .map(String::as_str)
-            .filter(|d| !doms_a.contains(d))
-            .collect();
-        let files_a: BTreeSet<&str> = rep_a
-            .iocs
-            .dropped_files
-            .iter()
-            .map(String::as_str)
-            .collect();
-        let new_files: Vec<&str> = rep_b
-            .iocs
-            .dropped_files
-            .iter()
-            .map(String::as_str)
-            .filter(|f| !files_a.contains(f))
-            .collect();
+        let diff_rows = diff_summary_rows(lang, &rep_a, &rep_b);
 
         card_frame(pal).show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -554,19 +628,10 @@ pub fn render_history(app: &mut KineDexApp, ui: &mut egui::Ui) {
                     ),
                 );
             }
-            if !new_doms.is_empty() {
-                ui.monospace(format!(
-                    "{}: {}",
-                    t(lang, "B'deki Yeni Domainler", "New Domains in B"),
-                    new_doms.join(", ")
-                ));
-            }
-            if !new_files.is_empty() {
-                ui.monospace(format!(
-                    "{}: {}",
-                    t(lang, "B'deki Yeni Dosyalar", "New Dropped Files in B"),
-                    new_files.join(", ")
-                ));
+            for (label, items) in diff_rows {
+                if !items.is_empty() {
+                    ui.monospace(format!("{label}: {}", items.join(", ")));
+                }
             }
         });
         ui.add_space(6.0);

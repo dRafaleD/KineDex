@@ -3,46 +3,11 @@ use crate::i18n::t;
 use crate::widgets::{card_frame, pill_badge};
 use eframe::egui;
 use kinedex_analyzer::{
-    Severity, defang_indicator, format_pe_timestamp, render_attack_navigator_layer,
-    render_defanged_iocs, render_iocs_json, render_markdown_summary, render_misp_event,
-    render_sigma_rule, render_stix_bundle, render_yara_rule,
+    Severity, classify_mitre_tactic, defang_indicator, format_pe_timestamp,
+    render_attack_navigator_layer, render_defanged_iocs, render_iocs_json, render_markdown_summary,
+    render_misp_event, render_sigma_rule, render_stix_bundle, render_yara_rule,
 };
 use std::collections::BTreeMap;
-
-fn mitre_tactic(tech: &str) -> &'static str {
-    let code = tech.split_whitespace().next().unwrap_or(tech);
-    if code.starts_with("T1059")
-        || code.starts_with("T1106")
-        || code.starts_with("T1047")
-        || code.starts_with("T1218")
-    {
-        "Execution"
-    } else if code.starts_with("T1547")
-        || code.starts_with("T1546")
-        || code.starts_with("T1543")
-        || code.starts_with("T1053")
-    {
-        "Persistence"
-    } else if code.starts_with("T1027")
-        || code.starts_with("T1562")
-        || code.starts_with("T1070")
-        || code.starts_with("T1564")
-    {
-        "Defense Evasion"
-    } else if code.starts_with("T1003") || code.starts_with("T1033") || code.starts_with("T1087") {
-        "Creds & Discovery"
-    } else if code.starts_with("T1071")
-        || code.starts_with("T1105")
-        || code.starts_with("T1197")
-        || code.starts_with("T1021")
-    {
-        "C2 & Lateral"
-    } else if code.starts_with("T1490") || code.starts_with("T1565") {
-        "Impact"
-    } else {
-        "Other"
-    }
-}
 
 pub fn render_findings(app: &mut KineDexApp, ui: &mut egui::Ui) {
     let pal = app.palette;
@@ -126,7 +91,7 @@ pub fn render_findings(app: &mut KineDexApp, ui: &mut egui::Ui) {
 
     let mut tactic_stats: BTreeMap<&'static str, (usize, Severity)> = BTreeMap::new();
     for f in &findings {
-        let tac = mitre_tactic(&f.mitre_technique);
+        let tac = classify_mitre_tactic(&f.mitre_technique);
         let entry = tactic_stats.entry(tac).or_insert((0, f.severity));
         entry.0 += 1;
         if f.severity > entry.1 {
@@ -209,7 +174,7 @@ pub fn render_findings(app: &mut KineDexApp, ui: &mut egui::Ui) {
             continue;
         }
         if let Some(tac_filter) = &app.findings_tactic_filter
-            && mitre_tactic(&f.mitre_technique) != tac_filter.as_str()
+            && classify_mitre_tactic(&f.mitre_technique) != tac_filter.as_str()
         {
             continue;
         }

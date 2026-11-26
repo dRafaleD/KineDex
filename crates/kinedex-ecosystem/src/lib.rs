@@ -344,7 +344,8 @@ pub fn launch_vespdex_gui(capture_path: &Path) -> Result<(), std::io::Error> {
 }
 
 /// Discovered sibling Dex suite executables and CLI entrypoints.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct EcosystemTools {
     pub vespdex: Option<PathBuf>,
     pub banshee: Option<PathBuf>,

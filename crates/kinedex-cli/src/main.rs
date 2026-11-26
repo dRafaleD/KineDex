@@ -143,6 +143,9 @@ enum Commands {
         qemu_disk: Option<String>,
         #[arg(long)]
         qemu_qmp: Option<String>,
+        /// Emit machine-readable JSON health & ecosystem report
+        #[arg(long)]
+        json: bool,
     },
     /// Validate a VespDex v1 capture.json file
     Validate { capture_file: PathBuf },
@@ -408,53 +411,17 @@ async fn main() -> Result<()> {
             snapshot,
             qemu_disk,
             qemu_qmp,
+            json,
         } => {
-            println!("=== KineDex Ortam & Hypervisor Kontrolü ===");
-            for health in probe_hypervisors().await {
-                let status = if health.available { "OK" } else { "YOK" };
+            let report = build_doctor_report(backend, vm, snapshot, qemu_disk, qemu_qmp).await;
+            if json {
                 println!(
-                    "[{status:3}] {:<34} - {}",
-                    health.backend.label(),
-                    health.detail
-                );
-            }
-            if let Some(target_backend) = backend {
-                let kind: VmBackendKind = target_backend.into();
-                let cfg = VmConfig {
-                    vm_name: vm,
-                    snapshot_name: snapshot,
-                    qemu_disk_image: qemu_disk.filter(|s| !s.trim().is_empty()),
-                    qemu_qmp_addr: qemu_qmp.filter(|s| !s.trim().is_empty()),
-                    ..Default::default()
-                };
-                let pre = verify_vm_prerequisites(kind, &cfg).await;
-                let st = if pre.available { "OK" } else { "HATA" };
-                println!("\n=== VM Ön-Kontrol (Pre-Flight) ===");
-                println!("[{st:4}] {:<34} - {}", pre.backend.label(), pre.detail);
-            }
-            println!("\n=== Dex Ekosistemi (Kardeş Araçlar) ===");
-            let tools = discover_ecosystem_tools();
-            if let Some(vbin) = &tools.vespdex {
-                println!("[HAZIR  ] VespDex CLI        : {}", vbin.display());
-            } else {
-                println!("[YOK    ] VespDex CLI");
-            }
-            if let Some(bbin) = &tools.banshee {
-                println!("[HAZIR  ] Banshee behavior   : {}", bbin.display());
-            } else {
-                println!("[YOK    ] Banshee behavior alt komutu bulunamadı");
-            }
-            for stale in &tools.banshee_stale_candidates {
-                println!("[ESKİ   ] Banshee (behavior yok): {}", stale.display());
-            }
-            if let (Some(node), Some(asph)) = (&tools.node_bin, &tools.asphdex_cli) {
-                println!(
-                    "[HAZIR  ] AsphDex CLI        : {} {}",
-                    node.display(),
-                    asph.display()
+                    "{}",
+                    serde_json::to_string_pretty(&doctor_report_json(&report))
+                        .context("failed to serialize doctor JSON report")?
                 );
             } else {
-                println!("[YOK    ] AsphDex CLI (Node + bin/asphdex.js)");
+                print_doctor_report(&report);
             }
         }
         Commands::Validate { capture_file } => {
@@ -719,10 +686,108 @@ fn load_report_and_dir(path: &Path) -> Result<(AnalysisReport, PathBuf)> {
     Ok((report, dir))
 }
 
-fn print_run_diff(rep_a: &AnalysisReport, rep_b: &AnalysisReport) {
+#[derive(Debug)]
+struct DoctorReport {
+    hypervisors: Vec<kinedex_vm::VmHealth>,
+    pre_flight: Option<kinedex_vm::VmHealth>,
+    ecosystem: kinedex_ecosystem::EcosystemTools,
+}
+
+fn doctor_report_json(report: &DoctorReport) -> serde_json::Value {
+    serde_json::json!({
+        "hypervisors": report.hypervisors,
+        "preFlight": report.pre_flight,
+        "ecosystem": report.ecosystem,
+    })
+}
+
+async fn build_doctor_report(
+    backend: Option<BackendArg>,
+    vm: String,
+    snapshot: String,
+    qemu_disk: Option<String>,
+    qemu_qmp: Option<String>,
+) -> DoctorReport {
+    let hypervisors = probe_hypervisors().await;
+    let pre_flight = match backend {
+        Some(target_backend) => {
+            let kind: VmBackendKind = target_backend.into();
+            let cfg = VmConfig {
+                vm_name: vm,
+                snapshot_name: snapshot,
+                qemu_disk_image: qemu_disk.filter(|s| !s.trim().is_empty()),
+                qemu_qmp_addr: qemu_qmp.filter(|s| !s.trim().is_empty()),
+                ..Default::default()
+            };
+            Some(verify_vm_prerequisites(kind, &cfg).await)
+        }
+        None => None,
+    };
+    let ecosystem = discover_ecosystem_tools();
+    DoctorReport {
+        hypervisors,
+        pre_flight,
+        ecosystem,
+    }
+}
+
+fn print_doctor_report(report: &DoctorReport) {
+    println!("=== KineDex Ortam & Hypervisor Kontrolü ===");
+    for health in &report.hypervisors {
+        let status = if health.available { "OK" } else { "YOK" };
+        println!(
+            "[{status:3}] {:<34} - {}",
+            health.backend.label(),
+            health.detail
+        );
+    }
+    if let Some(pre) = &report.pre_flight {
+        let st = if pre.available { "OK" } else { "HATA" };
+        println!("\n=== VM Ön-Kontrol (Pre-Flight) ===");
+        println!("[{st:4}] {:<34} - {}", pre.backend.label(), pre.detail);
+    }
+    println!("\n=== Dex Ekosistemi (Kardeş Araçlar) ===");
+    let tools = &report.ecosystem;
+    if let Some(vbin) = &tools.vespdex {
+        println!("[HAZIR  ] VespDex CLI        : {}", vbin.display());
+    } else {
+        println!("[YOK    ] VespDex CLI");
+    }
+    if let Some(bbin) = &tools.banshee {
+        println!("[HAZIR  ] Banshee behavior   : {}", bbin.display());
+    } else {
+        println!("[YOK    ] Banshee behavior alt komutu bulunamadı");
+    }
+    for stale in &tools.banshee_stale_candidates {
+        println!("[ESKİ   ] Banshee (behavior yok): {}", stale.display());
+    }
+    if let (Some(node), Some(asph)) = (&tools.node_bin, &tools.asphdex_cli) {
+        println!(
+            "[HAZIR  ] AsphDex CLI        : {} {}",
+            node.display(),
+            asph.display()
+        );
+    } else {
+        println!("[YOK    ] AsphDex CLI (Node + bin/asphdex.js)");
+    }
+}
+
+fn added_strings<'a>(a: &'a [String], b: &'a [String]) -> Vec<&'a str> {
+    let set_a: BTreeSet<&str> = a.iter().map(String::as_str).collect();
+    b.iter()
+        .map(String::as_str)
+        .filter(|item| !set_a.contains(item))
+        .collect()
+}
+
+fn format_run_diff(rep_a: &AnalysisReport, rep_b: &AnalysisReport) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
     let delta = i16::from(rep_b.risk_score) - i16::from(rep_a.risk_score);
-    println!("=== KineDex Run Diff ===");
-    println!(
+    let _ = writeln!(out, "=== KineDex Run Diff ===");
+    let _ = writeln!(
+        out,
         "A: {} ({}/100, {})\nB: {} ({}/100, {})\nRisk Delta: {delta:+}",
         rep_a.case_id,
         rep_a.risk_score,
@@ -743,7 +808,7 @@ fn print_run_diff(rep_a: &AnalysisReport, rep_b: &AnalysisReport) {
             .and_then(|p| p.import_hash.as_deref()),
     ) {
         let state = if ha == hb { "MATCH" } else { "MISMATCH" };
-        println!("Import Hash: [{state}] A={ha} | B={hb}");
+        let _ = writeln!(out, "Import Hash: [{state}] A={ha} | B={hb}");
     }
 
     let rules_a: BTreeSet<String> = rep_a
@@ -756,60 +821,57 @@ fn print_run_diff(rep_a: &AnalysisReport, rep_b: &AnalysisReport) {
         .iter()
         .map(|f| format!("{} ({})", f.rule_id, f.mitre_technique))
         .collect();
-    println!("\nRemoved rules (only in A):");
+    let _ = writeln!(out, "\nRemoved rules (only in A):");
     for r in rules_a.difference(&rules_b) {
-        println!("  - {r}");
+        let _ = writeln!(out, "  - {r}");
     }
-    println!("Added rules (only in B):");
+    let _ = writeln!(out, "Added rules (only in B):");
     for r in rules_b.difference(&rules_a) {
-        println!("  + {r}");
+        let _ = writeln!(out, "  + {r}");
     }
 
-    let dom_a: BTreeSet<&str> = rep_a.iocs.domains.iter().map(String::as_str).collect();
-    let new_doms: Vec<&str> = rep_b
-        .iocs
-        .domains
-        .iter()
-        .map(String::as_str)
-        .filter(|d| !dom_a.contains(d))
-        .collect();
-    if !new_doms.is_empty() {
-        println!("\nNew Domains in B: {}", new_doms.join(", "));
+    let sections = [
+        (
+            "New Domains in B",
+            added_strings(&rep_a.iocs.domains, &rep_b.iocs.domains),
+        ),
+        (
+            "New Dropped Files in B",
+            added_strings(&rep_a.iocs.dropped_files, &rep_b.iocs.dropped_files),
+        ),
+        (
+            "New Registry Keys in B",
+            added_strings(&rep_a.iocs.registry_keys, &rep_b.iocs.registry_keys),
+        ),
+        ("New Tags in B", added_strings(&rep_a.tags, &rep_b.tags)),
+        (
+            "New JA3 Hashes in B",
+            added_strings(&rep_a.iocs.ja3_hashes, &rep_b.iocs.ja3_hashes),
+        ),
+        (
+            "New HTTP Requests in B",
+            added_strings(&rep_a.iocs.http_requests, &rep_b.iocs.http_requests),
+        ),
+        (
+            "New Mutexes/Pipes in B",
+            added_strings(&rep_a.iocs.mutexes_and_pipes, &rep_b.iocs.mutexes_and_pipes),
+        ),
+    ];
+    let mut need_spacer = true;
+    for (label, items) in sections {
+        if !items.is_empty() {
+            if need_spacer {
+                let _ = writeln!(out);
+                need_spacer = false;
+            }
+            let _ = writeln!(out, "{label}: {}", items.join(", "));
+        }
     }
+    out
+}
 
-    let files_a: BTreeSet<&str> = rep_a
-        .iocs
-        .dropped_files
-        .iter()
-        .map(String::as_str)
-        .collect();
-    let new_files: Vec<&str> = rep_b
-        .iocs
-        .dropped_files
-        .iter()
-        .map(String::as_str)
-        .filter(|f| !files_a.contains(f))
-        .collect();
-    if !new_files.is_empty() {
-        println!("New Dropped Files in B: {}", new_files.join(", "));
-    }
-
-    let reg_a: BTreeSet<&str> = rep_a
-        .iocs
-        .registry_keys
-        .iter()
-        .map(String::as_str)
-        .collect();
-    let new_reg: Vec<&str> = rep_b
-        .iocs
-        .registry_keys
-        .iter()
-        .map(String::as_str)
-        .filter(|r| !reg_a.contains(r))
-        .collect();
-    if !new_reg.is_empty() {
-        println!("New Registry Keys in B: {}", new_reg.join(", "));
-    }
+fn print_run_diff(rep_a: &AnalysisReport, rep_b: &AnalysisReport) {
+    print!("{}", format_run_diff(rep_a, rep_b));
 }
 
 fn collect_batch_targets(inputs: &[PathBuf]) -> Result<Vec<PathBuf>> {
@@ -1189,5 +1251,87 @@ mod tests {
         assert_eq!(written.len(), 8);
         assert!(written.iter().all(|p| p.is_file()));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn doctor_report_serializes_valid_json_and_diff_covers_extended_iocs() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let doc = rt.block_on(build_doctor_report(
+            Some(BackendArg::DryRun),
+            "kinedex-win11-sandbox".to_string(),
+            "clean-base".to_string(),
+            None,
+            None,
+        ));
+        let json_str =
+            serde_json::to_string_pretty(&doctor_report_json(&doc)).expect("doctor json");
+        let parsed: serde_json::Value = serde_json::from_str(&json_str).expect("valid json");
+        assert!(
+            parsed
+                .get("hypervisors")
+                .and_then(|v| v.as_array())
+                .is_some()
+        );
+        assert_eq!(
+            parsed
+                .get("preFlight")
+                .and_then(|v| v.get("available"))
+                .and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        assert!(parsed.get("ecosystem").is_some());
+
+        let rep_a = AnalysisReport {
+            case_id: "run-a".to_string(),
+            sample_sha256: "a".repeat(64),
+            sample_size_bytes: 128,
+            risk_score: 10,
+            verdict: "Low".to_string(),
+            static_pe: None,
+            findings: Vec::new(),
+            iocs: ExtractedIocs::default(),
+            total_events: 1,
+            suite_correlation: None,
+            screenshots: Vec::new(),
+            decoded_commands: Vec::new(),
+            quarantined_artifacts: Vec::new(),
+            tags: Vec::new(),
+            kill_chain: Vec::new(),
+            score_breakdown: Vec::new(),
+            console_preview: Vec::new(),
+        };
+        let rep_b = AnalysisReport {
+            case_id: "run-b".to_string(),
+            sample_sha256: "b".repeat(64),
+            sample_size_bytes: 256,
+            risk_score: 85,
+            verdict: "Critical".to_string(),
+            static_pe: None,
+            findings: Vec::new(),
+            iocs: ExtractedIocs {
+                domains: vec!["c2.example.invalid".to_string()],
+                ja3_hashes: vec!["4d7a28d6f2263ed61de88ca66eb011e3".to_string()],
+                http_requests: vec!["POST /checkin HTTP/1.1".to_string()],
+                mutexes_and_pipes: vec!["Global\\KineDexTestMutex".to_string()],
+                ..Default::default()
+            },
+            total_events: 5,
+            suite_correlation: None,
+            screenshots: Vec::new(),
+            decoded_commands: Vec::new(),
+            quarantined_artifacts: Vec::new(),
+            tags: vec!["c2-network".to_string()],
+            kill_chain: Vec::new(),
+            score_breakdown: Vec::new(),
+            console_preview: Vec::new(),
+        };
+        let diff = format_run_diff(&rep_a, &rep_b);
+        assert!(diff.contains("New Tags in B: c2-network"));
+        assert!(diff.contains("New JA3 Hashes in B: 4d7a28d6f2263ed61de88ca66eb011e3"));
+        assert!(diff.contains("New HTTP Requests in B: POST /checkin HTTP/1.1"));
+        assert!(diff.contains("New Mutexes/Pipes in B: Global\\KineDexTestMutex"));
     }
 }

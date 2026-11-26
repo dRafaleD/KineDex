@@ -667,6 +667,10 @@ impl KineDexApp {
                 .then(|| run_dir.join("network.pcap")),
             screenshots,
             quarantined_artifacts: report.quarantined_artifacts.clone(),
+            console_log_path: run_dir
+                .join("console-output.log")
+                .is_file()
+                .then(|| run_dir.join("console-output.log")),
             capture,
             report,
             timed_out: false,

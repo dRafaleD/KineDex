@@ -11,8 +11,9 @@ use kinedex_ecosystem::{
 use kinedex_network::{NetworkMode, SinkholeConfig, start_sinkhole};
 use kinedex_protocol::{
     EventKind, ExecutionPolicy, MAX_ARTIFACT_BYTES, MAX_ARTIFACTS_PER_RUN, MAX_BATCH_EVENTS,
-    MAX_SCREENSHOT_BYTES, MAX_SCREENSHOTS_PER_RUN, TelemetryEvent, TelemetrySource, WireMessage,
-    decode_hex, encode_hex, encode_rgb24_bmp, read_frame, write_frame,
+    MAX_CONSOLE_BYTES_PER_RUN, MAX_CONSOLE_CHUNK_BYTES, MAX_SCREENSHOT_BYTES,
+    MAX_SCREENSHOTS_PER_RUN, TelemetryEvent, TelemetrySource, WireMessage, decode_hex, encode_hex,
+    encode_rgb24_bmp, read_frame, write_frame,
 };
 use kinedex_vm::{VmBackendKind, VmConfig, create_backend};
 use serde::{Deserialize, Serialize};
@@ -148,6 +149,8 @@ pub struct AnalysisOutcome {
     pub screenshots: Vec<PathBuf>,
     #[serde(default)]
     pub quarantined_artifacts: Vec<QuarantinedArtifact>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub console_log_path: Option<PathBuf>,
     pub capture: VespDexCaptureV1,
     pub report: AnalysisReport,
     pub timed_out: bool,
@@ -282,9 +285,7 @@ impl Orchestrator {
         }
 
         let run_dir = req.output_dir.join(&case_id);
-        tokio::fs::create_dir_all(&run_dir)
-            .await
-            .map_err(OrchestratorError::Output)?;
+        prepare_clean_run_dir(&run_dir).await?;
 
         emit_event(
             &live_tx,
@@ -304,16 +305,33 @@ impl Orchestrator {
         .await?;
         let pcap_path = sink_handle.pcap_path.clone();
 
-        let listener = TcpListener::bind(req.agent_listen_addr)
-            .await
-            .map_err(OrchestratorError::Ipc)?;
-        let listen_addr = listener.local_addr().map_err(OrchestratorError::Ipc)?;
+        let listener = match TcpListener::bind(req.agent_listen_addr).await {
+            Ok(l) => l,
+            Err(err) => {
+                sink_handle.shutdown();
+                return Err(OrchestratorError::Ipc(err));
+            }
+        };
+        let listen_addr = match listener.local_addr() {
+            Ok(a) => a,
+            Err(err) => {
+                sink_handle.shutdown();
+                return Err(OrchestratorError::Ipc(err));
+            }
+        };
 
         emit_event(
             &live_tx,
             OrchestratorEvent::StageChanged(AnalysisStage::StartingVm),
         );
-        backend.start(&req.vm_config).await?;
+        if let Err(err) = backend.start(&req.vm_config).await {
+            sink_handle.shutdown();
+            let _ = backend.stop(&req.vm_config).await;
+            if req.vm_config.revert_after_run {
+                let _ = backend.restore_snapshot(&req.vm_config).await;
+            }
+            return Err(err.into());
+        }
 
         // In DryRun mode, spawn an in-memory simulated Guest Agent that speaks the exact WireMessage IPC protocol.
         if req.backend == VmBackendKind::DryRun {
@@ -348,7 +366,14 @@ impl Orchestrator {
             let _ = backend.restore_snapshot(&req.vm_config).await;
         }
 
-        let (events, screenshots, quarantined_artifacts, timed_out, exit_code) = match exec_result {
+        let SessionResult {
+            events,
+            screenshots,
+            quarantined_artifacts,
+            console_lines,
+            timed_out,
+            exit_code,
+        } = match exec_result {
             Ok(res) => res,
             Err(OrchestratorError::Cancelled) => {
                 emit_event(&live_tx, OrchestratorEvent::Cancelled);
@@ -358,6 +383,17 @@ impl Orchestrator {
                 emit_event(&live_tx, OrchestratorEvent::Failed(err.to_string()));
                 return Err(err);
             }
+        };
+
+        let console_log_path = if console_lines.is_empty() {
+            None
+        } else {
+            let path = run_dir.join("console-output.log");
+            let body = console_lines.join("\n") + "\n";
+            tokio::fs::write(&path, body)
+                .await
+                .map_err(OrchestratorError::Output)?;
+            Some(path)
         };
 
         emit_event(
@@ -408,18 +444,43 @@ impl Orchestrator {
             .map_err(OrchestratorError::Output)?;
 
         let vespdex_behavior_path = if req.run_vespdex || req.run_banshee {
-            let behavior_out = run_dir.join("behavior.json");
-            generate_vespdex_behavior_report(&capture_path, &behavior_out).ok()
+            let cap = capture_path.clone();
+            let beh_out = run_dir.join("behavior.json");
+            match tokio::task::spawn_blocking(move || {
+                generate_vespdex_behavior_report(&cap, &beh_out)
+            })
+            .await
+            {
+                Ok(Ok(p)) => Some(p),
+                Ok(Err(err)) => {
+                    tracing::warn!("VespDex behavior generation failed: {err}");
+                    None
+                }
+                Err(err) => {
+                    tracing::warn!("VespDex worker join failed: {err}");
+                    None
+                }
+            }
         } else {
             None
         };
 
         let (banshee_iocs_path, banshee_summary) = if req.run_banshee {
             if let Some(beh) = &vespdex_behavior_path {
+                let beh_in = beh.clone();
                 let ioc_out = run_dir.join("banshee-iocs.json");
-                match run_banshee_behavior(beh, &ioc_out) {
-                    Ok(summary) => (Some(ioc_out), Some(summary)),
-                    Err(_) => (None, None),
+                match tokio::task::spawn_blocking(move || run_banshee_behavior(&beh_in, &ioc_out))
+                    .await
+                {
+                    Ok(Ok(summary)) => (Some(run_dir.join("banshee-iocs.json")), Some(summary)),
+                    Ok(Err(err)) => {
+                        tracing::warn!("Banshee IOC extraction failed: {err}");
+                        (None, None)
+                    }
+                    Err(err) => {
+                        tracing::warn!("Banshee worker join failed: {err}");
+                        (None, None)
+                    }
                 }
             } else {
                 (None, None)
@@ -429,10 +490,19 @@ impl Orchestrator {
         };
 
         let (asphdex_static_path, asphdex_summary) = if req.run_asphdex_static {
+            let sample = req.sample_path.clone();
             let asph_out = run_dir.join("asphdex-static.json");
-            match run_asphdex_static(&req.sample_path, &asph_out) {
-                Ok(summary) => (Some(asph_out), Some(summary)),
-                Err(_) => (None, None),
+            match tokio::task::spawn_blocking(move || run_asphdex_static(&sample, &asph_out)).await
+            {
+                Ok(Ok(summary)) => (Some(run_dir.join("asphdex-static.json")), Some(summary)),
+                Ok(Err(err)) => {
+                    tracing::warn!("AsphDex static correlation failed: {err}");
+                    (None, None)
+                }
+                Err(err) => {
+                    tracing::warn!("AsphDex worker join failed: {err}");
+                    (None, None)
+                }
             }
         } else {
             (None, None)
@@ -492,6 +562,7 @@ impl Orchestrator {
             pcap_path: pcap_path.filter(|p| p.is_file()),
             screenshots,
             quarantined_artifacts,
+            console_log_path,
             capture,
             report,
             timed_out,
@@ -510,6 +581,44 @@ impl Orchestrator {
     }
 }
 
+struct SessionResult {
+    events: Vec<TelemetryEvent>,
+    screenshots: Vec<PathBuf>,
+    quarantined_artifacts: Vec<QuarantinedArtifact>,
+    console_lines: Vec<String>,
+    timed_out: bool,
+    exit_code: Option<i32>,
+}
+
+async fn prepare_clean_run_dir(run_dir: &Path) -> Result<(), OrchestratorError> {
+    tokio::fs::create_dir_all(run_dir)
+        .await
+        .map_err(OrchestratorError::Output)?;
+    for subdir in ["screenshots", "artifacts"] {
+        let p = run_dir.join(subdir);
+        if p.exists() {
+            let _ = tokio::fs::remove_dir_all(&p).await;
+        }
+    }
+    for file in [
+        "console-output.log",
+        "network.pcap",
+        "behavior.json",
+        "banshee-iocs.json",
+        "asphdex-static.json",
+        "iocs-defanged.txt",
+        "capture.json",
+        "kinedex-report.json",
+        "report.html",
+    ] {
+        let p = run_dir.join(file);
+        if p.is_file() {
+            let _ = tokio::fs::remove_file(&p).await;
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_session_with_cleanup(
     listener: &TcpListener,
@@ -522,16 +631,7 @@ async fn run_session_with_cleanup(
     sink_rx: &mut mpsc::Receiver<TelemetryEvent>,
     live_tx: &Option<broadcast::Sender<OrchestratorEvent>>,
     cancel_rx: &mut Option<watch::Receiver<bool>>,
-) -> Result<
-    (
-        Vec<TelemetryEvent>,
-        Vec<PathBuf>,
-        Vec<QuarantinedArtifact>,
-        bool,
-        Option<i32>,
-    ),
-    OrchestratorError,
-> {
+) -> Result<SessionResult, OrchestratorError> {
     emit_event(
         live_tx,
         OrchestratorEvent::StageChanged(AnalysisStage::WaitingForAgent),
@@ -593,6 +693,8 @@ async fn run_session_with_cleanup(
     let mut collected = Vec::new();
     let mut screenshots = Vec::new();
     let mut quarantined: Vec<QuarantinedArtifact> = Vec::new();
+    let mut console_lines = Vec::new();
+    let mut console_bytes = 0usize;
     let mut timed_out = false;
     let mut exit_code = None;
     let deadline = tokio::time::Instant::now()
@@ -681,6 +783,25 @@ async fn run_session_with_cleanup(
                             }
                         }
                     }
+                    Ok(WireMessage::ConsoleOutput { stream, text }) => {
+                        let single_line: String = text
+                            .chars()
+                            .map(|c| if c.is_control() { ' ' } else { c })
+                            .take(MAX_CONSOLE_CHUNK_BYTES)
+                            .collect();
+                        let trimmed = single_line.trim();
+                        if !trimmed.is_empty()
+                            && console_bytes.saturating_add(trimmed.len()) <= MAX_CONSOLE_BYTES_PER_RUN
+                        {
+                            console_bytes += trimmed.len();
+                            let tag = if stream.eq_ignore_ascii_case("stderr") {
+                                "stderr"
+                            } else {
+                                "stdout"
+                            };
+                            console_lines.push(format!("[{tag}] {trimmed}"));
+                        }
+                    }
                     Ok(WireMessage::ExecutionFinished { exit_code: code, timed_out: guest_to, .. }) => {
                         exit_code = code;
                         timed_out |= guest_to;
@@ -699,7 +820,14 @@ async fn run_session_with_cleanup(
         collected.push(ev);
     }
 
-    Ok((collected, screenshots, quarantined, timed_out, exit_code))
+    Ok(SessionResult {
+        events: collected,
+        screenshots,
+        quarantined_artifacts: quarantined,
+        console_lines,
+        timed_out,
+        exit_code,
+    })
 }
 
 fn sanitize_quarantine_name(raw: &str) -> String {
@@ -1015,6 +1143,28 @@ async fn run_simulated_guest(
         .await?;
     }
 
+    if is_demo_name {
+        for (stream, text) in [
+            (
+                "stdout",
+                "[stager] unpacking stage2 payload -> Temp\\payload_stage2.dll",
+            ),
+            (
+                "stderr",
+                "[ps] warning: AMSI bypass heuristic triggered in dry-run simulation",
+            ),
+        ] {
+            write_frame(
+                &mut write_half,
+                &WireMessage::ConsoleOutput {
+                    stream: stream.to_string(),
+                    text: text.to_string(),
+                },
+            )
+            .await?;
+        }
+    }
+
     write_frame(
         &mut write_half,
         &WireMessage::ExecutionFinished {
@@ -1111,7 +1261,15 @@ mod tests {
         assert!(!outcome.screenshots.is_empty());
         assert!(outcome.screenshots[0].is_file());
         assert!(!outcome.quarantined_artifacts.is_empty());
+        assert!(
+            outcome
+                .console_log_path
+                .as_ref()
+                .is_some_and(|p| p.is_file())
+        );
         let run_dir = outcome.html_report_path.parent().unwrap();
+        let console_txt = std::fs::read_to_string(run_dir.join("console-output.log")).unwrap();
+        assert!(console_txt.contains("[stdout]"));
         assert!(run_dir.join("artifacts").join("manifest.json").is_file());
         assert!(
             run_dir
@@ -1171,5 +1329,19 @@ mod tests {
         assert_eq!(outcome.event_count, 1);
         assert_eq!(outcome.report.risk_score, 0);
         assert!(outcome.report.findings.is_empty());
+        assert!(outcome.console_log_path.is_none());
+
+        // Re-running clean sample clears any stale screenshots/logs placed in its run dir.
+        let run_dir = outcome.html_report_path.parent().unwrap().to_path_buf();
+        tokio::fs::write(run_dir.join("console-output.log"), "stale")
+            .await
+            .unwrap();
+        let second_req = AnalysisRequest::dry_run_default(
+            temp.path().join("clean_app.exe"),
+            temp.path().join("out"),
+        );
+        let second = Orchestrator::run(second_req, None).await.unwrap();
+        assert!(!run_dir.join("console-output.log").exists());
+        assert!(second.console_log_path.is_none());
     }
 }

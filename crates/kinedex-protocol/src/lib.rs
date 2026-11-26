@@ -22,6 +22,12 @@ pub const MAX_ARTIFACT_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum dropped artifacts collected and quarantined per sandbox run.
 pub const MAX_ARTIFACTS_PER_RUN: usize = 8;
 
+/// Hard cap on a single guest console chunk frame (4 KiB).
+pub const MAX_CONSOLE_CHUNK_BYTES: usize = 4096;
+
+/// Hard cap on total guest stdout/stderr captured per sandbox run (64 KiB).
+pub const MAX_CONSOLE_BYTES_PER_RUN: usize = 64 * 1024;
+
 #[derive(Debug, Error)]
 pub enum ProtocolError {
     #[error("IPC frame exceeded maximum size of {MAX_IPC_FRAME_BYTES} bytes")]
@@ -175,6 +181,10 @@ pub enum WireMessage {
         sha256: String,
         size_bytes: u64,
         data_hex: String,
+    },
+    ConsoleOutput {
+        stream: String,
+        text: String,
     },
     ExecutionFinished {
         exit_code: Option<i32>,
@@ -408,5 +418,14 @@ mod tests {
         write_frame(&mut art_pipe, &art).await.unwrap();
         let mut art_reader = BufReader::new(&art_pipe[..]);
         assert_eq!(read_frame(&mut art_reader).await.unwrap(), art);
+
+        let con = WireMessage::ConsoleOutput {
+            stream: "stdout".into(),
+            text: "stage2 initialized".into(),
+        };
+        let mut con_pipe = Vec::new();
+        write_frame(&mut con_pipe, &con).await.unwrap();
+        let mut con_reader = BufReader::new(&con_pipe[..]);
+        assert_eq!(read_frame(&mut con_reader).await.unwrap(), con);
     }
 }

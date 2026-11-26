@@ -5,15 +5,16 @@ mod win_monitor;
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use kinedex_protocol::{
-    EventKind, ExecutionPolicy, MAX_ARTIFACT_BYTES, MAX_ARTIFACTS_PER_RUN, TelemetryEvent,
-    TelemetrySource, WireMessage, decode_hex, encode_hex, read_frame, write_frame,
+    EventKind, ExecutionPolicy, MAX_ARTIFACT_BYTES, MAX_ARTIFACTS_PER_RUN,
+    MAX_CONSOLE_BYTES_PER_RUN, MAX_CONSOLE_CHUNK_BYTES, TelemetryEvent, TelemetrySource,
+    WireMessage, decode_hex, encode_hex, read_frame, write_frame,
 };
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
-use tokio::io::BufReader;
+use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::net::TcpStream;
 use tokio::process::Command;
 use tokio::sync::mpsc;
@@ -195,8 +196,8 @@ async fn execute_staged_sample(
 
     let (mut cmd, display_cmdline) = build_guest_sample_command(sample_path, &policy.args);
     cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -204,6 +205,14 @@ async fn execute_staged_sample(
             return (None, false, Some(format!("spawn failed: {err}")));
         }
     };
+
+    let console_budget = Arc::new(Mutex::new(0usize));
+    let stdout_task = child.stdout.take().map(|out| {
+        spawn_console_reader(out, "stdout", frame_tx.clone(), Arc::clone(&console_budget))
+    });
+    let stderr_task = child.stderr.take().map(|err| {
+        spawn_console_reader(err, "stderr", frame_tx.clone(), Arc::clone(&console_budget))
+    });
 
     let root_pid = child.id().unwrap_or(0);
     let job = if root_pid != 0 {
@@ -241,6 +250,8 @@ async fn execute_staged_sample(
     loop {
         tokio::select! {
             status = child.wait() => {
+                // Drain remaining console output (bounded wait in case a grandchild inherited pipes).
+                drain_console_tasks(stdout_task, stderr_task).await;
                 // Capture final flush of process/file/registry writes after exit.
                 let sink = policy.collect_artifacts.then_some((&frame_tx, &mut artifacts_sent));
                 flush_monitors(&mut proc_tracker, &mut dir_tracker, &mut reg_tracker, &tracked_pids, &ev_tx, sink).await;
@@ -264,6 +275,7 @@ async fn execute_staged_sample(
                     j.terminate_tree();
                 }
                 let _ = child.kill().await;
+                drain_console_tasks(stdout_task, stderr_task).await;
                 let sink = policy.collect_artifacts.then_some((&frame_tx, &mut artifacts_sent));
                 flush_monitors(&mut proc_tracker, &mut dir_tracker, &mut reg_tracker, &tracked_pids, &ev_tx, sink).await;
                 break (None, true, None);
@@ -274,9 +286,85 @@ async fn execute_staged_sample(
                         j.terminate_tree();
                     }
                     let _ = child.kill().await;
+                    drain_console_tasks(stdout_task, stderr_task).await;
                     break (None, true, Some("terminated by host".to_string()));
                 }
             }
+        }
+    }
+}
+
+fn sanitize_console_line(raw: &str, max_bytes: usize) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c == '\r' || c == '\n' || c.is_control() {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.len() <= max_bytes {
+        trimmed.to_string()
+    } else {
+        let mut end = max_bytes;
+        while !trimmed.is_char_boundary(end) {
+            end -= 1;
+        }
+        trimmed[..end].trim_end().to_string()
+    }
+}
+
+fn spawn_console_reader<R: AsyncRead + Unpin + Send + 'static>(
+    pipe: R,
+    stream_name: &'static str,
+    frame_tx: mpsc::Sender<WireMessage>,
+    budget: Arc<Mutex<usize>>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(pipe).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let clean = sanitize_console_line(&line, MAX_CONSOLE_CHUNK_BYTES);
+            if clean.is_empty() {
+                continue;
+            }
+            let allowed = if let Ok(mut used) = budget.lock() {
+                if *used + clean.len() > MAX_CONSOLE_BYTES_PER_RUN {
+                    false
+                } else {
+                    *used += clean.len();
+                    true
+                }
+            } else {
+                false
+            };
+            if !allowed {
+                break;
+            }
+            if frame_tx
+                .send(WireMessage::ConsoleOutput {
+                    stream: stream_name.to_string(),
+                    text: clean,
+                })
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    })
+}
+
+async fn drain_console_tasks(
+    stdout_task: Option<tokio::task::JoinHandle<()>>,
+    stderr_task: Option<tokio::task::JoinHandle<()>>,
+) {
+    let timeout_dur = std::time::Duration::from_millis(400);
+    for handle in [stdout_task, stderr_task].into_iter().flatten() {
+        if tokio::time::timeout(timeout_dur, handle).await.is_err() {
+            // Bounded drain ensures detached grandchildren holding stdout never stall shutdown.
         }
     }
 }
@@ -480,5 +568,11 @@ mod tests {
             build_guest_sample_command(Path::new(r"C:\Sandbox\app.exe"), &["--fast".to_string()]);
         assert_eq!(exe_cmd.as_std().get_program(), r"C:\Sandbox\app.exe");
         assert_eq!(exe_line, r"C:\Sandbox\app.exe --fast");
+
+        assert_eq!(
+            sanitize_console_line("  hello\r\nworld\x00! ", 64),
+            "hello  world !"
+        );
+        assert_eq!(sanitize_console_line("abcdef", 4), "abcd");
     }
 }

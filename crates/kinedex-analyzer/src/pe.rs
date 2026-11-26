@@ -1,0 +1,1014 @@
+#![forbid(unsafe_code)]
+
+use kinedex_protocol::encode_hex;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeSectionInfo {
+    pub name: String,
+    pub virtual_size: u32,
+    pub raw_size: u32,
+    pub entropy: f64,
+    pub executable: bool,
+    pub writable: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeImportDll {
+    pub dll: String,
+    pub functions: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeRichEntry {
+    pub prod_id: u16,
+    pub build_id: u16,
+    pub count: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeVersionInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub company_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_filename: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub product_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_version: Option<String>,
+}
+
+impl PeVersionInfo {
+    pub fn is_empty(&self) -> bool {
+        self.company_name.is_none()
+            && self.file_description.is_none()
+            && self.original_filename.is_none()
+            && self.product_name.is_none()
+            && self.file_version.is_none()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeMetadata {
+    pub is_pe: bool,
+    pub arch: String,
+    pub is_dll: bool,
+    pub subsystem: String,
+    pub file_entropy: f64,
+    pub high_entropy_packed_hint: bool,
+    pub sections: Vec<PeSectionInfo>,
+    #[serde(default)]
+    pub compile_timestamp: Option<u32>,
+    #[serde(default)]
+    pub pdb_path: Option<String>,
+    #[serde(default)]
+    pub imports: Vec<PeImportDll>,
+    #[serde(default)]
+    pub import_hash: Option<String>,
+    #[serde(default)]
+    pub export_dll_name: Option<String>,
+    #[serde(default)]
+    pub exports: Vec<String>,
+    #[serde(default)]
+    pub has_authenticode: bool,
+    #[serde(default)]
+    pub overlay_bytes: u64,
+    #[serde(default)]
+    pub overlay_entropy: f64,
+    #[serde(default)]
+    pub rich_hash: Option<String>,
+    #[serde(default)]
+    pub rich_entries: Vec<PeRichEntry>,
+    #[serde(default)]
+    pub has_tls_callbacks: bool,
+    #[serde(default)]
+    pub packer_sections: Vec<String>,
+    #[serde(default)]
+    pub timestomp_hint: Option<String>,
+    #[serde(default)]
+    pub version_info: Option<PeVersionInfo>,
+    #[serde(default)]
+    pub is_dotnet: bool,
+}
+
+/// Compute Shannon entropy (`0.0..=8.0`) of an arbitrary byte slice safely.
+pub fn shannon_entropy(bytes: &[u8]) -> f64 {
+    if bytes.is_empty() {
+        return 0.0;
+    }
+    let mut counts = [0usize; 256];
+    for &b in bytes {
+        counts[b as usize] += 1;
+    }
+    let len = bytes.len() as f64;
+    let mut entropy = 0.0;
+    for &count in &counts {
+        if count > 0 {
+            let p = count as f64 / len;
+            entropy -= p * p.log2();
+        }
+    }
+    entropy
+}
+
+/// Format COFF PE `TimeDateStamp` into a human-readable UTC string with raw hex.
+pub fn format_pe_timestamp(ts: u32) -> String {
+    if let Ok(dt) = time::OffsetDateTime::from_unix_timestamp(ts as i64)
+        && let Ok(formatted) = dt.format(&time::format_description::well_known::Rfc3339)
+    {
+        return format!("{formatted} (0x{ts:08x})");
+    }
+    format!("0x{ts:08x}")
+}
+
+struct RawSectionSpan {
+    virtual_address: u32,
+    raw_size: u32,
+    raw_ptr: u32,
+}
+
+/// Pure safe bounds-checked Windows PE header/section/IAT inspector (never executes bytes).
+pub fn inspect_pe_bytes(bytes: &[u8]) -> PeMetadata {
+    let file_entropy = shannon_entropy(bytes);
+    let non_pe = PeMetadata {
+        is_pe: false,
+        arch: "non-pe".to_string(),
+        is_dll: false,
+        subsystem: "unknown".to_string(),
+        file_entropy,
+        high_entropy_packed_hint: file_entropy >= 7.2,
+        sections: Vec::new(),
+        compile_timestamp: None,
+        pdb_path: None,
+        imports: Vec::new(),
+        import_hash: None,
+        export_dll_name: None,
+        exports: Vec::new(),
+        has_authenticode: false,
+        overlay_bytes: 0,
+        overlay_entropy: 0.0,
+        rich_hash: None,
+        rich_entries: Vec::new(),
+        has_tls_callbacks: false,
+        packer_sections: Vec::new(),
+        timestomp_hint: None,
+        version_info: None,
+        is_dotnet: false,
+    };
+
+    if bytes.len() < 64 || &bytes[0..2] != b"MZ" {
+        return non_pe;
+    }
+
+    let Some(pe_off_raw) = read_u32_le(bytes, 0x3c) else {
+        return non_pe;
+    };
+    let pe_off = pe_off_raw as usize;
+    if pe_off.checked_add(24).is_none_or(|end| end > bytes.len())
+        || &bytes[pe_off..pe_off + 4] != b"PE\0\0"
+    {
+        return non_pe;
+    }
+
+    let coff_off = pe_off + 4;
+    let machine = read_u16_le(bytes, coff_off).unwrap_or(0);
+    let num_sections = read_u16_le(bytes, coff_off + 2).unwrap_or(0) as usize;
+    let compile_timestamp = read_u32_le(bytes, coff_off + 4).filter(|&ts| ts != 0);
+    let opt_size = read_u16_le(bytes, coff_off + 16).unwrap_or(0) as usize;
+    let characteristics = read_u16_le(bytes, coff_off + 18).unwrap_or(0);
+
+    let arch = match machine {
+        0x014c => "x86 (32-bit)".to_string(),
+        0x8664 => "x64 (64-bit)".to_string(),
+        0xaa64 => "ARM64".to_string(),
+        other => format!("unknown(0x{other:04x})"),
+    };
+    let is_dll = (characteristics & 0x2000) != 0;
+
+    let opt_off = coff_off + 20;
+    let opt_magic = read_u16_le(bytes, opt_off);
+    let is_pe32_plus = opt_magic == Some(0x20b);
+    let subsystem_offset = match opt_magic {
+        Some(0x10b) | Some(0x20b) => Some(opt_off + 68),
+        _ => None,
+    };
+    let subsystem_code = subsystem_offset
+        .and_then(|off| read_u16_le(bytes, off))
+        .unwrap_or(0);
+    let subsystem = match subsystem_code {
+        1 => "Native".to_string(),
+        2 => "Windows GUI".to_string(),
+        3 => "Windows CUI (Console)".to_string(),
+        other => format!("Subsystem({other})"),
+    };
+
+    let dd_layout = match opt_magic {
+        Some(0x10b) => Some((opt_off + 96, read_u32_le(bytes, opt_off + 92).unwrap_or(0))),
+        Some(0x20b) => Some((
+            opt_off + 112,
+            read_u32_le(bytes, opt_off + 108).unwrap_or(0),
+        )),
+        _ => None,
+    };
+    let size_of_headers = read_u32_le(bytes, opt_off + 60).unwrap_or(0);
+
+    let Some(sec_table_off) = opt_off.checked_add(opt_size) else {
+        return non_pe;
+    };
+
+    // Cap section iteration to avoid malformed header amplification.
+    let capped_sections = num_sections.min(96);
+    let mut sections = Vec::with_capacity(capped_sections);
+    let mut spans = Vec::with_capacity(capped_sections);
+    for i in 0..capped_sections {
+        let Some(off) = sec_table_off.checked_add(i * 40) else {
+            break;
+        };
+        if off + 40 > bytes.len() {
+            break;
+        }
+        let name_bytes = &bytes[off..off + 8];
+        let name = String::from_utf8_lossy(name_bytes)
+            .trim_end_matches('\0')
+            .to_string();
+        let virtual_size = read_u32_le(bytes, off + 8).unwrap_or(0);
+        let virtual_address = read_u32_le(bytes, off + 12).unwrap_or(0);
+        let raw_size = read_u32_le(bytes, off + 16).unwrap_or(0);
+        let raw_ptr = read_u32_le(bytes, off + 20).unwrap_or(0);
+        let sec_chars = read_u32_le(bytes, off + 36).unwrap_or(0);
+
+        let raw_ptr_usize = raw_ptr as usize;
+        let sec_entropy = if raw_size > 0 && raw_ptr_usize < bytes.len() {
+            let end = raw_ptr_usize
+                .saturating_add(raw_size as usize)
+                .min(bytes.len());
+            shannon_entropy(&bytes[raw_ptr_usize..end])
+        } else {
+            0.0
+        };
+
+        spans.push(RawSectionSpan {
+            virtual_address,
+            raw_size,
+            raw_ptr,
+        });
+        sections.push(PeSectionInfo {
+            name,
+            virtual_size,
+            raw_size,
+            entropy: sec_entropy,
+            executable: (sec_chars & 0x2000_0000) != 0,
+            writable: (sec_chars & 0x8000_0000) != 0,
+        });
+    }
+
+    let header_limit = if size_of_headers > 0 {
+        size_of_headers
+    } else {
+        spans
+            .iter()
+            .filter(|s| s.virtual_address > 0)
+            .map(|s| s.virtual_address)
+            .min()
+            .unwrap_or(bytes.len() as u32)
+    };
+
+    let opt_end = sec_table_off.min(bytes.len());
+    let imports = if let Some((dd_base, num_dd)) = dd_layout
+        && num_dd >= 2
+        && dd_base + 16 <= opt_end
+    {
+        match read_u32_le(bytes, dd_base + 8) {
+            Some(import_rva) if import_rva != 0 => {
+                parse_imports(bytes, &spans, header_limit, import_rva, is_pe32_plus)
+            }
+            _ => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
+
+    let pdb_path = parse_pdb_path(bytes, &spans, header_limit, dd_layout, opt_end);
+    let (export_dll_name, exports) = if let Some((dd_base, num_dd)) = dd_layout
+        && num_dd >= 1
+        && dd_base + 8 <= opt_end
+    {
+        match read_u32_le(bytes, dd_base) {
+            Some(export_rva) if export_rva != 0 => {
+                parse_exports(bytes, &spans, header_limit, export_rva)
+            }
+            _ => (None, Vec::new()),
+        }
+    } else {
+        (None, Vec::new())
+    };
+    let has_authenticode = if let Some((dd_base, num_dd)) = dd_layout
+        && num_dd >= 5
+        && dd_base + 40 <= opt_end
+    {
+        let cert_off = read_u32_le(bytes, dd_base + 32).unwrap_or(0) as usize;
+        let cert_size = read_u32_le(bytes, dd_base + 36).unwrap_or(0);
+        // Security Directory uses a file offset (not RVA) and WIN_CERTIFICATE header is >= 8 bytes.
+        cert_off != 0
+            && cert_size >= 8
+            && cert_off
+                .checked_add(cert_size as usize)
+                .is_some_and(|end| end <= bytes.len())
+    } else {
+        false
+    };
+    let max_section_end = spans
+        .iter()
+        .map(|s| (s.raw_ptr as usize).saturating_add(s.raw_size as usize))
+        .max()
+        .unwrap_or(header_limit as usize)
+        .max(header_limit as usize)
+        .min(bytes.len());
+    let (overlay_bytes, overlay_entropy) = if bytes.len() > max_section_end {
+        (
+            (bytes.len() - max_section_end) as u64,
+            shannon_entropy(&bytes[max_section_end..]),
+        )
+    } else {
+        (0, 0.0)
+    };
+
+    let rwx_or_high_entropy =
+        file_entropy >= 7.2 || sections.iter().any(|s| s.executable && s.entropy >= 7.2);
+    let import_hash = compute_import_hash(&imports);
+    let (rich_hash, rich_entries) = parse_rich_header(bytes, pe_off);
+    let has_tls_callbacks = if let Some((dd_base, num_dd)) = dd_layout
+        && num_dd >= 10
+        && dd_base + 80 <= opt_end
+    {
+        let tls_rva = read_u32_le(bytes, dd_base + 72).unwrap_or(0);
+        let tls_size = read_u32_le(bytes, dd_base + 76).unwrap_or(0);
+        tls_rva != 0 && tls_size > 0
+    } else {
+        false
+    };
+    const PACKER_SECTIONS: &[&str] = &[
+        "upx",
+        ".aspack",
+        ".adata",
+        ".themida",
+        ".vmp",
+        ".mpress",
+        ".enigma",
+        ".petite",
+        ".nsp",
+        ".fsg",
+        ".mew",
+        ".pecompact",
+    ];
+    let packer_sections: Vec<String> = sections
+        .iter()
+        .filter(|s| {
+            let lower = s.name.trim().to_ascii_lowercase();
+            !lower.is_empty() && PACKER_SECTIONS.iter().any(|p| lower.starts_with(p))
+        })
+        .map(|s| s.name.clone())
+        .collect();
+    let timestomp_hint = compile_timestamp.and_then(|ts| {
+        if ts == 0x2a42_5e19 {
+            Some("Delphi classic forged timestamp (0x2a425e19)".to_string())
+        } else if ts < 788_918_400 {
+            Some(format!("Pre-1995 suspicious timestamp ({ts})"))
+        } else if ts > 2_051_222_400 {
+            Some(format!("Future (>2035) forged timestamp ({ts})"))
+        } else {
+            None
+        }
+    });
+
+    let version_info = extract_pe_version_info(bytes, &sections, &spans);
+    let is_dotnet = if let Some((dd_base, num_dd)) = dd_layout
+        && num_dd >= 15
+        && dd_base + 120 <= opt_end
+    {
+        let clr_rva = read_u32_le(bytes, dd_base + 112).unwrap_or(0);
+        let clr_size = read_u32_le(bytes, dd_base + 116).unwrap_or(0);
+        clr_rva != 0 && clr_size > 0
+    } else {
+        false
+    };
+
+    PeMetadata {
+        is_pe: true,
+        arch,
+        is_dll,
+        subsystem,
+        file_entropy,
+        high_entropy_packed_hint: rwx_or_high_entropy,
+        sections,
+        compile_timestamp,
+        pdb_path,
+        imports,
+        import_hash,
+        export_dll_name,
+        exports,
+        has_authenticode,
+        overlay_bytes,
+        overlay_entropy,
+        rich_hash,
+        rich_entries,
+        has_tls_callbacks,
+        packer_sections,
+        timestomp_hint,
+        version_info,
+        is_dotnet,
+    }
+}
+
+/// Safely extract UTF-16LE `StringFileInfo` metadata (`VS_VERSION_INFO`) from `.rsrc` or small PEs.
+fn extract_pe_version_info(
+    bytes: &[u8],
+    sections: &[PeSectionInfo],
+    spans: &[RawSectionSpan],
+) -> Option<PeVersionInfo> {
+    let slice: &[u8] = if let Some((_, span)) = sections
+        .iter()
+        .zip(spans.iter())
+        .find(|(s, _)| s.name.eq_ignore_ascii_case(".rsrc"))
+    {
+        let start = (span.raw_ptr as usize).min(bytes.len());
+        let len = (span.raw_size as usize).min(2 * 1024 * 1024);
+        let end = start.saturating_add(len).min(bytes.len());
+        &bytes[start..end]
+    } else if bytes.len() <= 256 * 1024 {
+        bytes
+    } else {
+        return None;
+    };
+
+    let info = PeVersionInfo {
+        company_name: read_version_string(slice, "CompanyName"),
+        file_description: read_version_string(slice, "FileDescription"),
+        original_filename: read_version_string(slice, "OriginalFilename"),
+        product_name: read_version_string(slice, "ProductName"),
+        file_version: read_version_string(slice, "FileVersion"),
+    };
+    (!info.is_empty()).then_some(info)
+}
+
+fn read_version_string(slice: &[u8], key: &str) -> Option<String> {
+    let mut key_utf16 = Vec::with_capacity((key.len() + 1) * 2);
+    for unit in key.encode_utf16() {
+        key_utf16.extend_from_slice(&unit.to_le_bytes());
+    }
+    key_utf16.extend_from_slice(&[0u8, 0u8]);
+
+    let mut search_from = 0usize;
+    while search_from + key_utf16.len() <= slice.len() {
+        let Some(rel) = slice[search_from..]
+            .windows(key_utf16.len())
+            .position(|w| w == key_utf16.as_slice())
+        else {
+            break;
+        };
+        let key_off = search_from + rel;
+        search_from = key_off + 2;
+
+        // Inside a real VS_VERSION_INFO String struct, 6 bytes precede szKey:
+        // wLength (u16), wValueLength (u16), wType (u16 = 1 for text).
+        let mut max_units = 160usize;
+        if key_off >= 6
+            && let (Some(w_val_len), Some(w_type)) = (
+                read_u16_le(slice, key_off - 4),
+                read_u16_le(slice, key_off - 2),
+            )
+            && w_type == 1
+        {
+            if w_val_len == 0 {
+                return None;
+            }
+            max_units = (w_val_len as usize).min(160);
+        }
+
+        let mut val_off = key_off + key_utf16.len();
+        if val_off + 2 <= slice.len() && slice[val_off] == 0 && slice[val_off + 1] == 0 {
+            val_off += 2;
+        }
+        let mut units = Vec::new();
+        while units.len() < max_units && val_off + 2 <= slice.len() {
+            let u = u16::from_le_bytes([slice[val_off], slice[val_off + 1]]);
+            if u == 0 {
+                break;
+            }
+            units.push(u);
+            val_off += 2;
+        }
+        if units.is_empty() {
+            continue;
+        }
+        let text = String::from_utf16_lossy(&units);
+        let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+        let trimmed = clean.trim();
+        if !trimmed.is_empty() && trimmed.chars().all(|c| !c.is_control() && c != '\u{fffd}') {
+            return Some(trimmed.to_string());
+        }
+    }
+    None
+}
+
+/// Parse DOS stub PE Rich Header (`DanS` .. `Rich` + XOR key) safely and hash decrypted payload.
+fn parse_rich_header(bytes: &[u8], pe_off: usize) -> (Option<String>, Vec<PeRichEntry>) {
+    let search_end = pe_off.min(bytes.len()).min(0x4000);
+    if search_end <= 0x48 {
+        return (None, Vec::new());
+    }
+    let Some(rel_rich) = bytes[0x40..search_end - 4]
+        .windows(4)
+        .position(|w| w == b"Rich")
+    else {
+        return (None, Vec::new());
+    };
+    let rich_pos = 0x40 + rel_rich;
+    let Some(xor_key) = read_u32_le(bytes, rich_pos + 4) else {
+        return (None, Vec::new());
+    };
+
+    let dans_magic_enc = u32::from_le_bytes(*b"DanS") ^ xor_key;
+    let mut dans_pos = None;
+    let mut scan = rich_pos.saturating_sub(4);
+    while scan >= 0x40 {
+        if read_u32_le(bytes, scan) == Some(dans_magic_enc) {
+            dans_pos = Some(scan);
+            break;
+        }
+        if scan < 4 {
+            break;
+        }
+        scan -= 4;
+    }
+    let Some(start) = dans_pos else {
+        return (None, Vec::new());
+    };
+    if rich_pos < start + 16 {
+        return (None, Vec::new());
+    }
+
+    let enc = &bytes[start..rich_pos];
+    let mut decrypted = Vec::with_capacity(enc.len());
+    for chunk in enc.as_chunks::<4>().0 {
+        let plain = u32::from_le_bytes(*chunk) ^ xor_key;
+        decrypted.extend_from_slice(&plain.to_le_bytes());
+    }
+    let rich_hash = Some(encode_hex(&Sha256::digest(&decrypted)));
+
+    let mut entries = Vec::new();
+    for pair in decrypted[16..].as_chunks::<8>().0.iter().take(64) {
+        let comp_id = u32::from_le_bytes([pair[0], pair[1], pair[2], pair[3]]);
+        let count = u32::from_le_bytes([pair[4], pair[5], pair[6], pair[7]]);
+        let prod_id = (comp_id >> 16) as u16;
+        let build_id = (comp_id & 0xffff) as u16;
+        if prod_id != 0 || count != 0 {
+            entries.push(PeRichEntry {
+                prod_id,
+                build_id,
+                count,
+            });
+        }
+    }
+    (rich_hash, entries)
+}
+
+/// Parse PE Data Directory `[0]` Export Address Table (EAT) safely within file bounds.
+fn parse_exports(
+    bytes: &[u8],
+    spans: &[RawSectionSpan],
+    header_limit: u32,
+    export_rva: u32,
+) -> (Option<String>, Vec<String>) {
+    let Some(dir_off) = rva_to_offset(spans, header_limit, export_rva, bytes.len()) else {
+        return (None, Vec::new());
+    };
+    if dir_off + 40 > bytes.len() {
+        return (None, Vec::new());
+    }
+    let name_rva = read_u32_le(bytes, dir_off + 12).unwrap_or(0);
+    let dll_name = if name_rva != 0 {
+        rva_to_offset(spans, header_limit, name_rva, bytes.len())
+            .and_then(|off| read_cstr_bounded(bytes, off, 128))
+    } else {
+        None
+    };
+    let num_names = read_u32_le(bytes, dir_off + 24).unwrap_or(0).min(128) as usize;
+    let addr_of_names_rva = read_u32_le(bytes, dir_off + 32).unwrap_or(0);
+    let mut exports = Vec::with_capacity(num_names);
+    if num_names > 0
+        && addr_of_names_rva != 0
+        && let Some(names_off) = rva_to_offset(spans, header_limit, addr_of_names_rva, bytes.len())
+    {
+        for i in 0..num_names {
+            let Some(entry_off) = names_off.checked_add(i * 4) else {
+                break;
+            };
+            let Some(fn_rva) = read_u32_le(bytes, entry_off) else {
+                break;
+            };
+            if let Some(fn_off) = rva_to_offset(spans, header_limit, fn_rva, bytes.len())
+                && let Some(fn_name) = read_cstr_bounded(bytes, fn_off, 128)
+            {
+                exports.push(fn_name);
+            }
+        }
+    }
+    (dll_name, exports)
+}
+
+/// Computes a deterministic SHA-256 import hash over normalized `dll.function` pairs.
+fn compute_import_hash(imports: &[PeImportDll]) -> Option<String> {
+    let mut tokens = Vec::new();
+    for dll_entry in imports {
+        let lower_dll = dll_entry.dll.trim().to_ascii_lowercase();
+        let stem = lower_dll
+            .strip_suffix(".dll")
+            .or_else(|| lower_dll.strip_suffix(".sys"))
+            .or_else(|| lower_dll.strip_suffix(".ocx"))
+            .unwrap_or(&lower_dll);
+        if stem.is_empty() {
+            continue;
+        }
+        for func in &dll_entry.functions {
+            let trimmed = func.trim().to_ascii_lowercase();
+            if !trimmed.is_empty() {
+                tokens.push(format!("{stem}.{trimmed}"));
+            }
+        }
+    }
+    if tokens.is_empty() {
+        return None;
+    }
+    let digest = Sha256::digest(tokens.join(",").as_bytes());
+    Some(encode_hex(&digest))
+}
+
+fn rva_to_offset(
+    spans: &[RawSectionSpan],
+    header_limit: u32,
+    rva: u32,
+    file_len: usize,
+) -> Option<usize> {
+    for span in spans {
+        if rva >= span.virtual_address {
+            let delta = rva - span.virtual_address;
+            if delta < span.raw_size {
+                let off = span.raw_ptr.checked_add(delta)? as usize;
+                if off < file_len {
+                    return Some(off);
+                }
+            }
+        }
+    }
+    if rva < header_limit && (rva as usize) < file_len {
+        return Some(rva as usize);
+    }
+    None
+}
+
+fn read_cstr_bounded(bytes: &[u8], offset: usize, max_len: usize) -> Option<String> {
+    if offset >= bytes.len() {
+        return None;
+    }
+    let slice = &bytes[offset..bytes.len().min(offset + max_len)];
+    let mut end = 0usize;
+    while end < slice.len() {
+        let b = slice[end];
+        if b == 0 {
+            break;
+        }
+        if !(0x20..=0x7e).contains(&b) {
+            return None;
+        }
+        end += 1;
+    }
+    if end == 0 {
+        return None;
+    }
+    std::str::from_utf8(&slice[..end]).ok().map(str::to_string)
+}
+
+fn parse_imports(
+    bytes: &[u8],
+    spans: &[RawSectionSpan],
+    header_limit: u32,
+    import_rva: u32,
+    is_pe32_plus: bool,
+) -> Vec<PeImportDll> {
+    let Some(base_off) = rva_to_offset(spans, header_limit, import_rva, bytes.len()) else {
+        return Vec::new();
+    };
+    let mut dlls = Vec::new();
+    let mut total_funcs = 0usize;
+
+    for idx in 0..64usize {
+        if total_funcs >= 512 {
+            break;
+        }
+        let Some(desc_off) = base_off.checked_add(idx * 20) else {
+            break;
+        };
+        if desc_off + 20 > bytes.len() {
+            break;
+        }
+        let orig_first_thunk = read_u32_le(bytes, desc_off).unwrap_or(0);
+        let name_rva = read_u32_le(bytes, desc_off + 12).unwrap_or(0);
+        let first_thunk = read_u32_le(bytes, desc_off + 16).unwrap_or(0);
+        if orig_first_thunk == 0 && name_rva == 0 && first_thunk == 0 {
+            break;
+        }
+
+        let Some(name_off) = rva_to_offset(spans, header_limit, name_rva, bytes.len()) else {
+            continue;
+        };
+        let Some(dll) = read_cstr_bounded(bytes, name_off, 128) else {
+            continue;
+        };
+
+        let mut functions = Vec::new();
+        let thunk_rva = if orig_first_thunk != 0 {
+            orig_first_thunk
+        } else {
+            first_thunk
+        };
+        if thunk_rva != 0
+            && let Some(thunk_base) = rva_to_offset(spans, header_limit, thunk_rva, bytes.len())
+        {
+            let stride = if is_pe32_plus { 8 } else { 4 };
+            for t_idx in 0..128usize {
+                if total_funcs >= 512 {
+                    break;
+                }
+                let Some(t_off) = thunk_base.checked_add(t_idx * stride) else {
+                    break;
+                };
+                let val = if is_pe32_plus {
+                    read_u64_le(bytes, t_off)
+                } else {
+                    read_u32_le(bytes, t_off).map(u64::from)
+                };
+                let Some(thunk_val) = val else {
+                    break;
+                };
+                if thunk_val == 0 {
+                    break;
+                }
+                let is_ordinal = if is_pe32_plus {
+                    (thunk_val & (1u64 << 63)) != 0
+                } else {
+                    (thunk_val & 0x8000_0000) != 0
+                };
+                if is_ordinal {
+                    functions.push(format!("Ordinal#{}", thunk_val & 0xffff));
+                    total_funcs += 1;
+                } else {
+                    let hint_name_rva = (thunk_val & 0x7fff_ffff) as u32;
+                    if let Some(hn_off) =
+                        rva_to_offset(spans, header_limit, hint_name_rva, bytes.len())
+                        && let Some(fn_name) = read_cstr_bounded(bytes, hn_off + 2, 128)
+                    {
+                        functions.push(fn_name);
+                        total_funcs += 1;
+                    }
+                }
+            }
+        }
+        dlls.push(PeImportDll { dll, functions });
+    }
+    dlls
+}
+
+fn parse_pdb_path(
+    bytes: &[u8],
+    spans: &[RawSectionSpan],
+    header_limit: u32,
+    dd_layout: Option<(usize, u32)>,
+    opt_end: usize,
+) -> Option<String> {
+    if let Some((dd_base, num_dd)) = dd_layout
+        && num_dd >= 7
+        && dd_base + 56 <= opt_end
+    {
+        let debug_rva = read_u32_le(bytes, dd_base + 48).unwrap_or(0);
+        let debug_size = read_u32_le(bytes, dd_base + 52).unwrap_or(0);
+        if debug_rva != 0
+            && debug_size >= 28
+            && let Some(dbg_base) = rva_to_offset(spans, header_limit, debug_rva, bytes.len())
+        {
+            let entries = ((debug_size as usize) / 28).min(8);
+            for i in 0..entries {
+                let off = dbg_base + i * 28;
+                if off + 28 > bytes.len() {
+                    break;
+                }
+                let dbg_type = read_u32_le(bytes, off + 12).unwrap_or(0);
+                let ptr_raw = read_u32_le(bytes, off + 24).unwrap_or(0) as usize;
+                if dbg_type == 2
+                    && ptr_raw + 25 <= bytes.len()
+                    && &bytes[ptr_raw..ptr_raw + 4] == b"RSDS"
+                    && let Some(pdb) = read_cstr_bounded(bytes, ptr_raw + 24, 260)
+                {
+                    return Some(pdb);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn read_u16_le(bytes: &[u8], offset: usize) -> Option<u16> {
+    let slice: [u8; 2] = bytes.get(offset..offset + 2)?.try_into().ok()?;
+    Some(u16::from_le_bytes(slice))
+}
+
+fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
+    let slice: [u8; 4] = bytes.get(offset..offset + 4)?.try_into().ok()?;
+    Some(u32::from_le_bytes(slice))
+}
+
+fn read_u64_le(bytes: &[u8], offset: usize) -> Option<u64> {
+    let slice: [u8; 8] = bytes.get(offset..offset + 8)?.try_into().ok()?;
+    Some(u64::from_le_bytes(slice))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_minimal_pe64_header_safely() {
+        let mut pe = vec![0u8; 512];
+        pe[0] = b'M';
+        pe[1] = b'Z';
+        pe[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes()); // x64
+        pe[0x86..0x88].copy_from_slice(&1u16.to_le_bytes()); // 1 section
+        pe[0x94..0x96].copy_from_slice(&0xf0u16.to_le_bytes()); // optional hdr size
+        pe[0x98..0x9a].copy_from_slice(&0x020bu16.to_le_bytes()); // PE32+
+        pe[0x98 + 68..0x98 + 70].copy_from_slice(&3u16.to_le_bytes()); // CUI
+
+        let sec_off = 0x98 + 0xf0;
+        pe[sec_off..sec_off + 5].copy_from_slice(b".text");
+        pe[sec_off + 36..sec_off + 40].copy_from_slice(&0x6000_0020u32.to_le_bytes());
+
+        let meta = inspect_pe_bytes(&pe);
+        assert!(meta.is_pe);
+        assert_eq!(meta.arch, "x64 (64-bit)");
+        assert_eq!(meta.subsystem, "Windows CUI (Console)");
+        assert_eq!(meta.sections.len(), 1);
+        assert!(meta.sections[0].executable);
+        assert!(!meta.sections[0].writable);
+    }
+
+    #[test]
+    fn parses_pe64_iat_timestamp_pdb_and_survives_malformed_rvas() {
+        let mut pe = vec![0u8; 0x800];
+        pe[0] = b'M';
+        pe[1] = b'Z';
+        pe[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
+        pe[0x86..0x88].copy_from_slice(&1u16.to_le_bytes()); // 1 section
+        pe[0x88..0x8c].copy_from_slice(&0x6743_1234u32.to_le_bytes()); // TimeDateStamp
+        pe[0x94..0x96].copy_from_slice(&0xf0u16.to_le_bytes()); // OptionalHeader size
+        pe[0x98..0x9a].copy_from_slice(&0x020bu16.to_le_bytes()); // PE32+
+        pe[0x98 + 60..0x98 + 64].copy_from_slice(&0x400u32.to_le_bytes()); // SizeOfHeaders
+        pe[0x98 + 108..0x98 + 112].copy_from_slice(&16u32.to_le_bytes()); // NumberOfRvaAndSizes
+        // Import Table RVA = 0x2000
+        pe[0x98 + 112 + 8..0x98 + 112 + 12].copy_from_slice(&0x2000u32.to_le_bytes());
+        // Debug Directory RVA = 0x2100, Size = 28
+        pe[0x98 + 112 + 48..0x98 + 112 + 52].copy_from_slice(&0x2100u32.to_le_bytes());
+        pe[0x98 + 112 + 52..0x98 + 112 + 56].copy_from_slice(&28u32.to_le_bytes());
+
+        let sec_off = 0x98 + 0xf0;
+        pe[sec_off..sec_off + 6].copy_from_slice(b".rdata");
+        pe[sec_off + 8..sec_off + 12].copy_from_slice(&0x400u32.to_le_bytes()); // VirtualSize
+        pe[sec_off + 12..sec_off + 16].copy_from_slice(&0x2000u32.to_le_bytes()); // VirtualAddress
+        pe[sec_off + 16..sec_off + 20].copy_from_slice(&0x400u32.to_le_bytes()); // RawSize
+        pe[sec_off + 20..sec_off + 24].copy_from_slice(&0x400u32.to_le_bytes()); // PointerToRawData
+
+        // Import Descriptor at file offset 0x400 (RVA 0x2000)
+        pe[0x400..0x404].copy_from_slice(&0x2030u32.to_le_bytes()); // OriginalFirstThunk
+        pe[0x40c..0x410].copy_from_slice(&0x2050u32.to_le_bytes()); // Name RVA
+        pe[0x410..0x414].copy_from_slice(&0x2030u32.to_le_bytes()); // FirstThunk
+        pe[0x430..0x438].copy_from_slice(&0x2060u64.to_le_bytes()); // Thunk entry -> Hint/Name
+        pe[0x450..0x45d].copy_from_slice(b"KERNEL32.dll\0");
+        pe[0x462..0x471].copy_from_slice(b"VirtualAllocEx\0");
+
+        // Debug Directory at file offset 0x500 (RVA 0x2100)
+        pe[0x50c..0x510].copy_from_slice(&2u32.to_le_bytes()); // IMAGE_DEBUG_TYPE_CODEVIEW
+        pe[0x510..0x514].copy_from_slice(&64u32.to_le_bytes());
+        pe[0x518..0x51c].copy_from_slice(&0x540u32.to_le_bytes());
+        pe[0x540..0x544].copy_from_slice(b"RSDS");
+        let pdb = b"C:\\build\\sample.pdb\0";
+        pe[0x558..0x558 + pdb.len()].copy_from_slice(pdb);
+
+        let meta = inspect_pe_bytes(&pe);
+        assert!(meta.is_pe);
+        assert_eq!(meta.compile_timestamp, Some(0x6743_1234));
+        assert_eq!(meta.pdb_path.as_deref(), Some("C:\\build\\sample.pdb"));
+        assert_eq!(meta.imports.len(), 1);
+        assert_eq!(meta.imports[0].dll, "KERNEL32.dll");
+        assert_eq!(
+            meta.imports[0].functions,
+            vec!["VirtualAllocEx".to_string()]
+        );
+        assert!(meta.import_hash.is_some());
+        assert_eq!(meta.import_hash.as_deref().map(str::len), Some(64));
+        assert_eq!(
+            meta.import_hash,
+            compute_import_hash(&[PeImportDll {
+                dll: "kernel32".to_string(),
+                functions: vec!["virtualallocex".to_string()],
+            }])
+        );
+
+        // Out-of-bounds Import RVA must never panic
+        pe[0x98 + 112 + 8..0x98 + 112 + 12].copy_from_slice(&0xffff_ff00u32.to_le_bytes());
+        let bad = inspect_pe_bytes(&pe);
+        assert!(bad.imports.is_empty());
+        assert!(bad.import_hash.is_none());
+    }
+
+    #[test]
+    fn extracts_pe_version_info_from_utf16le_rsrc() {
+        let mut pe = vec![0u8; 0x800];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
+        pe[0x86..0x88].copy_from_slice(&1u16.to_le_bytes());
+        pe[0x94..0x96].copy_from_slice(&0xf0u16.to_le_bytes());
+        pe[0x98..0x9a].copy_from_slice(&0x020bu16.to_le_bytes());
+
+        let sec_off = 0x98 + 0xf0;
+        pe[sec_off..sec_off + 5].copy_from_slice(b".rsrc");
+        pe[sec_off + 8..sec_off + 12].copy_from_slice(&0x300u32.to_le_bytes());
+        pe[sec_off + 12..sec_off + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+        pe[sec_off + 16..sec_off + 20].copy_from_slice(&0x300u32.to_le_bytes());
+        pe[sec_off + 20..sec_off + 24].copy_from_slice(&0x400u32.to_le_bytes());
+        pe[sec_off + 36..sec_off + 40].copy_from_slice(&0x4000_0040u32.to_le_bytes());
+
+        let mut rsrc = Vec::new();
+        for (key, val) in [
+            ("CompanyName", "FakeCorp Ltd"),
+            ("OriginalFilename", "svchost.exe"),
+            ("FileVersion", "1.2.3.4"),
+        ] {
+            let val_u16: Vec<u16> = val.encode_utf16().chain(std::iter::once(0)).collect();
+            let key_u16: Vec<u16> = key.encode_utf16().chain(std::iter::once(0)).collect();
+            let w_val_len = val_u16.len() as u16;
+            rsrc.extend_from_slice(&0u16.to_le_bytes());
+            rsrc.extend_from_slice(&w_val_len.to_le_bytes());
+            rsrc.extend_from_slice(&1u16.to_le_bytes());
+            for u in key_u16 {
+                rsrc.extend_from_slice(&u.to_le_bytes());
+            }
+            while rsrc.len() % 4 != 0 {
+                rsrc.push(0);
+            }
+            for u in val_u16 {
+                rsrc.extend_from_slice(&u.to_le_bytes());
+            }
+            while rsrc.len() % 4 != 0 {
+                rsrc.push(0);
+            }
+        }
+        pe[0x400..0x400 + rsrc.len()].copy_from_slice(&rsrc);
+
+        let meta = inspect_pe_bytes(&pe);
+        let vi = meta.version_info.expect("version_info parsed");
+        assert_eq!(vi.company_name.as_deref(), Some("FakeCorp Ltd"));
+        assert_eq!(vi.original_filename.as_deref(), Some("svchost.exe"));
+        assert_eq!(vi.file_version.as_deref(), Some("1.2.3.4"));
+    }
+
+    #[test]
+    fn authenticode_rejects_out_of_bounds_cert_size() {
+        let mut pe = vec![0u8; 0x400];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
+        pe[0x86..0x88].copy_from_slice(&1u16.to_le_bytes());
+        pe[0x94..0x96].copy_from_slice(&0xf0u16.to_le_bytes());
+        pe[0x98..0x9a].copy_from_slice(&0x020bu16.to_le_bytes());
+        pe[0x98 + 108..0x98 + 112].copy_from_slice(&16u32.to_le_bytes());
+        // Claim Security Directory starts inside file at 0x380, but size 0x1000 exceeds EOF (0x400).
+        pe[0x98 + 112 + 32..0x98 + 112 + 36].copy_from_slice(&0x380u32.to_le_bytes());
+        pe[0x98 + 112 + 36..0x98 + 112 + 40].copy_from_slice(&0x1000u32.to_le_bytes());
+
+        let meta = inspect_pe_bytes(&pe);
+        assert!(!meta.has_authenticode);
+    }
+}

@@ -423,6 +423,7 @@ impl Orchestrator {
                 .map_err(OrchestratorError::Output)?;
         }
         report.attach_quarantined_artifacts(quarantined_artifacts.clone());
+        report.console_preview = console_lines.iter().take(32).cloned().collect();
 
         let capture_path = run_dir.join("capture.json");
         let serialized_capture = serialize_vespdex_capture(&capture)?;

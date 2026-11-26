@@ -1,0 +1,665 @@
+#![forbid(unsafe_code)]
+
+use crate::{
+    AnalysisReport, Severity, format_pe_timestamp, render_attack_navigator_layer,
+    render_defanged_iocs, render_iocs_json, render_misp_event, render_sigma_rule, render_yara_rule,
+};
+use kinedex_protocol::{EventKind, TelemetryEvent, TelemetrySource};
+
+fn origin_badge(origin: TelemetrySource) -> &'static str {
+    match origin {
+        TelemetrySource::GuestEtw => "ETW",
+        TelemetrySource::GuestHook => "HOOK",
+        TelemetrySource::GuestAgent => "AGENT",
+        TelemetrySource::HostNetworkSink => "NET",
+        TelemetrySource::Simulator => "SIM",
+    }
+}
+
+/// Render a self-contained AsphDex-themed single-file HTML report (all dynamic text HTML-escaped).
+pub fn render_html_report(report: &AnalysisReport, events: &[TelemetryEvent]) -> String {
+    let mut findings_html = String::new();
+    if report.findings.is_empty() {
+        findings_html.push_str("<p class='muted'>Davranışsal kural tetiklenmedi.</p>");
+    } else {
+        for f in &report.findings {
+            let ev_list: String = f
+                .evidence
+                .iter()
+                .map(|e| format!("<li><code>{}</code></li>", escape_html(e)))
+                .collect();
+            let sev_cls = match f.severity {
+                Severity::Critical | Severity::High => "sev-high",
+                Severity::Medium => "sev-med",
+                _ => "sev-low",
+            };
+            findings_html.push_str(&format!(
+                "<div class='card'><div class='row'><span class='badge {sev_cls}'>{} · {}</span><strong>{}</strong><span class='tag'>{}</span></div><ul>{}</ul></div>",
+                escape_html(f.severity.label()),
+                escape_html(&f.rule_id),
+                escape_html(&f.title),
+                escape_html(&f.mitre_technique),
+                ev_list
+            ));
+        }
+    }
+
+    let mut proc_items = String::new();
+    for ev in events.iter().filter(|e| e.kind == EventKind::ProcessStart) {
+        let indent = if ev.parent_process_guid.is_some() {
+            "└─ "
+        } else {
+            "● "
+        };
+        let guid = ev.process_guid.as_deref().unwrap_or("-");
+        proc_items.push_str(&format!(
+            "<li><code>{indent}{}</code> <span class='muted'>[{}]</span></li>",
+            escape_html(&ev.detail),
+            escape_html(guid)
+        ));
+    }
+    if proc_items.is_empty() {
+        proc_items.push_str("<li class='muted'>Process olayı kaydedilmedi.</li>");
+    }
+
+    let mut ioc_sections = String::new();
+    for (title, items) in [
+        ("Domain / DNS", &report.iocs.domains),
+        ("Ağ Bağlantıları", &report.iocs.network_endpoints),
+        ("HTTP İstekleri", &report.iocs.http_requests),
+        ("TLS JA3 Parmak İzleri", &report.iocs.ja3_hashes),
+        ("Mutex / Named Pipes", &report.iocs.mutexes_and_pipes),
+        ("Bırakılan Dosyalar", &report.iocs.dropped_files),
+        ("Registry Anahtarları", &report.iocs.registry_keys),
+    ] {
+        let joined = items.join("\n");
+        let list_html = if items.is_empty() {
+            "<li class='muted'>(yok)</li>".to_string()
+        } else {
+            items
+                .iter()
+                .map(|x| format!("<li><code>{}</code></li>", escape_html(x)))
+                .collect()
+        };
+        ioc_sections.push_str(&format!(
+            "<div class='card'><div class='row'><strong>{} ({})</strong><button class='btn' onclick='copyText(this)' data-copy='{}'>Kopyala</button></div><ul>{}</ul></div>",
+            escape_html(title),
+            items.len(),
+            escape_html(&joined),
+            list_html
+        ));
+    }
+
+    let mut rows_html = String::new();
+    for ev in events {
+        let kind_str = ev.kind.as_str();
+        let src_str = origin_badge(ev.origin);
+        rows_html.push_str(&format!(
+            "<tr data-kind='{}'><td><code>{}</code></td><td><span class='badge sev-low'>{}</span></td><td><span class='tag'>{}</span></td><td><code>{}</code></td></tr>\n",
+            escape_html(kind_str),
+            escape_html(&ev.timestamp),
+            escape_html(src_str),
+            escape_html(kind_str),
+            escape_html(&ev.detail)
+        ));
+    }
+
+    let pe_summary = match &report.static_pe {
+        Some(pe) if pe.is_pe => {
+            let total_fns: usize = pe.imports.iter().map(|d| d.functions.len()).sum();
+            let mut base = format!(
+                "PE {} | {} | Entropy: {:.2} | Sections: {} | IAT: {} DLL ({} fn)",
+                escape_html(&pe.arch),
+                escape_html(&pe.subsystem),
+                pe.file_entropy,
+                pe.sections.len(),
+                pe.imports.len(),
+                total_fns
+            );
+            if let Some(ts) = pe.compile_timestamp {
+                base.push_str(&format!(
+                    "<br><strong>Derleme Zamanı:</strong> <code>{}</code>",
+                    escape_html(&format_pe_timestamp(ts))
+                ));
+            }
+            if let Some(pdb) = &pe.pdb_path {
+                base.push_str(&format!(
+                    "<br><strong>PDB Yolu:</strong> <code>{}</code>",
+                    escape_html(pdb)
+                ));
+            }
+            if let Some(imph) = &pe.import_hash {
+                base.push_str(&format!(
+                    "<br><strong>Import Hash:</strong> <code>{}</code>",
+                    escape_html(imph)
+                ));
+            }
+            if let Some(rh) = &pe.rich_hash {
+                base.push_str(&format!(
+                    "<br><strong>Rich Hash:</strong> <code>{}</code> ({} girdi)",
+                    escape_html(rh),
+                    pe.rich_entries.len()
+                ));
+            }
+            base.push_str(&format!(
+                "<br><strong>Authenticode:</strong> {} · <strong>Exports:</strong> {}",
+                if pe.has_authenticode {
+                    "İmzalı"
+                } else {
+                    "İmzasız"
+                },
+                pe.exports.len()
+            ));
+            if pe.overlay_bytes > 0 {
+                base.push_str(&format!(
+                    " · <strong>Overlay:</strong> {} B (entropy={:.2})",
+                    pe.overlay_bytes, pe.overlay_entropy
+                ));
+            }
+            if pe.has_tls_callbacks {
+                base.push_str(" · <strong>TLS Dir:</strong> Present");
+            }
+            if pe.is_dotnet {
+                base.push_str(" · <strong>Runtime:</strong> .NET CLR");
+            }
+            if !pe.packer_sections.is_empty()
+                || pe.timestomp_hint.is_some()
+                || (pe.has_tls_callbacks && pe.high_entropy_packed_hint)
+            {
+                let mut anom = Vec::new();
+                if pe.has_tls_callbacks && pe.high_entropy_packed_hint {
+                    anom.push("TLS Callbacks (packed PE)".to_string());
+                }
+                if !pe.packer_sections.is_empty() {
+                    anom.push(format!("Packer: {}", pe.packer_sections.join(", ")));
+                }
+                if let Some(ts_hint) = &pe.timestomp_hint {
+                    anom.push(ts_hint.clone());
+                }
+                base.push_str(&format!(
+                    "<br><strong>PE Anomalileri:</strong> <code>{}</code>",
+                    escape_html(&anom.join(" | "))
+                ));
+            }
+            if let Some(vi) = &pe.version_info
+                && !vi.is_empty()
+            {
+                let mut parts = Vec::new();
+                if let Some(v) = &vi.original_filename {
+                    parts.push(format!("Original={v}"));
+                }
+                if let Some(v) = &vi.company_name {
+                    parts.push(format!("Company={v}"));
+                }
+                if let Some(v) = &vi.product_name {
+                    parts.push(format!("Product={v}"));
+                }
+                if let Some(v) = &vi.file_version {
+                    parts.push(format!("Version={v}"));
+                }
+                if let Some(v) = &vi.file_description {
+                    parts.push(format!("Desc={v}"));
+                }
+                base.push_str(&format!(
+                    "<br><strong>PE Sürüm Bilgisi:</strong> <code>{}</code>",
+                    escape_html(&parts.join(" · "))
+                ));
+            }
+            base
+        }
+        Some(pe) => format!("Non-PE | Entropy: {:.2}", pe.file_entropy),
+        None => "N/A".to_string(),
+    };
+
+    let mut iat_section = String::new();
+    if !report.decoded_commands.is_empty() {
+        let mut items = String::new();
+        for dc in &report.decoded_commands {
+            items.push_str(&format!(
+                "<li><strong>{}</strong>: <code>{}</code> &rarr; <code>{}</code></li>",
+                escape_html(&dc.source),
+                escape_html(&dc.encoded_preview),
+                escape_html(&dc.decoded_text)
+            ));
+        }
+        iat_section.push_str(&format!(
+            "<h2>Çözülen Komutlar (Base64 / PowerShell) ({})</h2><div class='card'><ul>{items}</ul></div>",
+            report.decoded_commands.len()
+        ));
+    }
+    if !report.quarantined_artifacts.is_empty() {
+        let mut rows = String::new();
+        for qa in &report.quarantined_artifacts {
+            rows.push_str(&format!(
+                "<tr><td><strong>{}</strong></td><td>{} B</td><td><code>{}</code></td><td><code>{}</code></td><td><code>{}</code></td></tr>",
+                escape_html(&qa.file_name),
+                qa.size_bytes,
+                escape_html(&qa.guest_path),
+                escape_html(&qa.sha256),
+                escape_html(&qa.quarantine_rel_path),
+            ));
+        }
+        iat_section.push_str(&format!(
+            "<h2>Karantinaya Alınan Bırakılan Dosyalar ({})</h2><div class='card'><table><thead><tr><th>Dosya</th><th>Boyut</th><th>Guest Yolu</th><th>SHA-256</th><th>Karantina</th></tr></thead><tbody>{rows}</tbody></table></div>",
+            report.quarantined_artifacts.len()
+        ));
+    }
+    if let Some(pe) = &report.static_pe {
+        if !pe.imports.is_empty() {
+            let mut items = String::new();
+            for imp in &pe.imports {
+                let preview = if imp.functions.len() > 16 {
+                    format!(
+                        "{}, ... (+{})",
+                        imp.functions[..16].join(", "),
+                        imp.functions.len() - 16
+                    )
+                } else {
+                    imp.functions.join(", ")
+                };
+                items.push_str(&format!(
+                    "<li><strong>{}</strong> ({}) — <code>{}</code></li>",
+                    escape_html(&imp.dll),
+                    imp.functions.len(),
+                    escape_html(&preview)
+                ));
+            }
+            iat_section.push_str(&format!(
+                "<h2>PE İçe Aktarma Tablosu (IAT)</h2><div class='card'><ul>{items}</ul></div>"
+            ));
+        }
+        if !pe.exports.is_empty() {
+            let preview: Vec<String> = pe
+                .exports
+                .iter()
+                .take(40)
+                .map(|e| format!("<code>{}</code>", escape_html(e)))
+                .collect();
+            let dll_hdr = pe
+                .export_dll_name
+                .as_deref()
+                .map(escape_html)
+                .unwrap_or_else(|| "module".to_string());
+            let extra = if pe.exports.len() > 40 {
+                format!(" <span class='muted'>(+{})</span>", pe.exports.len() - 40)
+            } else {
+                String::new()
+            };
+            iat_section.push_str(&format!(
+                "<h2>PE Dışa Aktarma Tablosu (EAT)</h2><div class='card'><strong>{}</strong> ({}): {}{}</div>",
+                dll_hdr,
+                pe.exports.len(),
+                preview.join(", "),
+                extra
+            ));
+        }
+    }
+
+    let console_section = if report.console_preview.is_empty() {
+        String::new()
+    } else {
+        let items: String = report
+            .console_preview
+            .iter()
+            .map(|line| format!("<li><code>{}</code></li>", escape_html(line)))
+            .collect();
+        format!(
+            "<h2>Örnek Konsol Çıktısı (Stdout / Stderr) ({})</h2><div class='card'><ul>{items}</ul></div>",
+            report.console_preview.len()
+        )
+    };
+
+    let suite_section = match &report.suite_correlation {
+        Some(corr) => {
+            let asph_str = corr
+                .asphdex_score
+                .map_or_else(|| "N/A".to_string(), |s| format!("{s}/100"));
+            let asph_verdict = corr.asphdex_verdict.as_deref().unwrap_or("N/A");
+            let yara_str = if corr.asphdex_yara_hits.is_empty() {
+                "0".to_string()
+            } else {
+                corr.asphdex_yara_hits.join(", ")
+            };
+            format!(
+                "<div class='card'><div class='row'><span class='badge sev-med'>DEX SUITE KORELASYONU</span><strong>Birleşik Skor: {}/100 ({})</strong><span class='tag'>SHA-256 Eşleşme: {}</span></div><ul><li>AsphDex Statik: <code>{}</code> ({}) · YARA: <code>{}</code></li><li>Banshee Ağ IOC: <code>{}</code> gözlem · KineDex Dinamik: <code>{}/100</code></li></ul></div>",
+                corr.combined_score,
+                escape_html(&corr.combined_verdict),
+                if corr.sha256_verified {
+                    "Evet"
+                } else {
+                    "Hayır"
+                },
+                escape_html(&asph_str),
+                escape_html(asph_verdict),
+                escape_html(&yara_str),
+                corr.banshee_ioc_count,
+                report.risk_score,
+            )
+        }
+        None => String::new(),
+    };
+
+    let screenshots_section = if report.screenshots.is_empty() {
+        String::new()
+    } else {
+        let thumbs: String = report
+            .screenshots
+            .iter()
+            .map(|rel| {
+                let esc = escape_html(rel);
+                format!(
+                    "<a href='{esc}' target='_blank'><img src='{esc}' alt='VM Screenshot' style='max-width:340px;border:1px solid var(--line);border-radius:3px'></a>"
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        format!(
+            "<h2>VM Ekran Görüntüleri ({})</h2><div class='card'><div class='row'>{thumbs}</div></div>",
+            report.screenshots.len()
+        )
+    };
+
+    // SVG semicircle arc length = PI * 80 = 251.3
+    let dash = ((report.risk_score.min(100) as f64) / 100.0) * 251.3;
+    let defanged_json = embed_script_json(&render_defanged_iocs(report));
+    let yara_json = embed_script_json(&render_yara_rule(report));
+    let sigma_json = embed_script_json(&render_sigma_rule(report));
+    let nav_json = embed_script_json(&render_attack_navigator_layer(report));
+    let misp_json = embed_script_json(&render_misp_event(report));
+    let iocs_json = embed_script_json(&render_iocs_json(report));
+    let tags_html = if report.tags.is_empty() {
+        String::new()
+    } else {
+        let pills: String = report
+            .tags
+            .iter()
+            .map(|tg| format!("<span class='tag'>{}</span>", escape_html(tg)))
+            .collect::<Vec<_>>()
+            .join(" ");
+        format!("<div class='row' style='margin-top:8px'><strong>Etiketler:</strong> {pills}</div>")
+    };
+    let kill_chain_html = if report.kill_chain.is_empty() {
+        String::new()
+    } else {
+        let stages: String = report
+            .kill_chain
+            .iter()
+            .map(|st| {
+                let cls = match st.max_severity {
+                    Severity::Critical | Severity::High => "sev-high",
+                    Severity::Medium => "sev-med",
+                    _ => "sev-low",
+                };
+                format!(
+                    "<span class='badge {cls}'>{} ({})</span>",
+                    escape_html(&st.tactic),
+                    st.finding_count
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" &rarr; ");
+        format!(
+            "<div class='row' style='margin-top:8px'><strong>Kill-Chain:</strong> {stages}</div>"
+        )
+    };
+    let score_breakdown_section = if report.score_breakdown.is_empty() {
+        String::new()
+    } else {
+        let rows: String = report
+            .score_breakdown
+            .iter()
+            .map(|c| {
+                let cls = match c.severity {
+                    Severity::Critical | Severity::High => "sev-high",
+                    Severity::Medium => "sev-med",
+                    _ => "sev-low",
+                };
+                format!(
+                    "<tr><td><code>{}</code></td><td>{}</td><td><span class='badge {cls}'>{}</span></td><td><strong>+{}</strong></td><td>{}</td></tr>",
+                    escape_html(&c.rule_id),
+                    escape_html(&c.category),
+                    escape_html(c.severity.label()),
+                    c.weight,
+                    escape_html(&c.mitre_technique),
+                )
+            })
+            .collect();
+        format!(
+            "<h2>Risk Skoru Dağılımı ({})</h2><div class='card'><table><thead><tr><th>Kural</th><th>Kategori</th><th>Şiddet</th><th>Ağırlık</th><th>MITRE ATT&amp;CK</th></tr></thead><tbody>{rows}</tbody></table></div>",
+            report.score_breakdown.len()
+        )
+    };
+
+    format!(
+        r##"<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<title>KineDex Raporu — {case_id}</title>
+<style>
+  :root {{ --bg:#050806; --surface:#09100c; --line:#1b3324; --green:#28ff73; --text:#e5f4e9; --muted:#82998a; --red:#ff4867; --warn:#d9ff55; --info:#69b7ff; }}
+  body {{ font-family: system-ui, 'Segoe UI', sans-serif; background:var(--bg); color:var(--text); margin:24px auto; max-width:1160px; padding:0 16px; }}
+  h1, h2 {{ color:var(--green); font-weight:700; letter-spacing:0.02em; }}
+  .grid {{ display:grid; grid-template-columns:260px 1fr; gap:14px; margin-bottom:16px; }}
+  .card {{ background:var(--surface); border:1px solid var(--line); border-radius:3px; padding:14px 16px; margin-bottom:12px; }}
+  .row {{ display:flex; align-items:center; gap:10px; flex-wrap:wrap; }}
+  .badge {{ font-family:monospace; font-size:11px; padding:2px 8px; border-radius:2px; border:1px solid currentColor; }}
+  .sev-high {{ color:var(--red); }} .sev-med {{ color:var(--warn); }} .sev-low {{ color:var(--info); }}
+  .tag {{ background:#0d1611; border:1px solid var(--line); color:var(--info); padding:2px 8px; border-radius:2px; font-family:monospace; font-size:11px; }}
+  .muted {{ color:var(--muted); }}
+  .btn {{ margin-left:auto; background:#0d1611; color:var(--green); border:1px solid #2e6b40; padding:4px 10px; border-radius:2px; cursor:pointer; font-family:monospace; font-size:11px; }}
+  .filter-row .btn {{ margin-left:0; }}
+  .btn.active, .btn:hover {{ background:#1b3324; }}
+  .search-input {{ background:#0d1611; color:var(--text); border:1px solid var(--line); padding:4px 10px; border-radius:2px; font-family:monospace; font-size:11.5px; min-width:210px; }}
+  table {{ width:100%; border-collapse:collapse; margin-top:8px; }}
+  th, td {{ border-bottom:1px solid var(--line); padding:8px; text-align:left; font-size:12.5px; }}
+  code {{ font-family:Consolas, monospace; color:#9effbb; word-break:break-all; }}
+  ul {{ margin:8px 0 0 18px; padding:0; }}
+  @media print {{
+    body {{ background:#ffffff; color:#111111; max-width:none; margin:0; }}
+    .card {{ background:#ffffff; border-color:#cccccc; break-inside:avoid; }}
+    h1, h2 {{ color:#0a6b32; }}
+    code {{ color:#111111; }}
+    .btn, .search-input {{ display:none; }}
+  }}
+</style>
+</head>
+<body>
+  <h1>Kine<span style="color:#e5f4e9">Dex</span> Dinamik Analiz Raporu</h1>
+  <div class="grid">
+    <div class="card" style="text-align:center">
+      <svg viewBox="0 0 200 120" width="210">
+        <defs><linearGradient id="g" x1="0%" x2="100%"><stop offset="0%" stop-color="#24ff72"/><stop offset="55%" stop-color="#d7ff42"/><stop offset="100%" stop-color="#ff3d5e"/></linearGradient></defs>
+        <path d="M20 100 A80 80 0 0 1 180 100" fill="none" stroke="#17231c" stroke-width="12" stroke-linecap="round"/>
+        <path d="M20 100 A80 80 0 0 1 180 100" fill="none" stroke="url(#g)" stroke-width="12" stroke-linecap="round" stroke-dasharray="{dash:.1} 251.3"/>
+        <text x="100" y="84" text-anchor="middle" fill="#e5f4e9" font-family="monospace" font-size="28" font-weight="bold">{score}</text>
+        <text x="100" y="106" text-anchor="middle" fill="#82998a" font-size="11">/ 100</text>
+      </svg>
+      <div><strong>{verdict}</strong></div>
+    </div>
+    <div class="card">
+      <div><strong>Case ID:</strong> <code>{case_id}</code></div>
+      <div><strong>SHA-256:</strong> <code>{sha256}</code> ({size} bayt)</div>
+      <div><strong>Statik PE:</strong> {pe_summary}</div>
+      <div><strong>Toplam Olay:</strong> {total_events} · <strong>Bulgu:</strong> {finding_count}</div>
+      {tags_html}
+      {kill_chain_html}
+      <div class="row" style="margin-top:10px">
+        <button class="btn" style="margin-left:0" onclick="downloadArtifact('kdx-defanged','iocs-defanged.txt')">Defanged IOC İndir</button>
+        <button class="btn" style="margin-left:0" onclick="downloadArtifact('kdx-yara','rule.yar')">YARA İndir</button>
+        <button class="btn" style="margin-left:0" onclick="downloadArtifact('kdx-sigma','sigma-rule.yml')">Sigma İndir</button>
+        <button class="btn" style="margin-left:0" onclick="downloadArtifact('kdx-nav','attack-layer.json')">ATT&amp;CK Navigator</button>
+        <button class="btn" style="margin-left:0" onclick="downloadArtifact('kdx-misp','misp-event.json')">MISP JSON</button>
+        <button class="btn" style="margin-left:0" onclick="downloadArtifact('kdx-iocs-json','iocs.json')">IOC JSON</button>
+      </div>
+    </div>
+  </div>
+  {suite_section}
+  {score_breakdown_section}
+  {console_section}
+  <h2>Bulgular ve MITRE ATT&amp;CK ({finding_count})</h2>
+  {findings_html}
+  {screenshots_section}
+  {iat_section}
+  <h2>Process Ağacı</h2>
+  <div class="card"><ul>{proc_items}</ul></div>
+  <h2>IOC Özeti</h2>
+  {ioc_sections}
+  <h2>Telemetri Zaman Çizelgesi ({total_events})</h2>
+  <div class="row filter-row" style="margin-bottom:8px">
+    <button class="btn active" onclick="filterKind('all', this)">Tümü</button>
+    <button class="btn" onclick="filterKind('process-start', this)">process-start</button>
+    <button class="btn" onclick="filterKind('file-write', this)">file-write</button>
+    <button class="btn" onclick="filterKind('registry-write', this)">registry-write</button>
+    <button class="btn" onclick="filterKind('network-connection', this)">network-connection</button>
+    <button class="btn" onclick="filterKind('dns-query', this)">dns-query</button>
+    <input id="kdx-search" class="search-input" type="search" placeholder="Olaylarda ara..." oninput="applyTimelineFilter()">
+  </div>
+  <table>
+    <thead><tr><th>Zaman</th><th>Kaynak</th><th>Tür</th><th>Detay</th></tr></thead>
+    <tbody id="kdx-timeline-body">
+      {rows_html}
+    </tbody>
+  </table>
+<script type="application/json" id="kdx-defanged">{defanged_json}</script>
+<script type="application/json" id="kdx-yara">{yara_json}</script>
+<script type="application/json" id="kdx-sigma">{sigma_json}</script>
+<script type="application/json" id="kdx-nav">{nav_json}</script>
+<script type="application/json" id="kdx-misp">{misp_json}</script>
+<script type="application/json" id="kdx-iocs-json">{iocs_json}</script>
+<script>
+let activeKind = 'all';
+function applyTimelineFilter() {{
+  const input = document.getElementById('kdx-search');
+  const q = input ? input.value.trim().toLowerCase() : '';
+  document.querySelectorAll('#kdx-timeline-body tr').forEach(r => {{
+    const kindOk = activeKind === 'all' || r.dataset.kind === activeKind;
+    const textOk = !q || (r.textContent || '').toLowerCase().includes(q);
+    r.style.display = (kindOk && textOk) ? '' : 'none';
+  }});
+}}
+function filterKind(kind, btn) {{
+  activeKind = kind;
+  btn.parentElement.querySelectorAll('.btn').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
+  applyTimelineFilter();
+}}
+function copyText(btn) {{
+  if (navigator.clipboard) navigator.clipboard.writeText(btn.dataset.copy || '');
+  btn.textContent = 'Kopyalandı';
+  setTimeout(() => btn.textContent = 'Kopyala', 1500);
+}}
+function downloadArtifact(elId, filename) {{
+  const el = document.getElementById(elId);
+  if (!el) return;
+  const text = JSON.parse(el.textContent);
+  const blob = new Blob([text], {{ type: 'text/plain;charset=utf-8' }});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}}
+</script>
+</body>
+</html>
+"##,
+        case_id = escape_html(&report.case_id),
+        sha256 = escape_html(&report.sample_sha256),
+        size = report.sample_size_bytes,
+        pe_summary = pe_summary,
+        dash = dash,
+        score = report.risk_score,
+        verdict = escape_html(&report.verdict),
+        finding_count = report.findings.len(),
+        suite_section = suite_section,
+        score_breakdown_section = score_breakdown_section,
+        console_section = console_section,
+        findings_html = findings_html,
+        screenshots_section = screenshots_section,
+        iat_section = iat_section,
+        proc_items = proc_items,
+        ioc_sections = ioc_sections,
+        total_events = events.len(),
+        rows_html = rows_html,
+        tags_html = tags_html,
+        kill_chain_html = kill_chain_html,
+        defanged_json = defanged_json,
+        yara_json = yara_json,
+        sigma_json = sigma_json,
+        nav_json = nav_json,
+        misp_json = misp_json,
+        iocs_json = iocs_json,
+    )
+}
+
+fn embed_script_json(raw: &str) -> String {
+    serde_json::to_string(raw)
+        .unwrap_or_else(|_| "\"\"".to_string())
+        .replace("</", "<\\/")
+}
+
+fn escape_html(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{BehavioralFinding, ExtractedIocs};
+
+    #[test]
+    fn html_report_uses_scoped_timeline_selector_origins_and_console_section() {
+        let rep = AnalysisReport {
+            case_id: "case-html-v12".to_string(),
+            sample_sha256: "a".repeat(64),
+            sample_size_bytes: 128,
+            risk_score: 40,
+            verdict: "Orta".to_string(),
+            static_pe: None,
+            findings: vec![BehavioralFinding {
+                rule_id: "KDX-DYN-001".to_string(),
+                title: "PowerShell".to_string(),
+                mitre_technique: "T1059.001".to_string(),
+                severity: Severity::High,
+                evidence: vec!["powershell -enc AAAA".to_string()],
+            }],
+            iocs: ExtractedIocs::default(),
+            total_events: 1,
+            suite_correlation: None,
+            screenshots: Vec::new(),
+            decoded_commands: Vec::new(),
+            quarantined_artifacts: Vec::new(),
+            tags: Vec::new(),
+            kill_chain: Vec::new(),
+            score_breakdown: Vec::new(),
+            console_preview: vec!["[stdout] beacon ok".to_string()],
+        };
+        let events = vec![TelemetryEvent::new_now(
+            EventKind::ProcessStart,
+            "powershell -enc AAAA",
+            TelemetrySource::GuestEtw,
+        )];
+        let html = render_html_report(&rep, &events);
+        assert!(html.contains("<tbody id=\"kdx-timeline-body\">"));
+        assert!(html.contains("#kdx-timeline-body tr"));
+        assert!(html.contains("id=\"kdx-search\""));
+        assert!(html.contains(">ETW<"));
+        assert!(html.contains("Örnek Konsol Çıktısı (Stdout / Stderr)"));
+        assert!(html.contains("[stdout] beacon ok"));
+    }
+}

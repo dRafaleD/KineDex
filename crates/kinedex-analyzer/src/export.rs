@@ -253,6 +253,16 @@ pub fn render_markdown_summary(report: &AnalysisReport) -> String {
             }
         }
     }
+    if !report.console_preview.is_empty() {
+        let _ = writeln!(
+            out,
+            "\n## Örnek Konsol Çıktısı ({})\n",
+            report.console_preview.len()
+        );
+        for line in &report.console_preview {
+            let _ = writeln!(out, "- `{}`", defang_urls_in_text(line));
+        }
+    }
     out
 }
 
@@ -1060,6 +1070,7 @@ mod tests {
                 weight: 30,
                 mitre_technique: "T1059.001 (PowerShell)".to_string(),
             }],
+            console_preview: Vec::new(),
         }
     }
 

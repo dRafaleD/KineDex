@@ -1104,6 +1104,7 @@ mod tests {
             tags: Vec::new(),
             kill_chain: Vec::new(),
             score_breakdown: Vec::new(),
+            console_preview: Vec::new(),
         };
         let dropper = AnalysisReport {
             case_id: "kinedex-dropper".to_string(),
@@ -1128,6 +1129,7 @@ mod tests {
             tags: vec!["dropper".to_string()],
             kill_chain: Vec::new(),
             score_breakdown: Vec::new(),
+            console_preview: Vec::new(),
         };
         std::fs::write(
             run_a.join("kinedex-report.json"),
@@ -1181,6 +1183,7 @@ mod tests {
             tags: vec!["c2-network".to_string()],
             kill_chain: Vec::new(),
             score_breakdown: Vec::new(),
+            console_preview: Vec::new(),
         };
         let written = export_all_soc_artifacts(&rep, &dir).expect("export all");
         assert_eq!(written.len(), 8);

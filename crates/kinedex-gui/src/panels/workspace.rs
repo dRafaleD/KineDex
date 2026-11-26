@@ -858,6 +858,15 @@ pub fn render_settings(app: &mut KineDexApp, ui: &mut egui::Ui) {
             {
                 app.show_rule_builder = !app.show_rule_builder;
             }
+            if ui
+                .add_enabled(
+                    app.outcome.is_some(),
+                    egui::Button::new(t(lang, "Aktif Olaylarda Test Et", "Re-Evaluate Active Run")),
+                )
+                .clicked()
+            {
+                app.reevaluate_loaded_rules();
+            }
         });
         if app.show_rule_builder {
             ui.add_space(6.0);

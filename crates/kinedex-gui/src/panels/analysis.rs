@@ -429,6 +429,16 @@ pub fn render_iocs(app: &mut KineDexApp, ui: &mut egui::Ui) {
                     }
                 }
             }
+            if ui
+                .button(t(
+                    lang,
+                    "Tüm SOC Paketini Kaydet (8 Dosya)",
+                    "Export All SOC Formats (8 Files)",
+                ))
+                .clicked()
+            {
+                app.export_all_soc_artifacts();
+            }
         });
     });
     ui.add_space(6.0);
@@ -442,6 +452,18 @@ pub fn render_iocs(app: &mut KineDexApp, ui: &mut egui::Ui) {
         (
             t(lang, "Ağ Bağlantıları", "Network Connections"),
             &iocs.network_endpoints,
+        ),
+        (
+            t(lang, "HTTP İstekleri", "HTTP Requests"),
+            &iocs.http_requests,
+        ),
+        (
+            t(lang, "TLS JA3 Parmak İzleri", "TLS JA3 Fingerprints"),
+            &iocs.ja3_hashes,
+        ),
+        (
+            t(lang, "Mutex & Named Pipes", "Mutexes & Named Pipes"),
+            &iocs.mutexes_and_pipes,
         ),
         (
             t(
@@ -807,6 +829,26 @@ pub fn render_pe_and_strings(app: &mut KineDexApp, ui: &mut egui::Ui) {
             }
             for url in &ind.urls {
                 ui.monospace(format!("URL: {url}"));
+            }
+            if !ind.crypto_constants.is_empty() {
+                ui.add_space(4.0);
+                for c in &ind.crypto_constants {
+                    let col = if c == "SHA-256 Constants" {
+                        pal.muted
+                    } else {
+                        pal.warn
+                    };
+                    ui.colored_label(
+                        col,
+                        format!("• {}: {c}", t(lang, "Kripto Sabiti", "Crypto Constant")),
+                    );
+                }
+            }
+            if !ind.mutex_and_pipe_hints.is_empty() {
+                ui.add_space(4.0);
+                for m in &ind.mutex_and_pipe_hints {
+                    ui.monospace(format!("Mutex/Pipe: {m}"));
+                }
             }
         });
 

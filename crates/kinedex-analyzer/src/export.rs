@@ -968,6 +968,20 @@ pub fn render_iocs_json(report: &AnalysisReport) -> String {
     serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string()) + "\n"
 }
 
+/// Render all 8 SOC/Threat-Intel export formats together for one-click CLI `--format all` and GUI export.
+pub fn render_all_soc_artifacts(report: &AnalysisReport) -> [(&'static str, String); 8] {
+    [
+        ("stix-bundle.json", render_stix_bundle(report)),
+        ("iocs-defanged.txt", render_defanged_iocs(report)),
+        ("summary.md", render_markdown_summary(report)),
+        ("rule.yar", render_yara_rule(report)),
+        ("sigma-rule.yml", render_sigma_rule(report)),
+        ("attack-layer.json", render_attack_navigator_layer(report)),
+        ("misp-event.json", render_misp_event(report)),
+        ("iocs.json", render_iocs_json(report)),
+    ]
+}
+
 fn sanitize_yara_ident(raw: &str) -> String {
     let cleaned: String = raw
         .chars()

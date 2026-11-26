@@ -7,7 +7,7 @@ use eframe::egui;
 use kinedex_analyzer::rules::{RuleDefinition, load_rules};
 use kinedex_analyzer::{
     AnalysisReport, PeMetadata, Severity, StaticIndicators, extract_static_indicators,
-    inspect_pe_bytes,
+    inspect_pe_bytes, reevaluate_report, render_all_soc_artifacts, render_html_report,
 };
 use kinedex_ecosystem::{
     EcosystemTools, VespDexCaptureV1, discover_ecosystem_tools, parse_asphdex_static_summary,
@@ -292,6 +292,64 @@ impl KineDexApp {
                 "MITRE rules reloaded"
             ),
             self.loaded_rules.len()
+        ));
+    }
+
+    pub fn reevaluate_loaded_rules(&mut self) {
+        self.reload_rules();
+        let Some(outcome) = &mut self.outcome else {
+            return;
+        };
+        let updated = reevaluate_report(&outcome.report, &self.events);
+        outcome.report = updated;
+        if let Ok(json) = serde_json::to_string_pretty(&outcome.report) {
+            let _ = std::fs::write(&outcome.report_json_path, format!("{json}\n"));
+        }
+        let html = render_html_report(&outcome.report, &self.events);
+        let _ = std::fs::write(&outcome.html_report_path, html);
+        let findings_cnt = outcome.report.findings.len();
+        let score = outcome.report.risk_score;
+        self.history = scan_run_history(&self.output_dir);
+        self.status_toast = Some(format!(
+            "{}: {} {} ({}/100)",
+            t(
+                self.lang,
+                "Aktif olaylarda kurallar yeniden değerlendirildi",
+                "Re-evaluated rules on active events"
+            ),
+            findings_cnt,
+            t(self.lang, "bulgu", "findings"),
+            score
+        ));
+    }
+
+    pub fn export_all_soc_artifacts(&mut self) {
+        let Some(outcome) = &self.outcome else {
+            return;
+        };
+        let run_dir = outcome.html_report_path.parent().map_or_else(
+            || self.output_dir.join(&outcome.case_id),
+            std::path::Path::to_path_buf,
+        );
+        let artifacts = render_all_soc_artifacts(&outcome.report);
+        if let Err(err) = std::fs::create_dir_all(&run_dir) {
+            self.last_error = Some(err.to_string());
+            return;
+        }
+        for (name, body) in artifacts {
+            if let Err(err) = std::fs::write(run_dir.join(name), body) {
+                self.last_error = Some(err.to_string());
+                return;
+            }
+        }
+        self.status_toast = Some(format!(
+            "{}: {}",
+            t(
+                self.lang,
+                "Tüm SOC paketi (8 dosya) kaydedildi",
+                "Saved full SOC bundle (8 files)"
+            ),
+            run_dir.display()
         ));
     }
 

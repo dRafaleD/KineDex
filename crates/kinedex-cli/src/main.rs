@@ -1,9 +1,9 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use kinedex_analyzer::{
-    AnalysisReport, Severity, render_attack_navigator_layer, render_defanged_iocs,
-    render_iocs_json, render_markdown_summary, render_misp_event, render_sigma_rule,
-    render_stix_bundle, render_yara_rule,
+    AnalysisReport, Severity, render_all_soc_artifacts, render_attack_navigator_layer,
+    render_defanged_iocs, render_iocs_json, render_markdown_summary, render_misp_event,
+    render_sigma_rule, render_stix_bundle, render_yara_rule,
     rules::{RuleDefinition, load_rules},
 };
 use kinedex_ecosystem::{VespDexCaptureV1, discover_ecosystem_tools, validate_vespdex_capture};
@@ -217,6 +217,21 @@ enum ExportFormat {
     Navigator,
     Misp,
     Iocs,
+    All,
+}
+
+fn export_all_soc_artifacts(report: &AnalysisReport, dest_dir: &Path) -> Result<Vec<PathBuf>> {
+    std::fs::create_dir_all(dest_dir)
+        .with_context(|| format!("failed to create export directory {}", dest_dir.display()))?;
+    let artifacts = render_all_soc_artifacts(report);
+    let mut written = Vec::with_capacity(artifacts.len());
+    for (name, body) in artifacts {
+        let path = dest_dir.join(name);
+        std::fs::write(&path, body)
+            .with_context(|| format!("failed to write {}", path.display()))?;
+        written.push(path);
+    }
+    Ok(written)
 }
 
 #[tokio::main]
@@ -461,22 +476,33 @@ async fn main() -> Result<()> {
             out,
         } => {
             let (report, target_dir) = load_report_and_dir(&run_dir)?;
-            let (default_name, rendered) = match format {
-                ExportFormat::Stix => ("stix-bundle.json", render_stix_bundle(&report)),
-                ExportFormat::Defanged => ("iocs-defanged.txt", render_defanged_iocs(&report)),
-                ExportFormat::Markdown => ("summary.md", render_markdown_summary(&report)),
-                ExportFormat::Yara => ("rule.yar", render_yara_rule(&report)),
-                ExportFormat::Sigma => ("sigma-rule.yml", render_sigma_rule(&report)),
-                ExportFormat::Navigator => {
-                    ("attack-layer.json", render_attack_navigator_layer(&report))
-                }
-                ExportFormat::Misp => ("misp-event.json", render_misp_event(&report)),
-                ExportFormat::Iocs => ("iocs.json", render_iocs_json(&report)),
-            };
-            let out_path = out.unwrap_or_else(|| target_dir.join(default_name));
-            std::fs::write(&out_path, rendered)
-                .with_context(|| format!("failed to write {}", out_path.display()))?;
-            println!("EXPORTED: {}", out_path.display());
+            if matches!(format, ExportFormat::All) {
+                let dest_dir = out.unwrap_or(target_dir);
+                let written = export_all_soc_artifacts(&report, &dest_dir)?;
+                println!(
+                    "EXPORTED ALL ({} files): {}",
+                    written.len(),
+                    dest_dir.display()
+                );
+            } else {
+                let (default_name, rendered) = match format {
+                    ExportFormat::Stix => ("stix-bundle.json", render_stix_bundle(&report)),
+                    ExportFormat::Defanged => ("iocs-defanged.txt", render_defanged_iocs(&report)),
+                    ExportFormat::Markdown => ("summary.md", render_markdown_summary(&report)),
+                    ExportFormat::Yara => ("rule.yar", render_yara_rule(&report)),
+                    ExportFormat::Sigma => ("sigma-rule.yml", render_sigma_rule(&report)),
+                    ExportFormat::Navigator => {
+                        ("attack-layer.json", render_attack_navigator_layer(&report))
+                    }
+                    ExportFormat::Misp => ("misp-event.json", render_misp_event(&report)),
+                    ExportFormat::Iocs => ("iocs.json", render_iocs_json(&report)),
+                    ExportFormat::All => unreachable!(),
+                };
+                let out_path = out.unwrap_or_else(|| target_dir.join(default_name));
+                std::fs::write(&out_path, rendered)
+                    .with_context(|| format!("failed to write {}", out_path.display()))?;
+                println!("EXPORTED: {}", out_path.display());
+            }
         }
         Commands::Diff { run_a, run_b } => {
             let (rep_a, _) = load_report_and_dir(&run_a)?;
@@ -1125,7 +1151,40 @@ mod tests {
         )
         .expect("search");
         let _ = std::fs::remove_dir_all(&root);
-        assert_eq!(found.len(), 1);
+        assert!(found.len() == 1);
         assert_eq!(found[0].case_id, "kinedex-dropper");
+    }
+
+    #[test]
+    fn exports_all_eight_soc_artifacts_with_format_all() {
+        let dir =
+            std::env::temp_dir().join(format!("kinedex-cli-export-all-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let rep = AnalysisReport {
+            case_id: "kinedex-export-all".to_string(),
+            sample_sha256: "e".repeat(64),
+            sample_size_bytes: 512,
+            risk_score: 60,
+            verdict: "Medium".to_string(),
+            static_pe: None,
+            findings: Vec::new(),
+            iocs: ExtractedIocs {
+                domains: vec!["c2.example.invalid".to_string()],
+                ja3_hashes: vec!["0123456789abcdef0123456789abcdef".to_string()],
+                ..Default::default()
+            },
+            total_events: 1,
+            suite_correlation: None,
+            screenshots: Vec::new(),
+            decoded_commands: Vec::new(),
+            quarantined_artifacts: Vec::new(),
+            tags: vec!["c2-network".to_string()],
+            kill_chain: Vec::new(),
+            score_breakdown: Vec::new(),
+        };
+        let written = export_all_soc_artifacts(&rep, &dir).expect("export all");
+        assert_eq!(written.len(), 8);
+        assert!(written.iter().all(|p| p.is_file()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

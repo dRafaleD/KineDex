@@ -4,9 +4,9 @@ pub mod export;
 pub mod rules;
 
 pub use export::{
-    defang_indicator, render_attack_navigator_layer, render_defanged_iocs, render_iocs_json,
-    render_markdown_summary, render_misp_event, render_sigma_rule, render_stix_bundle,
-    render_yara_rule,
+    defang_indicator, render_all_soc_artifacts, render_attack_navigator_layer,
+    render_defanged_iocs, render_iocs_json, render_markdown_summary, render_misp_event,
+    render_sigma_rule, render_stix_bundle, render_yara_rule,
 };
 
 use kinedex_protocol::{EventKind, TelemetryEvent, encode_hex};

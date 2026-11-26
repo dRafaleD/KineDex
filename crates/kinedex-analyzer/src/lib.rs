@@ -991,16 +991,33 @@ fn evaluate_static_analysis(
             });
         }
 
+        let mut overlay_evidence = Vec::new();
         if pe.overlay_bytes >= 32_768 && pe.overlay_entropy >= 7.2 {
+            overlay_evidence.push(format!(
+                "overlay_bytes={}, overlay_entropy={:.2}",
+                pe.overlay_bytes, pe.overlay_entropy
+            ));
+        }
+        if let Some(kind) = &pe.overlay_payload_type {
+            overlay_evidence.push(format!("overlay_payload={kind} ({} B)", pe.overlay_bytes));
+        }
+        if !overlay_evidence.is_empty() {
             findings.push(BehavioralFinding {
                 rule_id: "KDX-STAT-005".to_string(),
                 title: "Yüksek Entropili PE Overlay / Gömülü Yük".to_string(),
                 mitre_technique: "T1027.009 (Embedded Payloads)".to_string(),
                 severity: Severity::Medium,
-                evidence: vec![format!(
-                    "overlay_bytes={}, overlay_entropy={:.2}",
-                    pe.overlay_bytes, pe.overlay_entropy
-                )],
+                evidence: overlay_evidence,
+            });
+        }
+
+        if let Some(hint) = &pe.masquerade_hint {
+            findings.push(BehavioralFinding {
+                rule_id: "KDX-STAT-012".to_string(),
+                title: "İmzasız PE Kimlik / Sistem Dosyası Taklidi (Masquerading)".to_string(),
+                mitre_technique: "T1036.005 (Match Legitimate Name or Location)".to_string(),
+                severity: Severity::High,
+                evidence: vec![hint.clone()],
             });
         }
 
@@ -1044,6 +1061,12 @@ fn evaluate_static_analysis(
                     sec.name, sec.virtual_size
                 ));
             }
+        }
+        if !pe.truncated_sections.is_empty() {
+            pe_anomalies.push(format!(
+                "truncated sections past EOF: {}",
+                pe.truncated_sections.join(", ")
+            ));
         }
         if let Some(hint) = &pe.timestomp_hint {
             pe_anomalies.push(hint.clone());
@@ -1340,6 +1363,33 @@ fn finalize_analysis_report(
         });
     }
 
+    let mut proxy_or_raw_c2_hits = Vec::new();
+    for ev in events {
+        if ev.kind == EventKind::DnsQuery && ev.detail.to_ascii_lowercase().ends_with(".onion") {
+            let item = format!("Tor Onion DNS: {}", ev.detail);
+            if !proxy_or_raw_c2_hits.contains(&item) {
+                proxy_or_raw_c2_hits.push(item);
+            }
+        } else if ev.kind == EventKind::NetworkConnection {
+            let lower = ev.detail.to_ascii_lowercase();
+            let is_proxy_or_raw = ["socks4:", "socks5:", "smtp:", "ftp:", "irc:", "bin:"]
+                .iter()
+                .any(|p| lower.starts_with(p));
+            if is_proxy_or_raw && !proxy_or_raw_c2_hits.contains(&ev.detail) {
+                proxy_or_raw_c2_hits.push(ev.detail.clone());
+            }
+        }
+    }
+    if !proxy_or_raw_c2_hits.is_empty() {
+        findings.push(BehavioralFinding {
+            rule_id: "KDX-NET-006".to_string(),
+            title: "SOCKS Proxy / Ham C2 / Tor & SMTP Veri Kanalı Tespiti".to_string(),
+            mitre_technique: "T1090 (Proxy)".to_string(),
+            severity: Severity::High,
+            evidence: proxy_or_raw_c2_hits,
+        });
+    }
+
     let (risk_score, verdict, score_breakdown) = score_findings(&findings);
     let kill_chain = build_kill_chain(&findings);
     let capabilities = classify_capabilities(&findings);
@@ -1423,6 +1473,12 @@ fn classify_capabilities(findings: &[BehavioralFinding]) -> Vec<String> {
             "KDX-DYN-039" => {
                 caps.insert("Input / Clipboard Capture".to_string());
             }
+            "KDX-DYN-046" => {
+                caps.insert("Screen / Audio Capture".to_string());
+            }
+            "KDX-STAT-012" => {
+                caps.insert("Binary Masquerading & Impersonation".to_string());
+            }
             _ => {}
         }
         let code = f.mitre_technique.split_whitespace().next().unwrap_or("");
@@ -1436,6 +1492,7 @@ fn classify_capabilities(findings: &[BehavioralFinding]) -> Vec<String> {
             || code.starts_with("T1048")
             || code.starts_with("T1568")
             || code.starts_with("T1572")
+            || code.starts_with("T1090")
         {
             caps.insert("C2 & Network Communication".to_string());
         } else if code.starts_with("T1003") || code.starts_with("T1555") {
@@ -1473,6 +1530,7 @@ pub fn classify_mitre_tactic(technique: &str) -> &'static str {
         || code.starts_with("T1497")
         || code.starts_with("T1055")
         || code.starts_with("T1553")
+        || code.starts_with("T1036")
     {
         "Defense Evasion"
     } else if code.starts_with("T1003") || code.starts_with("T1555") {
@@ -1481,13 +1539,18 @@ pub fn classify_mitre_tactic(technique: &str) -> &'static str {
         "Discovery"
     } else if code.starts_with("T1021") {
         "Lateral Movement"
-    } else if code.starts_with("T1115") || code.starts_with("T1056") {
+    } else if code.starts_with("T1115")
+        || code.starts_with("T1056")
+        || code.starts_with("T1113")
+        || code.starts_with("T1123")
+    {
         "Collection"
     } else if code.starts_with("T1071")
         || code.starts_with("T1105")
         || code.starts_with("T1197")
         || code.starts_with("T1568")
         || code.starts_with("T1572")
+        || code.starts_with("T1090")
     {
         "Command and Control"
     } else if code.starts_with("T1048") {
@@ -1583,6 +1646,13 @@ fn analyze_non_pe_script(
         "activexobject",
         "msxml2.xmlhttp",
         "shell.application",
+        "io.compression",
+        "gzipstream",
+        "deflatestream",
+        "marshal]::copy",
+        "amsiutils",
+        "amsiinitfailed",
+        "-bxor",
     ];
     let mut hits: Vec<String> = SCRIPT_PRIMITIVES
         .iter()
@@ -1793,8 +1863,24 @@ fn derive_behavioral_tags(
             "KDX-DYN-043" => {
                 tags.insert("lolbin".to_string());
             }
-            "KDX-DYN-044" => {
+            "KDX-STAT-012" => {
+                tags.insert("masquerading".to_string());
+            }
+            "KDX-NET-006" => {
+                tags.insert("tunneling".to_string());
+                tags.insert("c2-network".to_string());
+            }
+            "KDX-DYN-044" | "KDX-DYN-048" => {
                 tags.insert("persistence".to_string());
+            }
+            "KDX-DYN-045" => {
+                tags.insert("credential-access".to_string());
+            }
+            "KDX-DYN-046" => {
+                tags.insert("collection".to_string());
+            }
+            "KDX-DYN-047" => {
+                tags.insert("evasion".to_string());
             }
             _ => {}
         }
@@ -1804,9 +1890,13 @@ fn derive_behavioral_tags(
             tags.insert("dropper".to_string());
         } else if code.starts_with("T1071") {
             tags.insert("c2-network".to_string());
-        } else if code.starts_with("T1572") {
+        } else if code.starts_with("T1572") || code.starts_with("T1090") {
             tags.insert("c2-network".to_string());
             tags.insert("tunneling".to_string());
+        } else if code.starts_with("T1036") {
+            tags.insert("masquerading".to_string());
+        } else if code.starts_with("T1113") || code.starts_with("T1123") {
+            tags.insert("collection".to_string());
         } else if code.starts_with("T1048") {
             tags.insert("exfiltration".to_string());
         } else if code.starts_with("T1568") {
@@ -2626,5 +2716,78 @@ mod tests {
         assert!(triage.findings.iter().any(|f| f.rule_id == "KDX-STAT-003"));
         assert!(triage.tags.contains(&"injection-api".to_string()));
         assert!(!triage.kill_chain.is_empty());
+    }
+
+    #[test]
+    fn masquerade_overlay_and_proxy_tunnel_findings_work_without_fp() {
+        let mut pe = vec![0u8; 0x800];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
+        pe[0x86..0x88].copy_from_slice(&1u16.to_le_bytes());
+        pe[0x94..0x96].copy_from_slice(&0xf0u16.to_le_bytes());
+        pe[0x98..0x9a].copy_from_slice(&0x020bu16.to_le_bytes());
+        let sec_off = 0x98 + 0xf0;
+        pe[sec_off..sec_off + 5].copy_from_slice(b".rsrc");
+        pe[sec_off + 8..sec_off + 12].copy_from_slice(&0x300u32.to_le_bytes());
+        pe[sec_off + 12..sec_off + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+        pe[sec_off + 16..sec_off + 20].copy_from_slice(&0x300u32.to_le_bytes());
+        pe[sec_off + 20..sec_off + 24].copy_from_slice(&0x400u32.to_le_bytes());
+        pe[sec_off + 36..sec_off + 40].copy_from_slice(&0x4000_0040u32.to_le_bytes());
+
+        let mut rsrc = Vec::new();
+        for (key, val) in [
+            ("CompanyName", "Microsoft Corporation"),
+            ("OriginalFilename", "lsass.exe"),
+        ] {
+            let val_u16: Vec<u16> = val.encode_utf16().chain(std::iter::once(0)).collect();
+            let key_u16: Vec<u16> = key.encode_utf16().chain(std::iter::once(0)).collect();
+            rsrc.extend_from_slice(&0u16.to_le_bytes());
+            rsrc.extend_from_slice(&(val_u16.len() as u16).to_le_bytes());
+            rsrc.extend_from_slice(&1u16.to_le_bytes());
+            for u in key_u16 {
+                rsrc.extend_from_slice(&u.to_le_bytes());
+            }
+            while rsrc.len() % 4 != 0 {
+                rsrc.push(0);
+            }
+            for u in val_u16 {
+                rsrc.extend_from_slice(&u.to_le_bytes());
+            }
+            while rsrc.len() % 4 != 0 {
+                rsrc.push(0);
+            }
+        }
+        pe[0x400..0x400 + rsrc.len()].copy_from_slice(&rsrc);
+        pe[0x700..0x704].copy_from_slice(b"PK\x03\x04");
+
+        let events = vec![
+            TelemetryEvent::new_now(
+                EventKind::NetworkConnection,
+                "socks5:connect target=c2.onion:9050 (192.168.56.10:50000)",
+                kinedex_protocol::TelemetrySource::HostNetworkSink,
+            ),
+            TelemetryEvent::new_now(
+                EventKind::DnsQuery,
+                "c2hidden.onion",
+                kinedex_protocol::TelemetrySource::HostNetworkSink,
+            ),
+        ];
+        let rep = analyze_telemetry("masq-case", &"f".repeat(64), &pe, &events);
+        assert!(rep.findings.iter().any(|f| f.rule_id == "KDX-STAT-012"));
+        assert!(rep.findings.iter().any(|f| f.rule_id == "KDX-STAT-005"));
+        assert!(rep.findings.iter().any(|f| f.rule_id == "KDX-NET-006"));
+        assert!(rep.tags.contains(&"masquerading".to_string()));
+        assert!(rep.tags.contains(&"tunneling".to_string()));
+        assert!(
+            rep.capabilities
+                .contains(&"Binary Masquerading & Impersonation".to_string())
+        );
+
+        let gzip_script =
+            b"$m = New-Object IO.Compression.GzipStream($s, [IO.Compression.CompressionMode]::Decompress); IEX $decoded\n";
+        let st = triage_sample("deobf.ps1", gzip_script);
+        assert!(st.findings.iter().any(|f| f.rule_id == "KDX-STAT-008"));
     }
 }

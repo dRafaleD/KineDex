@@ -702,5 +702,76 @@
         ]
       }
     ]
+  },
+  {
+    "id": "KDX-DYN-045",
+    "title": "AD Kimlik Avı / DCSync & Kerberoasting Girişimi",
+    "mitreTechnique": "T1003.006 (DCSync)",
+    "severity": "critical",
+    "eventKinds": ["process-start"],
+    "matchGroups": [
+      {
+        "all": [],
+        "any": [
+          "lsadump::dcsync",
+          "kerberoast",
+          "asktgt",
+          "rubeus",
+          "secretsdump",
+          "vssadmin create shadow"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "KDX-DYN-046",
+    "title": "Ekran Görüntüsü / Ses / Kamera Veri Toplama",
+    "mitreTechnique": "T1113 (Screen Capture)",
+    "severity": "medium",
+    "eventKinds": ["process-start"],
+    "matchGroups": [
+      {
+        "all": [],
+        "any": ["copyfromscreen", "bitblt", "avicap32", "get-screenshot"]
+      },
+      {
+        "all": ["ffmpeg", "gdigrab"],
+        "any": []
+      }
+    ]
+  },
+  {
+    "id": "KDX-DYN-047",
+    "title": "Defender İstisna Ekleme / WMI Gölge Kopya Silme",
+    "mitreTechnique": "T1562.001 (Disable or Modify Tools)",
+    "severity": "critical",
+    "eventKinds": ["process-start"],
+    "matchGroups": [
+      {
+        "all": ["add-mppreference"],
+        "any": ["-exclusionpath", "-exclusionprocess", "-exclusionextension"]
+      },
+      {
+        "all": ["win32_shadowcopy", "delete"],
+        "any": []
+      }
+    ]
+  },
+  {
+    "id": "KDX-DYN-048",
+    "title": "COM Hijacking / Yazıcı Monitörü (Print Monitor) Kalıcılığı",
+    "mitreTechnique": "T1546.015 (Component Object Model Hijacking)",
+    "severity": "critical",
+    "eventKinds": ["registry-write"],
+    "matchGroups": [
+      {
+        "all": ["\\classes\\clsid\\"],
+        "any": ["\\inprocserver32\\", "\\localserver32\\"]
+      },
+      {
+        "all": ["\\control\\print\\monitors\\", "\\driver"],
+        "any": []
+      }
+    ]
   }
 ]

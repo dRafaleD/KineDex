@@ -508,6 +508,16 @@ fn normalize_yara_endpoint(raw: &str) -> Option<String> {
         let target = parts.next().unwrap_or("").trim();
         return (!target.is_empty()).then(|| target.to_string());
     }
+    for socks_prefix in ["socks5:connect target=", "socks4:connect target="] {
+        if let Some(rest) = trimmed.strip_prefix(socks_prefix) {
+            let target = rest.split_whitespace().next().unwrap_or("").trim();
+            let host = target.rsplit_once(':').map_or(target, |(h, _)| h);
+            return (!host.is_empty()).then(|| host.to_string());
+        }
+    }
+    if trimmed.starts_with("bin:") {
+        return None;
+    }
     if !trimmed.contains(' ')
         && let Some((host, port)) = trimmed.rsplit_once(':')
         && port.chars().all(|c| c.is_ascii_digit())
@@ -520,7 +530,7 @@ fn normalize_yara_endpoint(raw: &str) -> Option<String> {
 
 fn normalize_yara_observable(raw: &str) -> Option<String> {
     let mut s = raw.split(" [sha256=").next().unwrap_or(raw).trim();
-    for prefix in ["DNS Tunneling: ", "DNS: ", "NET: "] {
+    for prefix in ["Tor Onion DNS: ", "DNS Tunneling: ", "DNS: ", "NET: "] {
         if let Some(rest) = s.strip_prefix(prefix) {
             s = rest.trim();
         }
@@ -536,9 +546,15 @@ fn normalize_yara_observable(raw: &str) -> Option<String> {
     const SYNTHETIC_PREFIXES: &[&str] = &[
         "file_entropy=",
         "overlay_bytes=",
+        "overlay_payload=",
         "section=",
         "packer sections:",
         "empty-raw executable section:",
+        "truncated sections past EOF:",
+        "Unsigned PE claims ",
+        "socks5:",
+        "socks4:",
+        "bin:",
         "Signature:",
         "Managed .NET CLR + ",
         "EntryPoint outside ",
@@ -1333,6 +1349,9 @@ mod tests {
             ep_section: Some(".text".to_string()),
             ep_outside_code_section: false,
             rwx_sections: Vec::new(),
+            overlay_payload_type: None,
+            truncated_sections: Vec::new(),
+            masquerade_hint: None,
         });
 
         let yara = render_yara_rule(&rep);

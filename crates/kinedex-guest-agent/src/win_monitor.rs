@@ -500,21 +500,86 @@ mod win32_impl {
             &mut out,
         );
         read_subkey_filtered_values(
+            HKEY_LOCAL_MACHINE,
+            "HKLM",
             r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options",
             &["debugger"],
             &mut out,
         );
         read_subkey_filtered_values(
+            HKEY_LOCAL_MACHINE,
+            "HKLM",
             r"SOFTWARE\Microsoft\Active Setup\Installed Components",
             &["stubpath"],
             &mut out,
         );
         read_subkey_filtered_values(
+            HKEY_LOCAL_MACHINE,
+            "HKLM",
             r"SYSTEM\CurrentControlSet\Services",
             &["imagepath"],
             &mut out,
         );
+        read_subkey_filtered_values(
+            HKEY_LOCAL_MACHINE,
+            "HKLM",
+            r"SYSTEM\CurrentControlSet\Control\Print\Monitors",
+            &["driver"],
+            &mut out,
+        );
+        read_com_clsid_inproc_values(&mut out);
         out
+    }
+
+    fn read_com_clsid_inproc_values(out: &mut BTreeMap<String, String>) {
+        let base = r"Software\Classes\CLSID";
+        let wide_base: Vec<u16> = base.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut clsids = Vec::new();
+        // SAFETY: Enumerates HKCU CLSID subkeys read-only (capped at 512 entries).
+        unsafe {
+            let mut hkey = HKEY::default();
+            if RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(wide_base.as_ptr()),
+                0,
+                KEY_READ,
+                &raw mut hkey,
+            )
+            .is_err()
+            {
+                return;
+            }
+            for idx in 0..512u32 {
+                let mut sub_buf = [0u16; 256];
+                let mut sub_len = sub_buf.len() as u32;
+                let res = RegEnumKeyExW(
+                    hkey,
+                    idx,
+                    windows::core::PWSTR(sub_buf.as_mut_ptr()),
+                    &raw mut sub_len,
+                    None,
+                    windows::core::PWSTR::null(),
+                    None,
+                    None,
+                );
+                if res.is_err() {
+                    break;
+                }
+                clsids.push(String::from_utf16_lossy(&sub_buf[..sub_len as usize]));
+            }
+            let _ = RegCloseKey(hkey);
+        }
+        for clsid in clsids {
+            for srv in ["InprocServer32", "LocalServer32"] {
+                read_registry_values(
+                    HKEY_CURRENT_USER,
+                    "HKCU",
+                    &format!(r"{base}\{clsid}\{srv}"),
+                    Some(&[""]),
+                    out,
+                );
+            }
+        }
     }
 
     fn read_registry_values(
@@ -567,30 +632,30 @@ mod win32_impl {
                 }
                 let value =
                     super::decode_registry_value_bytes(val_type, &data_buf[..data_len as usize]);
-                out.insert(format!(r"{root_label}\{subkey}\{name}"), value);
+                let display_name = if name.is_empty() {
+                    "(default)"
+                } else {
+                    name.as_str()
+                };
+                out.insert(format!(r"{root_label}\{subkey}\{display_name}"), value);
             }
             let _ = RegCloseKey(hkey);
         }
     }
 
     fn read_subkey_filtered_values(
+        root: HKEY,
+        root_label: &str,
         base: &str,
         allowed_names: &[&str],
         out: &mut BTreeMap<String, String>,
     ) {
         let wide_base: Vec<u16> = base.encode_utf16().chain(std::iter::once(0)).collect();
         let mut subkeys = Vec::new();
-        // SAFETY: Enumerates persistence subkeys read-only (capped at 512 entries).
+        // SAFETY: Enumerates persistence subkeys read-only (capped at 2048 entries).
         unsafe {
             let mut hkey = HKEY::default();
-            if RegOpenKeyExW(
-                HKEY_LOCAL_MACHINE,
-                PCWSTR(wide_base.as_ptr()),
-                0,
-                KEY_READ,
-                &raw mut hkey,
-            )
-            .is_err()
+            if RegOpenKeyExW(root, PCWSTR(wide_base.as_ptr()), 0, KEY_READ, &raw mut hkey).is_err()
             {
                 return;
             }
@@ -616,8 +681,8 @@ mod win32_impl {
         }
         for sub in subkeys {
             read_registry_values(
-                HKEY_LOCAL_MACHINE,
-                "HKLM",
+                root,
+                root_label,
                 &format!(r"{base}\{sub}"),
                 Some(allowed_names),
                 out,

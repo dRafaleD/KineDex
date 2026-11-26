@@ -119,7 +119,7 @@ mod tests {
     #[test]
     fn embedded_rules_parse_and_detect_ransomware_lolbins() {
         let rules = load_rules(None);
-        assert!(rules.len() >= 46);
+        assert!(rules.len() >= 50);
         let unique_ids: std::collections::BTreeSet<&str> =
             rules.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(unique_ids.len(), rules.len());
@@ -215,6 +215,26 @@ mod tests {
                 r"HKLM\SYSTEM\CurrentControlSet\Control\Lsa\Security Packages = kerberos, msv1_0, evilssp",
                 TelemetrySource::GuestAgent,
             ),
+            TelemetryEvent::new_now(
+                EventKind::ProcessStart,
+                "mimikatz.exe lsadump::dcsync /user:krbtgt",
+                TelemetrySource::GuestAgent,
+            ),
+            TelemetryEvent::new_now(
+                EventKind::ProcessStart,
+                "powershell.exe -Command $g.CopyFromScreen(0,0,100,100)",
+                TelemetrySource::GuestAgent,
+            ),
+            TelemetryEvent::new_now(
+                EventKind::ProcessStart,
+                "powershell.exe Add-MpPreference -ExclusionPath C:\\Users\\Public",
+                TelemetrySource::GuestAgent,
+            ),
+            TelemetryEvent::new_now(
+                EventKind::RegistryWrite,
+                r"HKCU\Software\Classes\CLSID\{11111111-1111-1111-1111-111111111111}\InprocServer32\(default) = C:\Temp\evilcom.dll",
+                TelemetrySource::GuestAgent,
+            ),
         ];
 
         let findings = evaluate_dynamic_rules(&rules, &events);
@@ -237,5 +257,9 @@ mod tests {
         assert!(ids.contains(&"KDX-DYN-042"));
         assert!(ids.contains(&"KDX-DYN-043"));
         assert!(ids.contains(&"KDX-DYN-044"));
+        assert!(ids.contains(&"KDX-DYN-045"));
+        assert!(ids.contains(&"KDX-DYN-046"));
+        assert!(ids.contains(&"KDX-DYN-047"));
+        assert!(ids.contains(&"KDX-DYN-048"));
     }
 }

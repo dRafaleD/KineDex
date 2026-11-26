@@ -118,6 +118,12 @@ pub struct PeMetadata {
     pub ep_outside_code_section: bool,
     #[serde(default)]
     pub rwx_sections: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlay_payload_type: Option<String>,
+    #[serde(default)]
+    pub truncated_sections: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub masquerade_hint: Option<String>,
 }
 
 /// Compute Shannon entropy (`0.0..=8.0`) of an arbitrary byte slice safely.
@@ -188,6 +194,9 @@ pub fn inspect_pe_bytes(bytes: &[u8]) -> PeMetadata {
         ep_section: None,
         ep_outside_code_section: false,
         rwx_sections: Vec::new(),
+        overlay_payload_type: None,
+        truncated_sections: Vec::new(),
+        masquerade_hint: None,
     };
 
     if bytes.len() < 64 || &bytes[0..2] != b"MZ" {
@@ -392,20 +401,28 @@ pub fn inspect_pe_bytes(bytes: &[u8]) -> PeMetadata {
     } else {
         false
     };
+    let physical_header_end = if size_of_headers > 0 {
+        size_of_headers as usize
+    } else {
+        sec_table_off.saturating_add(sections.len() * 40)
+    };
     let max_section_end = spans
         .iter()
+        .filter(|s| s.raw_size > 0)
         .map(|s| (s.raw_ptr as usize).saturating_add(s.raw_size as usize))
         .max()
-        .unwrap_or(header_limit as usize)
-        .max(header_limit as usize)
+        .unwrap_or(physical_header_end)
+        .max(physical_header_end)
         .min(bytes.len());
-    let (overlay_bytes, overlay_entropy) = if bytes.len() > max_section_end {
+    let (overlay_bytes, overlay_entropy, overlay_payload_type) = if bytes.len() > max_section_end {
+        let overlay_slice = &bytes[max_section_end..];
         (
-            (bytes.len() - max_section_end) as u64,
-            shannon_entropy(&bytes[max_section_end..]),
+            overlay_slice.len() as u64,
+            shannon_entropy(overlay_slice),
+            detect_overlay_payload_type(overlay_slice),
         )
     } else {
-        (0, 0.0)
+        (0, 0.0, None)
     };
 
     let rwx_or_high_entropy =
@@ -485,6 +502,18 @@ pub fn inspect_pe_bytes(bytes: &[u8]) -> PeMetadata {
         .filter(|s| s.executable && s.writable)
         .map(|s| s.name.clone())
         .collect();
+    let truncated_sections: Vec<String> = sections
+        .iter()
+        .zip(spans.iter())
+        .filter(|(_, span)| {
+            span.raw_size > 0
+                && (span.raw_ptr as usize)
+                    .checked_add(span.raw_size as usize)
+                    .is_none_or(|end| end > bytes.len())
+        })
+        .map(|(sec, _)| sec.name.clone())
+        .collect();
+    let masquerade_hint = detect_masquerade_hint(has_authenticode, version_info.as_ref());
 
     PeMetadata {
         is_pe: true,
@@ -515,7 +544,83 @@ pub fn inspect_pe_bytes(bytes: &[u8]) -> PeMetadata {
         ep_section,
         ep_outside_code_section,
         rwx_sections,
+        overlay_payload_type,
+        truncated_sections,
+        masquerade_hint,
     }
+}
+
+fn detect_overlay_payload_type(overlay: &[u8]) -> Option<String> {
+    if overlay.len() < 4 {
+        return None;
+    }
+    if overlay.starts_with(b"MZ")
+        && overlay.len() >= 64
+        && let Some(pe_off) = read_u32_le(overlay, 0x3c)
+        && let Some(off) = usize::try_from(pe_off).ok()
+        && overlay.get(off..off + 4) == Some(b"PE\0\0".as_slice())
+    {
+        return Some("Embedded PE (MZ)".to_string());
+    }
+    if overlay.starts_with(b"PK\x03\x04") {
+        return Some("Embedded ZIP/OOXML Archive (PK)".to_string());
+    }
+    if overlay.starts_with(b"MSCF") {
+        return Some("Embedded Microsoft Cabinet (MSCF)".to_string());
+    }
+    if overlay.starts_with(b"7z\xbc\xaf\x27\x1c") {
+        return Some("Embedded 7-Zip Archive".to_string());
+    }
+    if overlay.starts_with(b"Rar!\x1a\x07") {
+        return Some("Embedded RAR Archive".to_string());
+    }
+    if overlay.starts_with(b"\x1f\x8b\x08") {
+        return Some("Embedded GZip Stream".to_string());
+    }
+    None
+}
+
+fn detect_masquerade_hint(
+    has_authenticode: bool,
+    version_info: Option<&PeVersionInfo>,
+) -> Option<String> {
+    if has_authenticode {
+        return None;
+    }
+    let vi = version_info?;
+    const SYSTEM_BINARIES: &[&str] = &[
+        "svchost.exe",
+        "lsass.exe",
+        "csrss.exe",
+        "smss.exe",
+        "winlogon.exe",
+        "services.exe",
+        "explorer.exe",
+        "spoolsv.exe",
+        "taskhostw.exe",
+        "conhost.exe",
+        "rundll32.exe",
+        "regsvr32.exe",
+    ];
+    if let Some(orig) = &vi.original_filename {
+        let lower = orig.trim().to_ascii_lowercase();
+        if SYSTEM_BINARIES.iter().any(|&sys| lower == sys) {
+            return Some(format!(
+                "Unsigned PE claims system OriginalFilename '{}'",
+                orig.trim()
+            ));
+        }
+    }
+    if let Some(company) = &vi.company_name {
+        let lower = company.to_ascii_lowercase();
+        if lower.contains("microsoft corporation") || lower.contains("microsoft windows") {
+            return Some(format!(
+                "Unsigned PE claims CompanyName '{}'",
+                company.trim()
+            ));
+        }
+    }
+    None
 }
 
 /// Safely extract UTF-16LE `StringFileInfo` metadata (`VS_VERSION_INFO`) from `.rsrc` or small PEs.
@@ -1304,5 +1409,67 @@ mod tests {
         pe[0x98 + 112 + 104..0x98 + 112 + 108].copy_from_slice(&0xffff_ee00u32.to_le_bytes());
         let bad = inspect_pe_bytes(&pe);
         assert!(bad.delay_imports.is_empty());
+    }
+
+    #[test]
+    fn detects_embedded_pe_overlay_and_unsigned_masquerading() {
+        let mut pe = vec![0u8; 0x800];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
+        pe[0x86..0x88].copy_from_slice(&1u16.to_le_bytes());
+        pe[0x94..0x96].copy_from_slice(&0xf0u16.to_le_bytes());
+        pe[0x98..0x9a].copy_from_slice(&0x020bu16.to_le_bytes());
+
+        let sec_off = 0x98 + 0xf0;
+        pe[sec_off..sec_off + 5].copy_from_slice(b".rsrc");
+        pe[sec_off + 8..sec_off + 12].copy_from_slice(&0x300u32.to_le_bytes());
+        pe[sec_off + 12..sec_off + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+        pe[sec_off + 16..sec_off + 20].copy_from_slice(&0x300u32.to_le_bytes());
+        pe[sec_off + 20..sec_off + 24].copy_from_slice(&0x400u32.to_le_bytes());
+        pe[sec_off + 36..sec_off + 40].copy_from_slice(&0x4000_0040u32.to_le_bytes());
+
+        // Write spoofed Microsoft + svchost.exe VersionInfo into .rsrc (0x400..0x700)
+        let mut rsrc = Vec::new();
+        for (key, val) in [
+            ("CompanyName", "Microsoft Corporation"),
+            ("OriginalFilename", "svchost.exe"),
+        ] {
+            let val_u16: Vec<u16> = val.encode_utf16().chain(std::iter::once(0)).collect();
+            let key_u16: Vec<u16> = key.encode_utf16().chain(std::iter::once(0)).collect();
+            rsrc.extend_from_slice(&0u16.to_le_bytes());
+            rsrc.extend_from_slice(&(val_u16.len() as u16).to_le_bytes());
+            rsrc.extend_from_slice(&1u16.to_le_bytes());
+            for u in key_u16 {
+                rsrc.extend_from_slice(&u.to_le_bytes());
+            }
+            while rsrc.len() % 4 != 0 {
+                rsrc.push(0);
+            }
+            for u in val_u16 {
+                rsrc.extend_from_slice(&u.to_le_bytes());
+            }
+            while rsrc.len() % 4 != 0 {
+                rsrc.push(0);
+            }
+        }
+        pe[0x400..0x400 + rsrc.len()].copy_from_slice(&rsrc);
+
+        // Append an embedded PE (MZ + PE\0\0) right after section end (0x700)
+        pe[0x700..0x702].copy_from_slice(b"MZ");
+        pe[0x73c..0x740].copy_from_slice(&0x40u32.to_le_bytes());
+        pe[0x740..0x744].copy_from_slice(b"PE\0\0");
+
+        let meta = inspect_pe_bytes(&pe);
+        assert_eq!(
+            meta.overlay_payload_type.as_deref(),
+            Some("Embedded PE (MZ)")
+        );
+        assert!(
+            meta.masquerade_hint
+                .as_deref()
+                .is_some_and(|h| h.contains("svchost.exe"))
+        );
     }
 }

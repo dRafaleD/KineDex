@@ -2,6 +2,13 @@
 
 Tüm önemli KineDex değişiklikleri bu dosyada belgelenir.
 
+## [1.1.0] - 2026-11-26
+### Added
+- **TLS JA3 MD5 Parmak İzi & HTTP/Mutex IOC Çıkarımı (`kinedex-network`, `kinedex-analyzer`):** Saf Rust RFC 1321 MD5 (`md5_hex`) ile standart 32 karakterli `ja3_hash` üretimi (`tls-sni:... ja3_hash=...`); `ExtractedIocs` altında yapısal `httpRequests`, `ja3Hashes` ve `mutexesAndPipes` (`\\.\pipe\...`, `Global\`/`Local\`) + MISP (`ja3-fingerprint-md5`, `mutex`), HTML, Markdown ve `iocs-defanged.txt` entegrasyonu
+- **Kripto Algoritma Sabit Tarayıcısı (`KDX-STAT-010`) & 38 MITRE Kuralı:** `#![forbid(unsafe_code)]` altında AES Forward/Inverse S-Box, ChaCha20/Salsa20 (`expand 32-byte k`) ve SHA-256 sabit taraması (`detect_crypto_constants`); `KDX-DYN-036` (Windows `Services\*\ImagePath` & `AppInit_DLLs`) ve `KDX-NET-005` (şüpheli betik/C2 `User-Agent`) kuralları
+- **Genişletilmiş Servis / AppInit Kalıcılığı (`kinedex-guest-agent`):** `HKLM\SYSTEM\CurrentControlSet\Services\*\ImagePath` (Win32 `CreateService` tespiti), `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Windows\AppInit_DLLs` + `LoadAppInit_DLLs` (`REG_DWORD` çözümü) ve tekil `kinedex-guest-agent` derlemesi için `Win32_Security` feature düzeltmesi
+- **Toplu SOC İhracı (`--format all`) & Canlı Kural Yeniden Değerlendirme (`kinedex-cli`, `kinedex-gui`):** Ortak `render_all_soc_artifacts` ile 8 SOC dosyasını tek komut/düğmede üretme; `reevaluate_report` ve GUI **Aktif Olaylarda Test Et** ile VM'i yeniden başlatmadan yüklü vakada özel kuralları test etme + HTTP/JA3/Mutex ve Kripto Sabit panelleri
+
 ## [1.0.0] - 2026-11-26
 ### Added
 - **Sandbox Yaşam Döngüsü Olgunluğu (`kinedex-vm`):** `SandboxPreset` analiz profilleri (`QuickTriage` 15s, `Standard` 45s, `DeepAnalysis` 120s, `OfflineStatic` 10s), QEMU `-qmp` TCP yaşam döngüsü kapatma (`qmp_capabilities` -> `quit`) ve Hyper-V / QEMU / VirtualBox / DryRun için canlı `verify_vm_prerequisites` ön-kontrol motoru

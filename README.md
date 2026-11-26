@@ -5,7 +5,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/Rust-2024_Edition-000000?style=flat-square&logo=rust&logoColor=white" alt="Rust 2024">
   <img src="https://img.shields.io/badge/Platform-Windows_x64-0078D6?style=flat-square&logo=windows&logoColor=white" alt="Windows x64">
-  <img src="https://img.shields.io/badge/Version-1.0.0-28ff73?style=flat-square" alt="Version 1.0.0">
+  <img src="https://img.shields.io/badge/Version-1.1.0-28ff73?style=flat-square" alt="Version 1.1.0">
   <img src="https://img.shields.io/badge/License-ISC-blue?style=flat-square" alt="License: ISC">
 </p>
 
@@ -27,20 +27,22 @@
 crates/
 ├── kinedex-protocol     # Host <-> Guest IPC çerçeveleri, olay şemaları, BMP kare ve DroppedArtifact aktarımı
 ├── kinedex-ecosystem    # VespDex v1 Capture doğrulama ve Dex Ekosistemi (`AsphDex` / `Banshee`) köprüsü
-├── kinedex-analyzer     # Saf Rust PE/.NET/Betik/İmza (`KDX-STAT-009`) analiz, Base64 dekoder, 36 MITRE kuralı, skor dağılımı, STIX/Navigator/MISP/IOC/YARA/Sigma, HTML rapor
+├── kinedex-analyzer     # Saf Rust PE/.NET/Kripto/İmza (`KDX-STAT-009/010`), 38 MITRE kuralı, skor dağılımı, HTTP/JA3/Mutex IOC, STIX/Navigator/MISP/IOC/YARA/Sigma, HTML rapor
 ├── kinedex-vm           # VmBackend trait'i (Hyper-V, QEMU QMP, VirtualBox, DryRun), SandboxPreset profilleri ve VM ön-kontrol
-├── kinedex-network      # İzole ağ politikası, PCAP, TLS JA3/SNI, HTTP POST body, DNS A/AAAA/TXT sinkhole
+├── kinedex-network      # İzole ağ politikası, PCAP, TLS JA3 (RFC 1321 MD5 `ja3_hash` + SNI), HTTP POST body, DNS A/AAAA/TXT sinkhole
 ├── kinedex-orchestrator # Analiz yaşam döngüsü, SHA-256 karantina yönetimi (`manifest.json`), canlı event bus & iptal
-├── kinedex-guest-agent  # Windows VM içinde ETW, Win32 Job, çok formatlı betik/DLL yürütücü, WOW64/Active Setup/Logon Script kalıcılık, ekran & artifact ajanı
-├── kinedex-cli          # Tehdit avı ve otomasyon CLI (`analyze`, `batch`, `search`, `diff`, `export`, `rules`, `doctor`)
-└── kinedex-gui          # Native DX12 masaüstü kontrol paneli (`eframe` + `wgpu`, TR/EN, 4 tema)
+├── kinedex-guest-agent  # Windows VM içinde ETW, Win32 Job, betik/DLL yürütücü, Services/AppInit/WOW64/Active Setup kalıcılık, ekran & artifact ajanı
+├── kinedex-cli          # Tehdit avı ve otomasyon CLI (`analyze`, `batch`, `search`, `diff`, `export --format all`, `rules`, `doctor`)
+└── kinedex-gui          # Native DX12 masaüstü kontrol paneli (`eframe` + `wgpu`, TR/EN, 4 tema, canlı kural testi)
 ```
 
 ---
 
-## Öne Çıkan Özellikler (`v1.0.0`)
+## Öne Çıkan Özellikler (`v1.1.0`)
 
-- **36 MITRE ATT&CK Kuralı, Risk Skoru Şeffaflığı (`score_breakdown`) & Statik İmza Tarayıcısı (`KDX-STAT-009`):** `KDX-DYN-030..035` ile servis/süreç sonlandırma (`taskkill`/`net stop`), COM hijacking, WOW6432/Active Setup/Logon Script kalıcılığı, PowerShell Logging/AMSI tahrifatı, `mavinject` ve WMI kalıcı abonelik kuralları; Cobalt Strike/Mimikatz/Meterpreter/Fidye Notu statik imza tespiti (`.pdb` ve temiz ikililerde sıfır yanlış pozitif) ve her kuralın puan ağırlığını gösteren HTML (`Risk Skoru Dağılımı`), Markdown ve GUI Dashboard kartları.
+- **Kripto Algoritma Sabiti (`KDX-STAT-010`), JA3 MD5 & Yapısal HTTP/Mutex/Pipe IOC Motoru:** Saf Rust (`#![forbid(unsafe_code)]`) altında AES Forward/Inverse S-Box, ChaCha20/Salsa20 (`expand 32-byte k`) ve SHA-256 sabit taraması (`detect_crypto_constants`); `kinedex-network` içinde standart 32 karakterli RFC 1321 MD5 TLS `ja3_hash` parmak izi hesaplama; `ExtractedIocs` altında ayrıştırılmış `httpRequests`, `ja3Hashes` ve `mutexesAndPipes` (`\\.\pipe\...`, `Global\`/`Local\`) çıkarımı + MISP (`ja3-fingerprint-md5`, `mutex`), HTML, Markdown ve GUI kartları.
+- **38 MITRE ATT&CK Kuralı, Risk Skoru Şeffaflığı (`score_breakdown`) & Statik İmza Tarayıcısı (`KDX-STAT-009/010`):** `KDX-DYN-036` (Windows `Services\*\ImagePath` & `AppInit_DLLs` kalıcılığı) ve `KDX-NET-005` (şüpheli betik/C2 `User-Agent`) eklendi; Cobalt Strike/Mimikatz/Meterpreter/Fidye Notu statik imza tespiti (`.pdb` ve temiz ikililerde sıfır yanlış pozitif) ve HTML (`Risk Skoru Dağılımı`), Markdown ve GUI Dashboard puan dökümü.
+- **Canlı Kural Yeniden Değerlendirme (`reevaluate_report`) & Toplu SOC İhracı (`--format all`):** `kinedex export <run_dir> --format all` ve GUI **"Tüm SOC Paketini Kaydet (8 Dosya)"** düğmesiyle 8 threat-intel formatını tek komutla üretme; GUI **VM & Ayarlar** üzerinde VM'i yeniden başlatmadan yüklü vakada özel kuralları test etme (**Aktif Olaylarda Test Et**).
 - **Analiz Profilleri (`SandboxPreset`), QEMU QMP Yaşam Döngüsü & Canlı VM Ön-Kontrolü:** `quick` (`15s`), `standard` (`45s`), `deep` (`120s`) ve `offline` (`10s`, ağ kapalı) profilleri; QEMU `-qmp` TCP yaşam döngüsü kapatma komutu (`qmp_capabilities` → `quit`); `kinedex doctor --backend ...` ve GUI **Intake** / **VM & Ayarlar** üzerinde canlı VM & snapshot ön-kontrolü (`verify_vm_prerequisites`).
 - **Gerçek Zamanlı Windows ETW + Win32, Çok Formatlı Betik Sandbox & Genişletilmiş Kalıcılık İzleme:** `Kernel-Process`, `Kernel-File`, `Kernel-Registry`, `Kernel-Network`, `DNS-Client` ETW sağlayıcıları (admin olmayan ortamlarda zarif geri düşüş), `.exe`/`.dll` yanında `.ps1`, `.bat`, `.cmd`, `.vbs`, `.js`, `.hta` ve `.msi` örneklerini sanal makine içinde doğrudan çalıştırma, Startup/`System32\Tasks`/`hosts`/`Winlogon`/`IFEO`/`WOW6432Node`/`Active Setup`/`UserInitMprLogonScript` izleme ve bırakılan dosya SHA-256 özeti.
 - **Karantinaya Alınan Artifact Toplama (`manifest.json`):** Guest VM içinde bırakılan şüpheli dosyalar boyut ve sayı sınırlarıyla (`MAX_ARTIFACT_BYTES = 2 MiB`, `MAX_ARTIFACTS_PER_RUN = 8`) Host'a aktarılır, SHA-256 doğrulamasından sonra çalıştırılamaz `.kinedex-quarantine` uzantısıyla `runs/<case_id>/artifacts/` altına kaydedilir.
@@ -61,7 +63,7 @@ crates/
 # Tüm workspace testlerini, Clippy denetimini ve release derlemesini çalıştır
 cargo test --workspace; if ($LASTEXITCODE -eq 0) { cargo build --release --workspace }
 
-# Ortam, hypervisor ve 36 gömülü MITRE kuralını doğrula (opsiyonel canlı VM ön-kontrolü ile)
+# Ortam, hypervisor ve 38 gömülü MITRE kuralını doğrula (opsiyonel canlı VM ön-kontrolü ile)
 .\target\release\kinedex.exe doctor
 .\target\release\kinedex.exe doctor --backend hyperv --vm kinedex-win11-sandbox --snapshot clean-base
 .\target\release\kinedex.exe rules --validate
@@ -75,12 +77,8 @@ cargo test --workspace; if ($LASTEXITCODE -eq 0) { cargo build --release --works
 # Arşivlenmiş analizler arasında tehdit avı araması yap
 .\target\release\kinedex.exe search .\runs --tag dropper --min-risk 50
 
-# Tamamlanmış bir vakayı STIX 2.1, ATT&CK Navigator, MISP, IOC JSON, YARA, Sigma, Defanged veya Markdown olarak dışa aktar
-.\target\release\kinedex.exe export .\runs\<case_id> --format navigator
-.\target\release\kinedex.exe export .\runs\<case_id> --format misp
-.\target\release\kinedex.exe export .\runs\<case_id> --format iocs
-.\target\release\kinedex.exe export .\runs\<case_id> --format yara
-.\target\release\kinedex.exe export .\runs\<case_id> --format sigma
+# Tek komutta 8 SOC formatını (STIX, Navigator, MISP, IOC JSON, YARA, Sigma, Defanged, Markdown) dışa aktar
+.\target\release\kinedex.exe export .\runs\<case_id> --format all
 
 # İki analiz çıktısını karşılaştır (risk farkı, ImpHash, yeni kural ve IOC'ler)
 .\target\release\kinedex.exe diff .\runs\<case_a> .\runs\<case_b>
@@ -91,7 +89,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\setup-hyperv-sandbox.ps1 -Dry
 # Masaüstü GUI'yi başlat
 .\target\release\kinedex-gui.exe
 
-# Taşınabilir Windows x64 release arşivi üret (target/dist/KineDex-1.0.0-windows-x64.zip)
+# Taşınabilir Windows x64 release arşivi üret (target/dist/KineDex-1.1.0-windows-x64.zip)
 powershell -ExecutionPolicy Bypass -File .\scripts\package-windows.ps1
 ```
 

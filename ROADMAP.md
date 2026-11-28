@@ -97,3 +97,6 @@ KineDex, **Dex Ekosistemi** (AsphDex · KineDex · VespDex · Banshee) içinde d
 - [x] `kinedex-vm` & `kinedex-orchestrator`: İzole `-netdev user,restrict=on` altında güvenli `guestfwd` (`10.0.2.2:9440/80/443`) yönlendirmesi, `--qemu-overlay` (`-snapshot`) geçici disk koruması ve Hyper-V (`Internal` switch) + VirtualBox (`hostonly`/`intnet` + snapshot) izolasyon ön-kontrolü
 - [x] `kinedex-analyzer` & `rules/default_rules.json`: CMD/PowerShell caret/backtick/boş-tırnak temizleyici (`deobfuscate_command_line`), Hex/ters-stager dekoderi (`decode_obfuscated_literals`), PE **Authenticode İmzalayıcı** çıkarımı (`authenticode_signer` + imzalı şirket taklidi denetimi) ve **55 MITRE ATT&CK kuralı** (`KDX-DYN-049..053`)
 - [x] `kinedex-guest-agent`, `kinedex-cli`, `kinedex-gui`: `.cpl` sandbox yürütme/özetleme, PowerShell `profile.ps1` + `RunOnceEx` izleme, `--qemu-overlay` CLI/GUI ayarları ve imzalayıcı görünümü
+
+## v1.6.1 — Dex Ekosistemi (`VespDex` + `Banshee extract` + `Malware-analysis-AsphDex`) Canlı Entegrasyon Düzeltmesi (Tamamlandı)
+- [x] `kinedex-ecosystem` & `kinedex-cli`: `../Malware-analysis-AsphDex/bin/asphdex.js` keşfi, YARA `ruleName` ayrıştırması, `Banshee v0.3.1` (`extract --json`) alt komut desteği ve self-hash filtreli `suiteCorrelation` doğrulaması

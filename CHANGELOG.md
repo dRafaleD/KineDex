@@ -2,6 +2,12 @@
 
 Tüm önemli KineDex değişiklikleri bu dosyada belgelenir.
 
+## [1.6.1] - 2026-11-28
+### Fixed
+- **Dex Ekosistemi Tam Uyumluluğu (`kinedex-ecosystem`, `kinedex-cli`):**
+  - `find_asphdex_cli` keşfine `../Malware-analysis-AsphDex/bin/asphdex.js` ve `../AsphDex/bin/asphdex.js` yolları eklendi; `parse_asphdex_static_summary` içine gerçek `Malware-analysis-AsphDex` YARA çıktısındaki `ruleName` alanı eklendi (`asphdex_yara_hits` +15 korelasyon katkısı artık canlı ortamda çalışıyor).
+  - `Banshee` v0.3.1 için `banshee behavior` yanında resmi `banshee extract --file <behavior.json> --json` alt komutu (`detect_banshee_subcommand`), üst düzey `"iocs"` dizisi desteği, `behavior.json` üzerinden `sampleSha256`/`events.len()` geri doldurması ve örneğin kendi `sampleSha256` hash'inin IOC sayımından elenmesi eklendi.
+
 ## [1.6.0] - 2026-11-28
 ### Added
 - **QEMU İzole `guestfwd` + Geçici `-snapshot` Overlay & Hyper-V/VirtualBox Ağ İzolasyonu Ön-Kontrolü (`kinedex-vm`, `kinedex-orchestrator`, `kinedex-cli`, `kinedex-gui`):** `VmConfig` içine doğrulamalı `qemu_guest_forwards` (`validate_qemu_guest_forward`, `build_qemu_netdev_arg`, `build_qemu_launch_args`) ve `qemu_ephemeral_overlay` (`-snapshot` koruma bayrağı) eklendi. `resolve_vm_config_for_session` ile QEMU oturumlarında `-netdev user,id=net0,restrict=on` izolasyonu korunarak konuk `10.0.2.2` üzerinden yalnızca Agent (`9440`), HTTP (`80`) ve TLS (`443`) sinkhole portları Host'a yönlendirilir. `verify_vm_prerequisites` artık Hyper-V ağ kartlarının `Internal` switch üzerinde olduğunu (`parse_hyperv_preflight_output`) ve VirtualBox ağ kartlarının `hostonly`/`intnet` modunda + hedeflenen snapshot'a sahip olduğunu (`parse_vbox_isolation_info`) doğrular (`External` / `bridged` / `nat` sızmalarını reddeder). CLI (`analyze`/`batch`/`doctor --qemu-overlay`) ve GUI **VM & Ayarlar** kalıcı checkbox entegrasyonu eklendi.

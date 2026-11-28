@@ -773,5 +773,106 @@
         "any": []
       }
     ]
+  },
+  {
+    "id": "KDX-DYN-049",
+    "title": "Güvenilir Geliştirici Aracı ile Proxy Yürütme (MSBuild / CSC)",
+    "mitreTechnique": "T1127.001 (Trusted Developer Utilities Proxy Execution)",
+    "severity": "high",
+    "eventKinds": ["process-start"],
+    "matchGroups": [
+      {
+        "all": ["msbuild"],
+        "any": ["\\temp\\", "\\public\\", "\\appdata\\", ".csproj", ".xml"]
+      },
+      {
+        "all": [],
+        "any": ["csc.exe", "vbc.exe"]
+      }
+    ]
+  },
+  {
+    "id": "KDX-DYN-050",
+    "title": "Dolaylı LOLBin Komut Yürütme (Forfiles / Pcalua / Conhost)",
+    "mitreTechnique": "T1202 (Indirect Command Execution)",
+    "severity": "medium",
+    "eventKinds": ["process-start"],
+    "matchGroups": [
+      {
+        "all": ["forfiles", "/c"],
+        "any": []
+      },
+      {
+        "all": ["pcalua", "-a"],
+        "any": []
+      },
+      {
+        "all": ["conhost", "--headless"],
+        "any": []
+      },
+      {
+        "all": ["hh.exe"],
+        "any": ["http://", "https://", ".chm"]
+      }
+    ]
+  },
+  {
+    "id": "KDX-DYN-051",
+    "title": "Denetim Politikası / USN Günlüğü / Güvenlik Servisi Sabotajı",
+    "mitreTechnique": "T1562.002 (Disable Windows Event Logging)",
+    "severity": "critical",
+    "eventKinds": ["process-start"],
+    "matchGroups": [
+      {
+        "all": ["auditpol", "disable"],
+        "any": []
+      },
+      {
+        "all": ["fsutil", "deletejournal"],
+        "any": []
+      },
+      {
+        "all": [],
+        "any": ["clear-eventlog", "sc config windefend start= disabled"]
+      }
+    ]
+  },
+  {
+    "id": "KDX-DYN-052",
+    "title": "Uzak WMI / WinRS / Schtasks ile Yanal Hareket",
+    "mitreTechnique": "T1021.006 (Windows Remote Management)",
+    "severity": "high",
+    "eventKinds": ["process-start"],
+    "matchGroups": [
+      {
+        "all": ["winrs", "-r:"],
+        "any": []
+      },
+      {
+        "all": ["wmic", "/node:"],
+        "any": []
+      },
+      {
+        "all": ["schtasks", "/create", "/s "],
+        "any": []
+      }
+    ]
+  },
+  {
+    "id": "KDX-DYN-053",
+    "title": "PowerShell Profili veya RunOnceEx Kalıcılığı",
+    "mitreTechnique": "T1546.013 (PowerShell Profile)",
+    "severity": "high",
+    "eventKinds": ["file-write", "registry-write"],
+    "matchGroups": [
+      {
+        "all": ["profile.ps1"],
+        "any": ["\\windowspowershell\\", "\\powershell\\"]
+      },
+      {
+        "all": ["\\currentversion\\runonceex\\"],
+        "any": []
+      }
+    ]
   }
 ]

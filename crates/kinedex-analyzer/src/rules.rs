@@ -80,20 +80,109 @@ pub fn load_rules(extra_dir: Option<&Path>) -> Vec<RuleDefinition> {
     by_id.into_values().collect()
 }
 
+/// Strip evasive CMD caret (`^`), PowerShell backtick (`` ` ``), and inline empty-quote (`""`) obfuscation.
+pub fn deobfuscate_command_line(raw: &str) -> Option<String> {
+    if !raw.contains('^') && !raw.contains('`') && !raw.contains("\"\"") && !raw.contains("''") {
+        return None;
+    }
+
+    let chars: Vec<char> = raw.chars().collect();
+    let mut pass1 = String::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if (ch == '^' || ch == '`') && i + 1 < chars.len() {
+            let next = chars[i + 1];
+            if next == ch {
+                pass1.push(ch);
+                i += 2;
+                continue;
+            }
+            // Strip single escape caret/backtick in evasive command lines.
+            i += 1;
+            continue;
+        }
+        pass1.push(ch);
+        i += 1;
+    }
+
+    // Collapse inline empty quote splits inside tokens (e.g. `p""o""w""ershell`).
+    let p_chars: Vec<char> = pass1.chars().collect();
+    let mut out = String::with_capacity(pass1.len());
+    let mut j = 0usize;
+    while j < p_chars.len() {
+        if j + 1 < p_chars.len()
+            && ((p_chars[j] == '"' && p_chars[j + 1] == '"')
+                || (p_chars[j] == '\'' && p_chars[j + 1] == '\''))
+        {
+            let prev_alnum = j > 0 && p_chars[j - 1].is_ascii_alphanumeric();
+            let next_alnum = j + 2 < p_chars.len() && p_chars[j + 2].is_ascii_alphanumeric();
+            if prev_alnum && next_alnum {
+                j += 2;
+                continue;
+            }
+        }
+        out.push(p_chars[j]);
+        j += 1;
+    }
+
+    let trimmed = out.trim();
+    if trimmed == raw.trim() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+struct PreppedEvent<'a> {
+    event: &'a TelemetryEvent,
+    lower: String,
+    deobf: Option<(String, String)>,
+}
+
 pub fn evaluate_dynamic_rules(
     rules: &[RuleDefinition],
     events: &[TelemetryEvent],
 ) -> Vec<BehavioralFinding> {
+    let prepped: Vec<PreppedEvent<'_>> = events
+        .iter()
+        .map(|event| {
+            let lower = event.detail.to_ascii_lowercase();
+            let deobf = if event.kind == EventKind::ProcessStart {
+                deobfuscate_command_line(&event.detail).map(|norm| {
+                    let norm_lower = norm.to_ascii_lowercase();
+                    (norm, norm_lower)
+                })
+            } else {
+                None
+            };
+            PreppedEvent {
+                event,
+                lower,
+                deobf,
+            }
+        })
+        .collect();
+
     let mut findings = Vec::new();
     for rule in rules {
         let mut evidence = Vec::new();
-        for ev in events {
-            let lower = ev.detail.to_ascii_lowercase();
-            if rule.matches_event(ev, &lower) {
-                let item = match ev.kind {
-                    EventKind::DnsQuery => format!("DNS: {}", ev.detail),
-                    EventKind::NetworkConnection => format!("NET: {}", ev.detail),
-                    _ => ev.detail.clone(),
+        for item_prep in &prepped {
+            let raw_hit = rule.matches_event(item_prep.event, &item_prep.lower);
+            let norm_hit = !raw_hit
+                && item_prep
+                    .deobf
+                    .as_ref()
+                    .is_some_and(|(_, norm_lower)| rule.matches_event(item_prep.event, norm_lower));
+            if raw_hit || norm_hit {
+                let item = match item_prep.event.kind {
+                    EventKind::DnsQuery => format!("DNS: {}", item_prep.event.detail),
+                    EventKind::NetworkConnection => format!("NET: {}", item_prep.event.detail),
+                    _ if norm_hit => {
+                        let norm = item_prep.deobf.as_ref().map(|(s, _)| s.as_str()).unwrap_or("");
+                        format!("{} [deobf: {norm}]", item_prep.event.detail)
+                    }
+                    _ => item_prep.event.detail.clone(),
                 };
                 evidence.push(item);
             }
@@ -119,7 +208,7 @@ mod tests {
     #[test]
     fn embedded_rules_parse_and_detect_ransomware_lolbins() {
         let rules = load_rules(None);
-        assert!(rules.len() >= 50);
+        assert!(rules.len() >= 55);
         let unique_ids: std::collections::BTreeSet<&str> =
             rules.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(unique_ids.len(), rules.len());
@@ -235,6 +324,36 @@ mod tests {
                 r"HKCU\Software\Classes\CLSID\{11111111-1111-1111-1111-111111111111}\InprocServer32\(default) = C:\Temp\evilcom.dll",
                 TelemetrySource::GuestAgent,
             ),
+            TelemetryEvent::new_now(
+                EventKind::ProcessStart,
+                r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\MSBuild.exe C:\Temp\inline.csproj",
+                TelemetrySource::GuestAgent,
+            ),
+            TelemetryEvent::new_now(
+                EventKind::ProcessStart,
+                r"forfiles.exe /p c:\windows\system32 /m notepad.exe /c calc.exe",
+                TelemetrySource::GuestAgent,
+            ),
+            TelemetryEvent::new_now(
+                EventKind::ProcessStart,
+                "fsutil usn deletejournal /d c:",
+                TelemetrySource::GuestAgent,
+            ),
+            TelemetryEvent::new_now(
+                EventKind::ProcessStart,
+                "wmic /node:10.0.0.5 process call create cmd.exe",
+                TelemetrySource::GuestAgent,
+            ),
+            TelemetryEvent::new_now(
+                EventKind::FileWrite,
+                r"C:\Users\Analyst\Documents\WindowsPowerShell\Microsoft.PowerShell_profile.ps1",
+                TelemetrySource::GuestAgent,
+            ),
+            TelemetryEvent::new_now(
+                EventKind::ProcessStart,
+                r#"v^s^s^a^d^m^i^n.exe de^lete sh^adows /a""l""l /quiet"#,
+                TelemetrySource::GuestAgent,
+            ),
         ];
 
         let findings = evaluate_dynamic_rules(&rules, &events);
@@ -261,5 +380,16 @@ mod tests {
         assert!(ids.contains(&"KDX-DYN-046"));
         assert!(ids.contains(&"KDX-DYN-047"));
         assert!(ids.contains(&"KDX-DYN-048"));
+        assert!(ids.contains(&"KDX-DYN-049"));
+        assert!(ids.contains(&"KDX-DYN-050"));
+        assert!(ids.contains(&"KDX-DYN-051"));
+        assert!(ids.contains(&"KDX-DYN-052"));
+        assert!(ids.contains(&"KDX-DYN-053"));
+        let vss = findings.iter().find(|f| f.rule_id == "KDX-DYN-004").unwrap();
+        assert!(
+            vss.evidence
+                .iter()
+                .any(|e| e.contains("[deobf: vssadmin.exe delete shadows /all /quiet]"))
+        );
     }
 }

@@ -15,6 +15,7 @@ pub use pe::{
     format_pe_timestamp, inspect_pe_bytes, shannon_entropy,
 };
 pub use report_html::render_html_report;
+pub use rules::deobfuscate_command_line;
 
 use kinedex_protocol::{EventKind, TelemetryEvent, encode_hex};
 use serde::{Deserialize, Serialize};
@@ -436,7 +437,150 @@ fn decode_utf16le_or_utf8_text(bytes: &[u8]) -> Option<String> {
     Some(trimmed.chars().take(240).collect())
 }
 
-/// Automatically decode Base64-encoded PowerShell `-EncodedCommand` / `-enc` payloads from telemetry.
+const DEOBF_HIGH_SIGNAL_HINTS: &[&str] = &[
+    "http://",
+    "https://",
+    "powershell",
+    "pwsh",
+    "cmd.exe",
+    "iex",
+    "invoke-",
+    "download",
+    "virtualalloc",
+    "vssadmin",
+    "certutil",
+    "mshta",
+    "rundll32",
+    "regsvr32",
+    "bitsadmin",
+    "schtasks",
+    "msbuild",
+    "forfiles",
+    "pcalua",
+    "amsi",
+    "mimikatz",
+    "lsass",
+    "sekurlsa",
+    "procdump",
+    "fsutil",
+    "winrs",
+    "wmic",
+];
+
+fn contains_high_signal_deobf_hint(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    DEOBF_HIGH_SIGNAL_HINTS.iter().any(|h| lower.contains(h))
+}
+
+fn decode_hex_bytes(hex_digits: &str) -> Option<Vec<u8>> {
+    if hex_digits.len() < 24 || !hex_digits.len().is_multiple_of(2) || hex_digits.len() > 8192 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(hex_digits.len() / 2);
+    for pair in hex_digits.as_bytes().as_chunks::<2>().0 {
+        let hi = (pair[0] as char).to_digit(16)?;
+        let lo = (pair[1] as char).to_digit(16)?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Some(out)
+}
+
+/// Extract hex-encoded (`0x...`, `\xHH...`) and reversed-string (`//:ptth`, `llehsrewop`) stagers.
+pub fn decode_obfuscated_literals(text: &str) -> Vec<DecodedPayload> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+
+    for raw_tok in text.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ';' | ',' | ')' | '(')) {
+        let tok = raw_tok.trim();
+        if tok.len() < 20 {
+            continue;
+        }
+        let hex_candidate = if let Some(rest) = tok.strip_prefix("0x").or_else(|| tok.strip_prefix("0X")) {
+            rest.chars().all(|c| c.is_ascii_hexdigit()).then(|| rest.to_string())
+        } else if tok.contains("\\x") || tok.contains("\\X") {
+            let stripped: String = tok
+                .replace("\\x", "")
+                .replace("\\X", "");
+            (stripped.len() >= 24 && stripped.chars().all(|c| c.is_ascii_hexdigit()))
+                .then_some(stripped)
+        } else {
+            None
+        };
+        if let Some(hex_str) = hex_candidate
+            && let Some(raw_bytes) = decode_hex_bytes(&hex_str)
+            && let Some(decoded) = decode_utf16le_or_utf8_text(&raw_bytes)
+            && contains_high_signal_deobf_hint(&decoded)
+            && seen.insert(("hex".to_string(), decoded.clone()))
+        {
+            out.push(DecodedPayload {
+                source: "hex-payload".to_string(),
+                encoded_preview: tok.chars().take(48).collect(),
+                decoded_text: decoded,
+            });
+        }
+    }
+
+    let lower = text.to_ascii_lowercase();
+    const REVERSED_HINTS: &[&str] = &["//:ptth", "//:sptth", "llehsrewop", "nimdassv", "litutrec"];
+    if REVERSED_HINTS.iter().any(|h| lower.contains(h)) {
+        for raw_tok in text.split(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | ';')) {
+            let tok = raw_tok.trim();
+            let tok_lower = tok.to_ascii_lowercase();
+            if tok.len() >= 8
+                && tok.len() <= 240
+                && REVERSED_HINTS.iter().any(|h| tok_lower.contains(h))
+            {
+                let reversed: String = tok.chars().rev().collect();
+                if contains_high_signal_deobf_hint(&reversed)
+                    && seen.insert(("rev".to_string(), reversed.clone()))
+                {
+                    out.push(DecodedPayload {
+                        source: "reversed-string-stager".to_string(),
+                        encoded_preview: tok.chars().take(48).collect(),
+                        decoded_text: reversed,
+                    });
+                }
+            }
+        }
+    }
+
+    out
+}
+
+fn collect_encoded_flags(
+    cmd: &str,
+    seen: &mut BTreeSet<(String, String)>,
+    out: &mut Vec<DecodedPayload>,
+) {
+    let tokens: Vec<&str> = cmd.split_whitespace().collect();
+    for pair in tokens.windows(2) {
+        let flag = pair[0].to_ascii_lowercase();
+        let flag_match = matches!(
+            flag.as_str(),
+            "-encodedcommand" | "/encodedcommand" | "-enc" | "-ec" | "-e"
+        );
+        if !flag_match {
+            continue;
+        }
+        let payload = pair[1].trim_matches(|c: char| matches!(c, '"' | '\''));
+        if payload.len() < 8 {
+            continue;
+        }
+        if let Some(raw) = decode_base64(payload)
+            && let Some(decoded_text) = decode_utf16le_or_utf8_text(&raw)
+            && seen.insert((payload.to_string(), decoded_text.clone()))
+        {
+            let encoded_preview: String = payload.chars().take(48).collect();
+            out.push(DecodedPayload {
+                source: "powershell-encoded-command".to_string(),
+                encoded_preview,
+                decoded_text,
+            });
+        }
+    }
+}
+
+/// Automatically decode Base64 PowerShell commands, caret/backtick obfuscation, hex, and reversed stagers.
 pub fn decode_encoded_commands(events: &[TelemetryEvent]) -> Vec<DecodedPayload> {
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
@@ -444,30 +588,22 @@ pub fn decode_encoded_commands(events: &[TelemetryEvent]) -> Vec<DecodedPayload>
         if ev.kind != EventKind::ProcessStart {
             continue;
         }
-        let tokens: Vec<&str> = ev.detail.split_whitespace().collect();
-        for pair in tokens.windows(2) {
-            let flag = pair[0].to_ascii_lowercase();
-            let flag_match = matches!(
-                flag.as_str(),
-                "-encodedcommand" | "/encodedcommand" | "-enc" | "-ec" | "-e"
-            );
-            if !flag_match {
-                continue;
-            }
-            let payload = pair[1].trim_matches(|c: char| matches!(c, '"' | '\''));
-            if payload.len() < 8 {
-                continue;
-            }
-            if let Some(raw) = decode_base64(payload)
-                && let Some(decoded_text) = decode_utf16le_or_utf8_text(&raw)
-                && seen.insert((payload.to_string(), decoded_text.clone()))
+        collect_encoded_flags(&ev.detail, &mut seen, &mut out);
+        if let Some(deobf) = deobfuscate_command_line(&ev.detail) {
+            collect_encoded_flags(&deobf, &mut seen, &mut out);
+            if contains_high_signal_deobf_hint(&deobf)
+                && seen.insert(("cmd-deobf".to_string(), deobf.clone()))
             {
-                let encoded_preview: String = payload.chars().take(48).collect();
                 out.push(DecodedPayload {
-                    source: "powershell-encoded-command".to_string(),
-                    encoded_preview,
-                    decoded_text,
+                    source: "command-deobfuscation".to_string(),
+                    encoded_preview: ev.detail.chars().take(48).collect(),
+                    decoded_text: deobf.chars().take(240).collect(),
                 });
+            }
+        }
+        for lit in decode_obfuscated_literals(&ev.detail) {
+            if seen.insert((lit.source.clone(), lit.decoded_text.clone())) {
+                out.push(lit);
             }
         }
     }
@@ -1499,7 +1635,7 @@ fn classify_capabilities(findings: &[BehavioralFinding]) -> Vec<String> {
             caps.insert("Credential Harvesting".to_string());
         } else if code.starts_with("T1033") || code.starts_with("T1087") {
             caps.insert("Host & Domain Discovery".to_string());
-        } else if code.starts_with("T1218") {
+        } else if code.starts_with("T1218") || code.starts_with("T1127") || code.starts_with("T1202") {
             caps.insert("Signed Binary Proxy Execution (LOLBin)".to_string());
         }
     }
@@ -1513,6 +1649,7 @@ pub fn classify_mitre_tactic(technique: &str) -> &'static str {
         || code.starts_with("T1106")
         || code.starts_with("T1047")
         || code.starts_with("T1218")
+        || code.starts_with("T1127")
     {
         "Execution"
     } else if code.starts_with("T1547")
@@ -1531,6 +1668,7 @@ pub fn classify_mitre_tactic(technique: &str) -> &'static str {
         || code.starts_with("T1055")
         || code.starts_with("T1553")
         || code.starts_with("T1036")
+        || code.starts_with("T1202")
     {
         "Defense Evasion"
     } else if code.starts_with("T1003") || code.starts_with("T1555") {
@@ -1691,6 +1829,15 @@ fn analyze_non_pe_script(
             severity: Severity::Low,
             evidence: external_urls,
         });
+    }
+
+    for lit in decode_obfuscated_literals(text) {
+        if !decoded_commands
+            .iter()
+            .any(|d| d.decoded_text == lit.decoded_text)
+        {
+            decoded_commands.push(lit);
+        }
     }
 
     let tokens: Vec<&str> = text.split_whitespace().collect();
@@ -1924,6 +2071,8 @@ fn derive_behavioral_tags(
         } else if code.starts_with("T1218")
             || code.starts_with("T1047")
             || code.starts_with("T1197")
+            || code.starts_with("T1127")
+            || code.starts_with("T1202")
         {
             tags.insert("lolbin".to_string());
         } else if code.starts_with("T1106") {
@@ -2789,5 +2938,44 @@ mod tests {
             b"$m = New-Object IO.Compression.GzipStream($s, [IO.Compression.CompressionMode]::Decompress); IEX $decoded\n";
         let st = triage_sample("deobf.ps1", gzip_script);
         assert!(st.findings.iter().any(|f| f.rule_id == "KDX-STAT-008"));
+    }
+
+    #[test]
+    fn deobfuscates_caret_backtick_hex_and_reversed_stagers() {
+        let events = vec![
+            TelemetryEvent::new_now(
+                EventKind::ProcessStart,
+                "p`o`w`e`r`s`h`e`l`l.exe -e^n^c SQBFAFgA",
+                TelemetrySource::GuestAgent,
+            ),
+            TelemetryEvent::new_now(
+                EventKind::ProcessStart,
+                r"echo 0x687474703a2f2f6576696c2e746573742f732e707331 && echo ':egatS' '2egats/tset.live.2c//:sptth'",
+                TelemetrySource::GuestAgent,
+            ),
+        ];
+        let rep = analyze_telemetry("deobf-case", &"e".repeat(64), b"MZ-clean", &events);
+        assert!(rep.findings.iter().any(|f| f.rule_id == "KDX-DYN-001"));
+        assert!(
+            rep.decoded_commands
+                .iter()
+                .any(|d| d.source == "command-deobfuscation"
+                    && d.decoded_text.contains("powershell.exe -enc SQBFAFgA"))
+        );
+        assert!(
+            rep.decoded_commands
+                .iter()
+                .any(|d| d.source == "powershell-encoded-command" && d.decoded_text == "IEX")
+        );
+        assert!(
+            rep.decoded_commands
+                .iter()
+                .any(|d| d.source == "hex-payload" && d.decoded_text == "http://evil.test/s.ps1")
+        );
+        assert!(rep.decoded_commands.iter().any(|d| {
+            d.source == "reversed-string-stager"
+                && d.decoded_text == "https://c2.evil.test/stage2"
+        }));
+        assert!(rep.tags.contains(&"obfuscation".to_string()));
     }
 }

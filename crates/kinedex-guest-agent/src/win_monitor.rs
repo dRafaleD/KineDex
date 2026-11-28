@@ -155,7 +155,7 @@ fn inspect_dropped_file(
 ) -> (String, Option<CollectedArtifact>) {
     const HASH_EXTENSIONS: &[&str] = &[
         "exe", "dll", "sys", "ps1", "bat", "vbs", "js", "jse", "wsf", "hta", "lnk", "scr", "msi",
-        "cmd",
+        "cmd", "cpl",
     ];
     let ext = path
         .extension()
@@ -257,6 +257,15 @@ pub fn default_watch_dirs(staging_dir: &Path) -> Vec<PathBuf> {
         let p = PathBuf::from(sys_dir);
         if p.is_dir() {
             set.insert(p);
+        }
+    }
+    if let Ok(userprofile) = std::env::var("USERPROFILE") {
+        let docs = PathBuf::from(userprofile).join("Documents");
+        for ps_dir in ["WindowsPowerShell", "PowerShell"] {
+            let p = docs.join(ps_dir);
+            if p.is_dir() {
+                set.insert(p);
+            }
         }
     }
     set.into_iter().collect()
@@ -450,6 +459,7 @@ mod win32_impl {
         for subkey in [
             r"Software\Microsoft\Windows\CurrentVersion\Run",
             r"Software\Microsoft\Windows\CurrentVersion\RunOnce",
+            r"Software\Microsoft\Windows\CurrentVersion\RunOnceEx",
         ] {
             read_registry_values(HKEY_CURRENT_USER, "HKCU", subkey, None, &mut out);
         }
@@ -469,6 +479,7 @@ mod win32_impl {
         for subkey in [
             r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run",
             r"SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce",
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnceEx",
             r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run",
             r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\RunOnce",
         ] {

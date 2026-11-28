@@ -2,6 +2,13 @@
 
 Tüm önemli KineDex değişiklikleri bu dosyada belgelenir.
 
+## [1.6.2] - 2026-11-28
+### Changed & Fixed
+- **AsphDex `--engine auto` (Yerel YARA-X + JS Geri Düşüşü) (`kinedex-ecosystem`):** `run_asphdex_static` artık `--engine js` yerine `--engine auto` kullanır; kardeş `Malware-analysis-AsphDex/engine/target/release/engine.exe` mevcut olduğunda tam yerel Rust `YARA-X` taraması (`native-complete`), olmadığında `js-fallback` çalışır.
+- **Paylaşılan Banshee Normalizasyonu & Kilitsiz GUI Suite Korelasyonu (`kinedex-ecosystem`, `kinedex-orchestrator`, `kinedex-gui`):**
+  - `finalize_banshee_summary` ortak yardımcısı hem `run_banshee_behavior` hem GUI arşiv yüklemesinde (`load_history_run`) eksik `sampleSha256`/`eventCount` meta verisini tamamlar ve örneğin kendi SHA-256 hash'ini IOC listesinden temizler.
+  - Orkestratörde paylaşılan `apply_suite_correlation` ve `persist_report_files` yardımcıları eklendi; GUI üzerindeki **Banshee IOC Çıkar ↗** ve **AsphDex Statik Tara ↗** düğmeleri UI iş parçacığını kilitlemeden arka planda çalışır, tamamlandığında `suiteCorrelation` skorunu yeniden hesaplayıp `kinedex-report.json` ile `report.html` çıktısını günceller.
+
 ## [1.6.1] - 2026-11-28
 ### Fixed
 - **Dex Ekosistemi Tam Uyumluluğu (`kinedex-ecosystem`, `kinedex-cli`):**

@@ -100,3 +100,7 @@ KineDex, **Dex Ekosistemi** (AsphDex · KineDex · VespDex · Banshee) içinde d
 
 ## v1.6.1 — Dex Ekosistemi (`VespDex` + `Banshee extract` + `Malware-analysis-AsphDex`) Canlı Entegrasyon Düzeltmesi (Tamamlandı)
 - [x] `kinedex-ecosystem` & `kinedex-cli`: `../Malware-analysis-AsphDex/bin/asphdex.js` keşfi, YARA `ruleName` ayrıştırması, `Banshee v0.3.1` (`extract --json`) alt komut desteği ve self-hash filtreli `suiteCorrelation` doğrulaması
+
+## v1.6.2 — Yerel YARA-X `auto` Motoru & Kilitsiz GUI Suite Korelasyonu (Tamamlandı)
+- [x] `kinedex-ecosystem`: `finalize_banshee_summary` ortak normalizasyonu ve yerel Rust `YARA-X` (`engine.exe`) + JS geri düşüşünü destekleyen `--engine auto`
+- [x] `kinedex-orchestrator` & `kinedex-gui`: Paylaşılan `apply_suite_correlation`/`persist_report_files` yardımcıları, arka plan `Banshee`/`AsphDex` GUI görevleri ve arşiv yüklemesinde tutarlı Banshee IOC temizliği

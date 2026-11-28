@@ -212,13 +212,17 @@ pub fn render_html_report(report: &AnalysisReport, events: &[TelemetryEvent]) ->
                     escape_html(&pe.rwx_sections.join(", "))
                 ));
             }
+            let auth_desc = if pe.has_authenticode {
+                match &pe.authenticode_signer {
+                    Some(signer) => format!("İmzalı ({})", escape_html(signer)),
+                    None => "İmzalı".to_string(),
+                }
+            } else {
+                "İmzasız".to_string()
+            };
             base.push_str(&format!(
                 "<br><strong>Authenticode:</strong> {} · <strong>Exports:</strong> {}",
-                if pe.has_authenticode {
-                    "İmzalı"
-                } else {
-                    "İmzasız"
-                },
+                auth_desc,
                 pe.exports.len()
             ));
             if pe.overlay_bytes > 0 {

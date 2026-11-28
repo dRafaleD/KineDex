@@ -92,6 +92,8 @@ pub struct PeMetadata {
     pub exports: Vec<String>,
     #[serde(default)]
     pub has_authenticode: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authenticode_signer: Option<String>,
     #[serde(default)]
     pub overlay_bytes: u64,
     #[serde(default)]
@@ -181,6 +183,7 @@ pub fn inspect_pe_bytes(bytes: &[u8]) -> PeMetadata {
         export_dll_name: None,
         exports: Vec::new(),
         has_authenticode: false,
+        authenticode_signer: None,
         overlay_bytes: 0,
         overlay_entropy: 0.0,
         rich_hash: None,
@@ -386,20 +389,26 @@ pub fn inspect_pe_bytes(bytes: &[u8]) -> PeMetadata {
     } else {
         (None, Vec::new())
     };
-    let has_authenticode = if let Some((dd_base, num_dd)) = dd_layout
+    let (has_authenticode, authenticode_signer) = if let Some((dd_base, num_dd)) = dd_layout
         && num_dd >= 5
         && dd_base + 40 <= opt_end
     {
         let cert_off = read_u32_le(bytes, dd_base + 32).unwrap_or(0) as usize;
         let cert_size = read_u32_le(bytes, dd_base + 36).unwrap_or(0);
         // Security Directory uses a file offset (not RVA) and WIN_CERTIFICATE header is >= 8 bytes.
-        cert_off != 0
+        let valid = cert_off != 0
             && cert_size >= 8
             && cert_off
                 .checked_add(cert_size as usize)
-                .is_some_and(|end| end <= bytes.len())
+                .is_some_and(|end| end <= bytes.len());
+        let signer = if valid {
+            extract_authenticode_signer(bytes, cert_off, cert_size)
+        } else {
+            None
+        };
+        (valid, signer)
     } else {
-        false
+        (false, None)
     };
     let physical_header_end = if size_of_headers > 0 {
         size_of_headers as usize
@@ -513,7 +522,11 @@ pub fn inspect_pe_bytes(bytes: &[u8]) -> PeMetadata {
         })
         .map(|(sec, _)| sec.name.clone())
         .collect();
-    let masquerade_hint = detect_masquerade_hint(has_authenticode, version_info.as_ref());
+    let masquerade_hint = detect_masquerade_hint(
+        has_authenticode,
+        authenticode_signer.as_deref(),
+        version_info.as_ref(),
+    );
 
     PeMetadata {
         is_pe: true,
@@ -531,6 +544,7 @@ pub fn inspect_pe_bytes(bytes: &[u8]) -> PeMetadata {
         export_dll_name,
         exports,
         has_authenticode,
+        authenticode_signer,
         overlay_bytes,
         overlay_entropy,
         rich_hash,
@@ -580,14 +594,108 @@ fn detect_overlay_payload_type(overlay: &[u8]) -> Option<String> {
     None
 }
 
-fn detect_masquerade_hint(
-    has_authenticode: bool,
-    version_info: Option<&PeVersionInfo>,
-) -> Option<String> {
-    if has_authenticode {
+fn read_x509_attr_strings(blob: &[u8], attr_subid: u8) -> Vec<String> {
+    let oid = [0x06u8, 0x03, 0x55, 0x04, attr_subid];
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos + oid.len() + 3 <= blob.len() && out.len() < 24 {
+        let Some(rel) = blob[pos..].windows(oid.len()).position(|w| w == oid) else {
+            break;
+        };
+        let tag_off = pos + rel + oid.len();
+        pos = pos + rel + 1;
+        let Some(&tag) = blob.get(tag_off) else {
+            break;
+        };
+        let Some(&len_byte) = blob.get(tag_off + 1) else {
+            break;
+        };
+        let str_len = usize::from(len_byte);
+        if !(2..=120).contains(&str_len) {
+            continue;
+        }
+        let Some(val) = blob.get(tag_off + 2..tag_off + 2 + str_len) else {
+            continue;
+        };
+        let parsed = match tag {
+            0x0c | 0x13 | 0x14 | 0x16 => String::from_utf8(val.to_vec()).ok(),
+            0x1e if str_len.is_multiple_of(2) => {
+                let units: Vec<u16> = val
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|p| u16::from_be_bytes(*p))
+                    .collect();
+                String::from_utf16(&units).ok()
+            }
+            _ => None,
+        };
+        if let Some(text) = parsed {
+            let clean = text.trim();
+            if clean.len() >= 2
+                && clean.chars().all(|c| !c.is_control() && c != '\u{fffd}')
+                && !out.iter().any(|existing| existing == clean)
+            {
+                out.push(clean.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Extract leaf Authenticode signer CommonName / Organization from bounded `WIN_CERTIFICATE` DER bytes.
+fn extract_authenticode_signer(bytes: &[u8], cert_off: usize, cert_size: u32) -> Option<String> {
+    let end = cert_off.checked_add(cert_size as usize)?.min(bytes.len());
+    let body_start = cert_off.checked_add(8)?;
+    if body_start >= end {
         return None;
     }
+    let slice = &bytes[body_start..end.min(body_start + 512 * 1024)];
+    let is_ca_or_ts = |s: &str| {
+        let lower = s.to_ascii_lowercase();
+        lower.contains("root")
+            || lower.contains("authority")
+            || lower.contains("timestamp")
+            || lower.contains("pca")
+            || lower.ends_with(" ca")
+    };
+    let cns = read_x509_attr_strings(slice, 0x03);
+    if let Some(leaf_cn) = cns.iter().rfind(|c| !is_ca_or_ts(c)) {
+        return Some(leaf_cn.clone());
+    }
+    if let Some(any_cn) = cns.last() {
+        return Some(any_cn.clone());
+    }
+    let orgs = read_x509_attr_strings(slice, 0x0a);
+    orgs.iter()
+        .rfind(|o| !is_ca_or_ts(o))
+        .or_else(|| orgs.last())
+        .cloned()
+}
+
+fn detect_masquerade_hint(
+    has_authenticode: bool,
+    authenticode_signer: Option<&str>,
+    version_info: Option<&PeVersionInfo>,
+) -> Option<String> {
     let vi = version_info?;
+    if has_authenticode {
+        if let (Some(company), Some(signer)) = (&vi.company_name, authenticode_signer) {
+            let comp_lower = company.to_ascii_lowercase();
+            let signer_lower = signer.to_ascii_lowercase();
+            if (comp_lower.contains("microsoft corporation")
+                || comp_lower.contains("microsoft windows"))
+                && !signer_lower.contains("microsoft")
+            {
+                return Some(format!(
+                    "Signed PE claims CompanyName '{}' but Authenticode signer is '{}'",
+                    company.trim(),
+                    signer
+                ));
+            }
+        }
+        return None;
+    }
     const SYSTEM_BINARIES: &[&str] = &[
         "svchost.exe",
         "lsass.exe",
@@ -1470,6 +1578,74 @@ mod tests {
             meta.masquerade_hint
                 .as_deref()
                 .is_some_and(|h| h.contains("svchost.exe"))
+        );
+    }
+
+    #[test]
+    fn extracts_authenticode_signer_and_flags_mismatched_company() {
+        let mut pe = vec![0u8; 0x900];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
+        pe[0x86..0x88].copy_from_slice(&1u16.to_le_bytes());
+        pe[0x94..0x96].copy_from_slice(&0xf0u16.to_le_bytes());
+        pe[0x98..0x9a].copy_from_slice(&0x020bu16.to_le_bytes());
+        pe[0x98 + 108..0x98 + 112].copy_from_slice(&16u32.to_le_bytes());
+
+        let sec_off = 0x98 + 0xf0;
+        pe[sec_off..sec_off + 5].copy_from_slice(b".rsrc");
+        pe[sec_off + 8..sec_off + 12].copy_from_slice(&0x200u32.to_le_bytes());
+        pe[sec_off + 12..sec_off + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+        pe[sec_off + 16..sec_off + 20].copy_from_slice(&0x200u32.to_le_bytes());
+        pe[sec_off + 20..sec_off + 24].copy_from_slice(&0x400u32.to_le_bytes());
+        pe[sec_off + 36..sec_off + 40].copy_from_slice(&0x4000_0040u32.to_le_bytes());
+
+        // Write Microsoft CompanyName inside .rsrc
+        let mut rsrc = Vec::new();
+        let val_u16: Vec<u16> = "Microsoft Corporation"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let key_u16: Vec<u16> = "CompanyName"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        rsrc.extend_from_slice(&0u16.to_le_bytes());
+        rsrc.extend_from_slice(&(val_u16.len() as u16).to_le_bytes());
+        rsrc.extend_from_slice(&1u16.to_le_bytes());
+        for u in key_u16 {
+            rsrc.extend_from_slice(&u.to_le_bytes());
+        }
+        while rsrc.len() % 4 != 0 {
+            rsrc.push(0);
+        }
+        for u in val_u16 {
+            rsrc.extend_from_slice(&u.to_le_bytes());
+        }
+        pe[0x400..0x400 + rsrc.len()].copy_from_slice(&rsrc);
+
+        // Synthetic WIN_CERTIFICATE at 0x600 containing X.509 CN OID (2.5.4.3)
+        let signer = b"Evil Fake Signer Ltd";
+        let cert_len = (8 + 7 + signer.len()) as u32;
+        pe[0x98 + 112 + 32..0x98 + 112 + 36].copy_from_slice(&0x600u32.to_le_bytes());
+        pe[0x98 + 112 + 36..0x98 + 112 + 40].copy_from_slice(&cert_len.to_le_bytes());
+        pe[0x600..0x604].copy_from_slice(&cert_len.to_le_bytes());
+        pe[0x604..0x606].copy_from_slice(&0x0200u16.to_le_bytes());
+        pe[0x606..0x608].copy_from_slice(&0x0002u16.to_le_bytes());
+        pe[0x608..0x60f].copy_from_slice(&[0x06, 0x03, 0x55, 0x04, 0x03, 0x0c, signer.len() as u8]);
+        pe[0x60f..0x60f + signer.len()].copy_from_slice(signer);
+
+        let meta = inspect_pe_bytes(&pe);
+        assert!(meta.has_authenticode);
+        assert_eq!(
+            meta.authenticode_signer.as_deref(),
+            Some("Evil Fake Signer Ltd")
+        );
+        assert!(
+            meta.masquerade_hint
+                .as_deref()
+                .is_some_and(|h| h.contains("Evil Fake Signer Ltd"))
         );
     }
 }

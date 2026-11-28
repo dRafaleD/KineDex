@@ -173,6 +173,9 @@ pub fn render_markdown_summary(report: &AnalysisReport) -> String {
             pe.mitigations.dep_nx,
             pe.mitigations.cfg
         );
+        if let Some(signer) = &pe.authenticode_signer {
+            let _ = writeln!(out, "- **Authenticode İmzacı:** `{signer}`");
+        }
         if let Some(ep_sec) = &pe.ep_section {
             let _ = writeln!(
                 out,
@@ -1414,6 +1417,7 @@ mod tests {
             export_dll_name: None,
             exports: Vec::new(),
             has_authenticode: false,
+            authenticode_signer: None,
             overlay_bytes: 0,
             overlay_entropy: 0.0,
             rich_hash: None,

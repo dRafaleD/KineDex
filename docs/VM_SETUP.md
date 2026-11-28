@@ -47,13 +47,19 @@ Host üzerinden analiz (Hyper-V — `--listen` Host IP'sinden DNS `:53`, HTTP `:
   --vespdex
 ```
 
-## 4. QEMU (.qcow2 + QMP Yaşam Döngüsü) Seçeneği
+## 4. QEMU (`guestfwd`, `-snapshot` Overlay & QMP Yaşam Döngüsü) Seçeneği
 
-QEMU backend'i kullanırken `qemu-img snapshot -a clean-base <disk.qcow2>` ile temiz duruma döner ve opsiyonel `--qemu-qmp 127.0.0.1:4444` verildiğinde VM'i `-qmp tcp:127.0.0.1:4444,server,nowait` ile başlatıp analiz sonunda QMP `quit` komutuyla düzenli kapatır (`restrict=on` izole kullanıcı ağı aktif).
+QEMU backend'i kullanırken `qemu-img snapshot -a clean-base <disk.qcow2>` ile temiz duruma döner ve ağ izolasyonu için `-netdev user,id=net0,restrict=on` etkinleştirilir. Orkestratör oturum başlangıcında QEMU konuğu (`10.0.2.2`) ile Host arasında otomatik olarak yalnızca **Agent (`9440`)**, **HTTP (`80`)** ve **TLS (`443`)** `guestfwd` kanallarını açar (harici internet trafiği tamamen kapalı kalır). VM içinde `kinedex-agent.exe` şu parametrelerle başlatılabilir:
+
+```cmd
+C:\KineDex\kinedex-agent.exe --host 10.0.2.2:9440 --i-am-inside-isolated-vm
+```
+
+`--qemu-overlay` bayrağı (veya GUI **VM & Ayarlar** -> *QEMU Geçici Disk Overlay*) seçildiğinde QEMU `-snapshot` modunda açılır ve ana `.qcow2` diski hiç değiştirilmeden geçici overlay üzerinde çalışır. `--qemu-qmp 127.0.0.1:4444` verildiğinde ise analiz sonunda QMP `quit` komutuyla VM düzenli kapatılır. `kinedex doctor --backend hyperv|qemu|vbox` ön-kontrolü ayrıca Hyper-V sanal anahtarlarının **`Internal`** tipte ve VirtualBox ağ kartlarının **`hostonly`/`intnet`** modunda olduğunu zorunlu kılar.
 
 ```powershell
-.\target\release\kinedex.exe doctor --backend qemu --qemu-disk C:\vms\win11-sandbox.qcow2 --qemu-qmp 127.0.0.1:4444
-.\target\release\kinedex.exe analyze .\ornek.exe --backend qemu --profile quick --qemu-disk C:\vms\win11-sandbox.qcow2 --qemu-qmp 127.0.0.1:4444
+.\target\release\kinedex.exe doctor --backend qemu --qemu-disk C:\vms\win11-sandbox.qcow2 --qemu-qmp 127.0.0.1:4444 --qemu-overlay
+.\target\release\kinedex.exe analyze .\ornek.exe --backend qemu --profile quick --qemu-disk C:\vms\win11-sandbox.qcow2 --qemu-qmp 127.0.0.1:4444 --qemu-overlay
 ```
 
 Analiz bittiğinde veya zaman aşımına uğradığında KineDex VM'i kapatır ve otomatik olarak `clean-base` snapshot'ına geri döner.

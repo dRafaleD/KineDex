@@ -8,7 +8,7 @@ use kinedex_ecosystem::{
     generate_vespdex_behavior_report, run_asphdex_static, run_banshee_behavior, sanitize_case_id,
     serialize_vespdex_capture,
 };
-use kinedex_network::{NetworkMode, SinkholeConfig, start_sinkhole};
+use kinedex_network::{NetworkMode, SinkholeConfig, SinkholeHandle, start_sinkhole};
 use kinedex_protocol::{
     EventKind, ExecutionPolicy, MAX_ARTIFACT_BYTES, MAX_ARTIFACTS_PER_RUN, MAX_BATCH_EVENTS,
     MAX_CONSOLE_BYTES_PER_RUN, MAX_CONSOLE_CHUNK_BYTES, MAX_SCREENSHOT_BYTES,
@@ -158,6 +158,57 @@ pub fn resolve_sinkhole_config(
         pcap_path,
         ..Default::default()
     }
+}
+
+/// Derive effective per-session VM configuration, wiring safe QEMU usernet `guestfwd` channels.
+pub fn resolve_vm_config_for_session(
+    req: &AnalysisRequest,
+    listen_addr: SocketAddr,
+    sink: &SinkholeHandle,
+) -> VmConfig {
+    let mut cfg = req.vm_config.clone();
+    if req.backend != VmBackendKind::Qemu {
+        return cfg;
+    }
+
+    let guest_gateway = "10.0.2.2";
+    let host_ip_for = |addr: SocketAddr| -> std::net::Ipv4Addr {
+        match addr.ip() {
+            std::net::IpAddr::V4(v4) if !v4.is_unspecified() => v4,
+            _ => std::net::Ipv4Addr::LOCALHOST,
+        }
+    };
+
+    let mut forwards = cfg.qemu_guest_forwards.clone();
+    let mut push_unique = |rule: String| {
+        if !forwards.iter().any(|existing| existing == &rule) {
+            forwards.push(rule);
+        }
+    };
+
+    let agent_host_ip = host_ip_for(listen_addr);
+    push_unique(format!(
+        "tcp:{guest_gateway}:9440-tcp:{agent_host_ip}:{}",
+        listen_addr.port()
+    ));
+
+    if let Some(http_addr) = sink.http_addr {
+        let http_host_ip = host_ip_for(http_addr);
+        push_unique(format!(
+            "tcp:{guest_gateway}:80-tcp:{http_host_ip}:{}",
+            http_addr.port()
+        ));
+    }
+    if let Some(tls_addr) = sink.tls_addr {
+        let tls_host_ip = host_ip_for(tls_addr);
+        push_unique(format!(
+            "tcp:{guest_gateway}:443-tcp:{tls_host_ip}:{}",
+            tls_addr.port()
+        ));
+    }
+
+    cfg.qemu_guest_forwards = forwards;
+    cfg
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -349,15 +400,17 @@ impl Orchestrator {
             }
         };
 
+        let effective_vm_config = resolve_vm_config_for_session(&req, listen_addr, &sink_handle);
+
         emit_event(
             &live_tx,
             OrchestratorEvent::StageChanged(AnalysisStage::StartingVm),
         );
-        if let Err(err) = backend.start(&req.vm_config).await {
+        if let Err(err) = backend.start(&effective_vm_config).await {
             sink_handle.shutdown();
-            let _ = backend.stop(&req.vm_config).await;
-            if req.vm_config.revert_after_run {
-                let _ = backend.restore_snapshot(&req.vm_config).await;
+            let _ = backend.stop(&effective_vm_config).await;
+            if effective_vm_config.revert_after_run {
+                let _ = backend.restore_snapshot(&effective_vm_config).await;
             }
             return Err(err.into());
         }
@@ -390,9 +443,9 @@ impl Orchestrator {
             OrchestratorEvent::StageChanged(AnalysisStage::StoppingVm),
         );
         sink_handle.shutdown();
-        let _ = backend.stop(&req.vm_config).await;
-        if req.vm_config.revert_after_run {
-            let _ = backend.restore_snapshot(&req.vm_config).await;
+        let _ = backend.stop(&effective_vm_config).await;
+        if effective_vm_config.revert_after_run {
+            let _ = backend.restore_snapshot(&effective_vm_config).await;
         }
 
         let SessionResult {
@@ -1399,5 +1452,42 @@ mod tests {
             Some(SocketAddr::from(([192, 168, 56, 1], 443)))
         );
         assert_eq!(hv_cfg.sinkhole_ip, std::net::Ipv4Addr::new(192, 168, 56, 1));
+    }
+
+    #[tokio::test]
+    async fn resolve_vm_config_for_qemu_wires_guest_forwards() {
+        let (sink_tx, _sink_rx) = mpsc::channel(8);
+        let sink = start_sinkhole(
+            SinkholeConfig {
+                mode: NetworkMode::HostOnlySinkhole,
+                tls_bind_addr: Some(SocketAddr::from(([127, 0, 0, 1], 0))),
+                ..Default::default()
+            },
+            sink_tx,
+        )
+        .await
+        .expect("start sinkhole");
+
+        let mut req =
+            AnalysisRequest::dry_run_default(PathBuf::from("sample.exe"), PathBuf::from("./runs"));
+        req.backend = VmBackendKind::Qemu;
+        let agent_addr = SocketAddr::from(([127, 0, 0, 1], 9445));
+        let eff = resolve_vm_config_for_session(&req, agent_addr, &sink);
+        assert!(
+            eff.qemu_guest_forwards
+                .iter()
+                .any(|f| f == "tcp:10.0.2.2:9440-tcp:127.0.0.1:9445")
+        );
+        assert!(
+            eff.qemu_guest_forwards
+                .iter()
+                .any(|f| f.starts_with("tcp:10.0.2.2:80-tcp:127.0.0.1:"))
+        );
+        assert!(
+            eff.qemu_guest_forwards
+                .iter()
+                .any(|f| f.starts_with("tcp:10.0.2.2:443-tcp:127.0.0.1:"))
+        );
+        sink.shutdown();
     }
 }

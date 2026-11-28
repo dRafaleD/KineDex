@@ -69,6 +69,10 @@ pub struct VmConfig {
     pub qemu_disk_image: Option<String>,
     #[serde(default)]
     pub qemu_qmp_addr: Option<String>,
+    #[serde(default)]
+    pub qemu_guest_forwards: Vec<String>,
+    #[serde(default)]
+    pub qemu_ephemeral_overlay: bool,
 }
 
 impl Default for VmConfig {
@@ -81,6 +85,8 @@ impl Default for VmConfig {
             qemu_binary: None,
             qemu_disk_image: None,
             qemu_qmp_addr: None,
+            qemu_guest_forwards: Vec::new(),
+            qemu_ephemeral_overlay: false,
         }
     }
 }
@@ -207,8 +213,8 @@ pub async fn verify_vm_prerequisites(kind: VmBackendKind, cfg: &VmConfig) -> VmH
         VmBackendKind::DryRun => DryRunBackend.healthcheck().await,
         VmBackendKind::HyperV => {
             let script = format!(
-                "$vm = Get-VM -Name '{}' -ErrorAction Stop; $snap = Get-VMSnapshot -VMName '{}' -Name '{}' -ErrorAction Stop; Write-Output ('OK state=' + $vm.State + ' snap=' + $snap.Name)",
-                cfg.vm_name, cfg.vm_name, cfg.snapshot_name
+                "$vm = Get-VM -Name '{}' -ErrorAction Stop; $snap = Get-VMSnapshot -VMName '{}' -Name '{}' -ErrorAction Stop; $nics = @(Get-VMNetworkAdapter -VMName '{}' -ErrorAction SilentlyContinue | ForEach-Object {{ if (-not $_.SwitchName) {{ 'Disconnected:Internal' }} else {{ $sw = Get-VMSwitch -Name $_.SwitchName -ErrorAction SilentlyContinue; $st = if ($sw) {{ $sw.SwitchType }} else {{ 'Unknown' }}; \"$($_.SwitchName):$st\" }} }}); $nicStr = if ($nics.Count -eq 0) {{ 'none' }} else {{ $nics -join ',' }}; Write-Output ('OK state=' + $vm.State + ' snap=' + $snap.Name + ' nics=' + $nicStr)",
+                cfg.vm_name, cfg.vm_name, cfg.snapshot_name, cfg.vm_name
             );
             match run_cmd(
                 "powershell.exe",
@@ -216,10 +222,17 @@ pub async fn verify_vm_prerequisites(kind: VmBackendKind, cfg: &VmConfig) -> VmH
             )
             .await
             {
-                Ok(out) => VmHealth {
-                    backend: kind,
-                    available: true,
-                    detail: format!("Hyper-V pre-flight passed: {out}"),
+                Ok(out) => match parse_hyperv_preflight_output(&out) {
+                    Ok(summary) => VmHealth {
+                        backend: kind,
+                        available: true,
+                        detail: summary,
+                    },
+                    Err(reason) => VmHealth {
+                        backend: kind,
+                        available: false,
+                        detail: reason,
+                    },
                 },
                 Err(err) => VmHealth {
                     backend: kind,
@@ -243,9 +256,7 @@ pub async fn verify_vm_prerequisites(kind: VmBackendKind, cfg: &VmConfig) -> VmH
                     detail: format!("QEMU disk image not found: {disk}"),
                 };
             }
-            if let Some(qmp) = cfg.qemu_qmp_addr.as_deref()
-                && let Err(err) = validate_qmp_addr(qmp, &cfg.vm_name, &cfg.snapshot_name)
-            {
+            if let Err(err) = build_qemu_launch_args(cfg) {
                 return VmHealth {
                     backend: kind,
                     available: false,
@@ -254,21 +265,47 @@ pub async fn verify_vm_prerequisites(kind: VmBackendKind, cfg: &VmConfig) -> VmH
             }
             let base = QemuBackend.healthcheck().await;
             if base.available {
+                let mode = if cfg.qemu_ephemeral_overlay {
+                    "ephemeral-snapshot"
+                } else {
+                    "qcow2-snapshot"
+                };
                 VmHealth {
                     backend: kind,
                     available: true,
-                    detail: format!("{} | disk ready: {disk}", base.detail),
+                    detail: format!("{} | disk ready ({mode}): {disk}", base.detail),
                 }
             } else {
                 base
             }
         }
         VmBackendKind::VirtualBox => match run_cmd("VBoxManage", &["list", "vms"]).await {
-            Ok(out) if out.contains(&cfg.vm_name) => VmHealth {
-                backend: kind,
-                available: true,
-                detail: format!("VirtualBox VM '{}' registered", cfg.vm_name),
-            },
+            Ok(out) if out.contains(&cfg.vm_name) => {
+                match run_cmd(
+                    "VBoxManage",
+                    &["showvminfo", &cfg.vm_name, "--machinereadable"],
+                )
+                .await
+                {
+                    Ok(info) => match parse_vbox_isolation_info(&info, &cfg.snapshot_name) {
+                        Ok(detail) => VmHealth {
+                            backend: kind,
+                            available: true,
+                            detail: format!("VirtualBox VM '{}' {detail}", cfg.vm_name),
+                        },
+                        Err(reason) => VmHealth {
+                            backend: kind,
+                            available: false,
+                            detail: reason,
+                        },
+                    },
+                    Err(err) => VmHealth {
+                        backend: kind,
+                        available: false,
+                        detail: format!("VirtualBox VM inspection failed: {err}"),
+                    },
+                }
+            }
             Ok(_) => VmHealth {
                 backend: kind,
                 available: false,
@@ -284,6 +321,156 @@ pub async fn verify_vm_prerequisites(kind: VmBackendKind, cfg: &VmConfig) -> VmH
             },
         },
     }
+}
+
+/// Verify that Hyper-V pre-flight output reports no External or non-Internal bridged switches.
+pub fn parse_hyperv_preflight_output(out: &str) -> Result<String, String> {
+    let trimmed = out.trim();
+    if let Some(nics_part) = trimmed
+        .split_whitespace()
+        .find_map(|tok| tok.strip_prefix("nics="))
+        && nics_part != "none"
+    {
+        for nic in nics_part.split(',').filter(|s| !s.is_empty()) {
+            let (switch_name, switch_type) = nic.split_once(':').unwrap_or((nic, "Unknown"));
+            if !switch_type.eq_ignore_ascii_case("Internal") {
+                return Err(format!(
+                    "Hyper-V isolation blocked: NIC switch '{switch_name}' has type '{switch_type}' (expected Internal). Run scripts/setup-hyperv-sandbox.ps1 first."
+                ));
+            }
+        }
+    }
+    Ok(format!("Hyper-V pre-flight passed: {trimmed}"))
+}
+
+/// Verify VirtualBox VM NIC isolation (`hostonly`/`intnet`/`none`) and snapshot existence.
+pub fn parse_vbox_isolation_info(showvminfo_out: &str, snapshot_name: &str) -> Result<String, String> {
+    let mut nics = Vec::new();
+    let mut snapshots = Vec::new();
+    for line in showvminfo_out.lines() {
+        let trimmed = line.trim();
+        if let Some((key, val)) = trimmed.split_once('=') {
+            let clean_val = val.trim_matches('"');
+            if key.starts_with("nic")
+                && key.len() == 4
+                && key.as_bytes()[3].is_ascii_digit()
+                && !matches!(clean_val, "none" | "null" | "")
+            {
+                if matches!(
+                    clean_val.to_ascii_lowercase().as_str(),
+                    "nat" | "natnetwork" | "bridged"
+                ) {
+                    return Err(format!(
+                        "VirtualBox isolation blocked: {key}={clean_val} allows external network access; switch to hostonly or intnet."
+                    ));
+                }
+                nics.push(format!("{key}={clean_val}"));
+            } else if key.starts_with("SnapshotName") {
+                snapshots.push(clean_val.to_string());
+            }
+        }
+    }
+    if !snapshot_name.trim().is_empty() && !snapshots.iter().any(|s| s == snapshot_name) {
+        return Err(format!(
+            "VirtualBox snapshot '{snapshot_name}' not found on VM"
+        ));
+    }
+    let nic_desc = if nics.is_empty() {
+        "nics=none".to_string()
+    } else {
+        nics.join(",")
+    };
+    Ok(format!("isolated ({nic_desc}, snap={snapshot_name})"))
+}
+
+/// Validate a QEMU `guestfwd` specification (`tcp:10.0.2.2:9440-tcp:127.0.0.1:9440`).
+pub fn validate_qemu_guest_forward(raw: &str) -> Result<String, VmError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 || trimmed.contains([' ', ',', ';', '"', '\'']) {
+        return Err(VmError::InvalidConfig {
+            vm_name: "qemu".to_string(),
+            snapshot_name: "netdev".to_string(),
+            reason: format!("invalid qemu_guest_forward '{raw}'"),
+        });
+    }
+    let parse_ep = |side: &str| -> bool {
+        let mut parts = side.split(':');
+        let (Some(proto), Some(ip_str), Some(port_str), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return false;
+        };
+        matches!(proto, "tcp" | "udp")
+            && ip_str.parse::<std::net::Ipv4Addr>().is_ok()
+            && port_str.parse::<u16>().is_ok_and(|p| p > 0)
+    };
+    let Some((left, right)) = trimmed.split_once('-') else {
+        return Err(VmError::InvalidConfig {
+            vm_name: "qemu".to_string(),
+            snapshot_name: "netdev".to_string(),
+            reason: format!("qemu_guest_forward '{raw}' must be <proto:ip:port>-<proto:ip:port>"),
+        });
+    };
+    if !parse_ep(left) || !parse_ep(right) {
+        return Err(VmError::InvalidConfig {
+            vm_name: "qemu".to_string(),
+            snapshot_name: "netdev".to_string(),
+            reason: format!("qemu_guest_forward '{raw}' has invalid endpoint address or port"),
+        });
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Build an isolated QEMU `-netdev user,id=net0,restrict=on[,guestfwd=...]` string.
+pub fn build_qemu_netdev_arg(cfg: &VmConfig) -> Result<String, VmError> {
+    let mut netdev = "user,id=net0,restrict=on".to_string();
+    let mut seen = Vec::new();
+    for raw in &cfg.qemu_guest_forwards {
+        let fwd = validate_qemu_guest_forward(raw)?;
+        if !seen.contains(&fwd) {
+            netdev.push_str(",guestfwd=");
+            netdev.push_str(&fwd);
+            seen.push(fwd);
+        }
+    }
+    Ok(netdev)
+}
+
+/// Build validated `qemu-system-x86_64` launch arguments including isolated sinkhole forwarding.
+pub fn build_qemu_launch_args(cfg: &VmConfig) -> Result<Vec<String>, VmError> {
+    validate_identifier(&cfg.vm_name, "vm_name", &cfg.vm_name, &cfg.snapshot_name)?;
+    let disk = cfg
+        .qemu_disk_image
+        .as_deref()
+        .ok_or_else(|| VmError::InvalidConfig {
+            vm_name: cfg.vm_name.clone(),
+            snapshot_name: cfg.snapshot_name.clone(),
+            reason: "qemu_disk_image path is required for QEMU launch".to_string(),
+        })?;
+    let netdev = build_qemu_netdev_arg(cfg)?;
+    let mut args = vec![
+        "-name".to_string(),
+        cfg.vm_name.clone(),
+        "-m".to_string(),
+        "4096".to_string(),
+        "-smp".to_string(),
+        "2".to_string(),
+        "-hda".to_string(),
+        disk.to_string(),
+        "-netdev".to_string(),
+        netdev,
+        "-device".to_string(),
+        "e1000,netdev=net0".to_string(),
+    ];
+    if cfg.qemu_ephemeral_overlay {
+        args.push("-snapshot".to_string());
+    }
+    if let Some(qmp_raw) = cfg.qemu_qmp_addr.as_deref() {
+        let qmp_addr = validate_qmp_addr(qmp_raw, &cfg.vm_name, &cfg.snapshot_name)?;
+        args.push("-qmp".to_string());
+        args.push(format!("tcp:{qmp_addr},server,nowait"));
+    }
+    Ok(args)
 }
 
 fn validate_qmp_addr(raw: &str, vm_name: &str, snapshot_name: &str) -> Result<SocketAddr, VmError> {
@@ -591,34 +778,8 @@ impl VmBackend for QemuBackend {
 
     fn start<'a>(&'a self, cfg: &'a VmConfig) -> BoxFuture<'a, Result<(), VmError>> {
         Box::pin(async move {
-            let disk = cfg
-                .qemu_disk_image
-                .as_deref()
-                .ok_or_else(|| VmError::InvalidConfig {
-                    vm_name: cfg.vm_name.clone(),
-                    snapshot_name: cfg.snapshot_name.clone(),
-                    reason: "qemu_disk_image path is required for QEMU launch".to_string(),
-                })?;
+            let args = build_qemu_launch_args(cfg)?;
             let bin = cfg.qemu_binary.as_deref().unwrap_or("qemu-system-x86_64");
-            let mut args = vec![
-                "-name".to_string(),
-                cfg.vm_name.clone(),
-                "-m".to_string(),
-                "4096".to_string(),
-                "-smp".to_string(),
-                "2".to_string(),
-                "-hda".to_string(),
-                disk.to_string(),
-                "-netdev".to_string(),
-                "user,id=net0,restrict=on".to_string(),
-                "-device".to_string(),
-                "e1000,netdev=net0".to_string(),
-            ];
-            if let Some(qmp_raw) = cfg.qemu_qmp_addr.as_deref() {
-                let qmp_addr = validate_qmp_addr(qmp_raw, &cfg.vm_name, &cfg.snapshot_name)?;
-                args.push("-qmp".to_string());
-                args.push(format!("tcp:{qmp_addr},server,nowait"));
-            }
             // Launch detached QEMU instance with isolated user-mode restrict=on network.
             Command::new(bin)
                 .args(&args)
@@ -724,5 +885,55 @@ mod tests {
         assert!(!health.available);
         let dry = verify_vm_prerequisites(VmBackendKind::DryRun, &VmConfig::default()).await;
         assert!(dry.available);
+    }
+
+    #[test]
+    fn qemu_launch_args_include_guestfwd_and_ephemeral_snapshot() {
+        let cfg = VmConfig {
+            qemu_disk_image: Some("C:\\vms\\win11.qcow2".to_string()),
+            qemu_qmp_addr: Some("127.0.0.1:4444".to_string()),
+            qemu_guest_forwards: vec![
+                "tcp:10.0.2.2:9440-tcp:127.0.0.1:9440".to_string(),
+                "tcp:10.0.2.2:80-tcp:127.0.0.1:8080".to_string(),
+            ],
+            qemu_ephemeral_overlay: true,
+            ..Default::default()
+        };
+        let args = build_qemu_launch_args(&cfg).expect("valid qemu launch args");
+        assert!(args.contains(&"-snapshot".to_string()));
+        let netdev = args.iter().find(|a| a.starts_with("user,id=net0")).unwrap();
+        assert!(netdev.contains("restrict=on"));
+        assert!(netdev.contains("guestfwd=tcp:10.0.2.2:9440-tcp:127.0.0.1:9440"));
+        assert!(netdev.contains("guestfwd=tcp:10.0.2.2:80-tcp:127.0.0.1:8080"));
+
+        let bad_fwd = VmConfig {
+            qemu_disk_image: Some("win11.qcow2".to_string()),
+            qemu_guest_forwards: vec!["tcp:10.0.2.2:9440-cmd:evil".to_string()],
+            ..Default::default()
+        };
+        assert!(build_qemu_launch_args(&bad_fwd).is_err());
+    }
+
+    #[test]
+    fn hyperv_and_vbox_isolation_parsers_block_external_bridging() {
+        assert!(
+            parse_hyperv_preflight_output(
+                "OK state=Off snap=clean-base nics=KineDex-Isolated:Internal"
+            )
+            .is_ok()
+        );
+        assert!(
+            parse_hyperv_preflight_output(
+                "OK state=Running snap=clean-base nics=Default Switch:External"
+            )
+            .is_err()
+        );
+
+        let safe_vbox = "nic1=\"hostonly\"\nSnapshotName=\"clean-base\"\n";
+        assert!(parse_vbox_isolation_info(safe_vbox, "clean-base").is_ok());
+
+        let unsafe_vbox = "nic1=\"bridged\"\nSnapshotName=\"clean-base\"\n";
+        assert!(parse_vbox_isolation_info(unsafe_vbox, "clean-base").is_err());
+        assert!(parse_vbox_isolation_info(safe_vbox, "missing-snap").is_err());
     }
 }

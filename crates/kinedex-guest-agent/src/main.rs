@@ -565,7 +565,8 @@ mod tests {
         assert_eq!(dll_cmd.as_std().get_program(), "rundll32.exe");
         assert!(dll_line.contains(",DllRegisterServer"));
 
-        let (cpl_cmd, cpl_line) = build_guest_sample_command(Path::new(r"C:\Sandbox\applet.cpl"), &[]);
+        let (cpl_cmd, cpl_line) =
+            build_guest_sample_command(Path::new(r"C:\Sandbox\applet.cpl"), &[]);
         assert_eq!(cpl_cmd.as_std().get_program(), "control.exe");
         assert!(cpl_line.contains("applet.cpl"));
 

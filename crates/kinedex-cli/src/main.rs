@@ -1191,7 +1191,10 @@ fn print_doctor_report(report: &DoctorReport) {
         println!("[YOK    ] Banshee CLI (extract/behavior) bulunamadı");
     }
     for stale in &tools.banshee_stale_candidates {
-        println!("[ESKİ   ] Banshee (extract/behavior yok): {}", stale.display());
+        println!(
+            "[ESKİ   ] Banshee (extract/behavior yok): {}",
+            stale.display()
+        );
     }
     if let (Some(node), Some(asph)) = (&tools.node_bin, &tools.asphdex_cli) {
         println!(

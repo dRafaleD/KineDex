@@ -344,7 +344,10 @@ pub fn parse_hyperv_preflight_output(out: &str) -> Result<String, String> {
 }
 
 /// Verify VirtualBox VM NIC isolation (`hostonly`/`intnet`/`none`) and snapshot existence.
-pub fn parse_vbox_isolation_info(showvminfo_out: &str, snapshot_name: &str) -> Result<String, String> {
+pub fn parse_vbox_isolation_info(
+    showvminfo_out: &str,
+    snapshot_name: &str,
+) -> Result<String, String> {
     let mut nics = Vec::new();
     let mut snapshots = Vec::new();
     for line in showvminfo_out.lines() {

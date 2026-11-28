@@ -490,22 +490,25 @@ pub fn decode_obfuscated_literals(text: &str) -> Vec<DecodedPayload> {
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
 
-    for raw_tok in text.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ';' | ',' | ')' | '(')) {
+    for raw_tok in
+        text.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ';' | ',' | ')' | '('))
+    {
         let tok = raw_tok.trim();
         if tok.len() < 20 {
             continue;
         }
-        let hex_candidate = if let Some(rest) = tok.strip_prefix("0x").or_else(|| tok.strip_prefix("0X")) {
-            rest.chars().all(|c| c.is_ascii_hexdigit()).then(|| rest.to_string())
-        } else if tok.contains("\\x") || tok.contains("\\X") {
-            let stripped: String = tok
-                .replace("\\x", "")
-                .replace("\\X", "");
-            (stripped.len() >= 24 && stripped.chars().all(|c| c.is_ascii_hexdigit()))
-                .then_some(stripped)
-        } else {
-            None
-        };
+        let hex_candidate =
+            if let Some(rest) = tok.strip_prefix("0x").or_else(|| tok.strip_prefix("0X")) {
+                rest.chars()
+                    .all(|c| c.is_ascii_hexdigit())
+                    .then(|| rest.to_string())
+            } else if tok.contains("\\x") || tok.contains("\\X") {
+                let stripped: String = tok.replace("\\x", "").replace("\\X", "");
+                (stripped.len() >= 24 && stripped.chars().all(|c| c.is_ascii_hexdigit()))
+                    .then_some(stripped)
+            } else {
+                None
+            };
         if let Some(hex_str) = hex_candidate
             && let Some(raw_bytes) = decode_hex_bytes(&hex_str)
             && let Some(decoded) = decode_utf16le_or_utf8_text(&raw_bytes)
@@ -1635,7 +1638,10 @@ fn classify_capabilities(findings: &[BehavioralFinding]) -> Vec<String> {
             caps.insert("Credential Harvesting".to_string());
         } else if code.starts_with("T1033") || code.starts_with("T1087") {
             caps.insert("Host & Domain Discovery".to_string());
-        } else if code.starts_with("T1218") || code.starts_with("T1127") || code.starts_with("T1202") {
+        } else if code.starts_with("T1218")
+            || code.starts_with("T1127")
+            || code.starts_with("T1202")
+        {
             caps.insert("Signed Binary Proxy Execution (LOLBin)".to_string());
         }
     }
@@ -2973,8 +2979,7 @@ mod tests {
                 .any(|d| d.source == "hex-payload" && d.decoded_text == "http://evil.test/s.ps1")
         );
         assert!(rep.decoded_commands.iter().any(|d| {
-            d.source == "reversed-string-stager"
-                && d.decoded_text == "https://c2.evil.test/stage2"
+            d.source == "reversed-string-stager" && d.decoded_text == "https://c2.evil.test/stage2"
         }));
         assert!(rep.tags.contains(&"obfuscation".to_string()));
     }

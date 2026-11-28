@@ -179,7 +179,11 @@ pub fn evaluate_dynamic_rules(
                     EventKind::DnsQuery => format!("DNS: {}", item_prep.event.detail),
                     EventKind::NetworkConnection => format!("NET: {}", item_prep.event.detail),
                     _ if norm_hit => {
-                        let norm = item_prep.deobf.as_ref().map(|(s, _)| s.as_str()).unwrap_or("");
+                        let norm = item_prep
+                            .deobf
+                            .as_ref()
+                            .map(|(s, _)| s.as_str())
+                            .unwrap_or("");
                         format!("{} [deobf: {norm}]", item_prep.event.detail)
                     }
                     _ => item_prep.event.detail.clone(),
@@ -385,7 +389,10 @@ mod tests {
         assert!(ids.contains(&"KDX-DYN-051"));
         assert!(ids.contains(&"KDX-DYN-052"));
         assert!(ids.contains(&"KDX-DYN-053"));
-        let vss = findings.iter().find(|f| f.rule_id == "KDX-DYN-004").unwrap();
+        let vss = findings
+            .iter()
+            .find(|f| f.rule_id == "KDX-DYN-004")
+            .unwrap();
         assert!(
             vss.evidence
                 .iter()

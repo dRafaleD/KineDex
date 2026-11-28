@@ -567,13 +567,16 @@ pub fn render_pe_and_strings(app: &mut KineDexApp, ui: &mut egui::Ui) {
                 ));
             }
             if pe.is_pe {
+                let auth_text = if pe.has_authenticode {
+                    match &pe.authenticode_signer {
+                        Some(signer) => format!("{} ({signer})", t(lang, "İmzalı", "Signed")),
+                        None => t(lang, "İmzalı", "Signed").to_string(),
+                    }
+                } else {
+                    t(lang, "İmzasız", "Unsigned").to_string()
+                };
                 ui.monospace(format!(
-                    "AuthCode  : {} | Exports: {} | Delay-IAT: {} DLL",
-                    if pe.has_authenticode {
-                        t(lang, "İmzalı", "Signed")
-                    } else {
-                        t(lang, "İmzasız", "Unsigned")
-                    },
+                    "AuthCode  : {auth_text} | Exports: {} | Delay-IAT: {} DLL",
                     pe.exports.len(),
                     pe.delay_imports.len()
                 ));

@@ -110,6 +110,7 @@ pub struct KineDexApp {
     pub snapshot_name: String,
     pub qemu_disk_image: String,
     pub qemu_qmp_addr: String,
+    pub qemu_ephemeral_overlay: bool,
     pub agent_listen_addr: String,
     pub sinkhole_ip: String,
     pub timeout_secs: u64,
@@ -212,6 +213,7 @@ impl KineDexApp {
             snapshot_name: cfg.snapshot_name,
             qemu_disk_image: cfg.qemu_disk_image,
             qemu_qmp_addr: cfg.qemu_qmp_addr,
+            qemu_ephemeral_overlay: cfg.qemu_ephemeral_overlay,
             agent_listen_addr: cfg.agent_listen_addr,
             sinkhole_ip: cfg.sinkhole_ip,
             timeout_secs: cfg.timeout_secs,
@@ -377,6 +379,7 @@ impl KineDexApp {
             output_dir: self.output_dir.clone(),
             qemu_disk_image: self.qemu_disk_image.clone(),
             qemu_qmp_addr: self.qemu_qmp_addr.clone(),
+            qemu_ephemeral_overlay: self.qemu_ephemeral_overlay,
             agent_listen_addr: self.agent_listen_addr.clone(),
             sinkhole_ip: self.sinkhole_ip.clone(),
         }
@@ -393,6 +396,7 @@ impl KineDexApp {
             snapshot_name: self.snapshot_name.clone(),
             qemu_disk_image: opt(&self.qemu_disk_image),
             qemu_qmp_addr: opt(&self.qemu_qmp_addr),
+            qemu_ephemeral_overlay: self.qemu_ephemeral_overlay,
             ..Default::default()
         }
     }

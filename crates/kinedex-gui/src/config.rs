@@ -28,6 +28,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub qemu_qmp_addr: String,
     #[serde(default)]
+    pub qemu_ephemeral_overlay: bool,
+    #[serde(default)]
     pub agent_listen_addr: String,
     #[serde(default)]
     pub sinkhole_ip: String,
@@ -49,6 +51,7 @@ impl Default for AppConfig {
             output_dir: default_output_dir(),
             qemu_disk_image: String::new(),
             qemu_qmp_addr: String::new(),
+            qemu_ephemeral_overlay: false,
             agent_listen_addr: String::new(),
             sinkhole_ip: String::new(),
         }

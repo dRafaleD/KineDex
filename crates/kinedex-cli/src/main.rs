@@ -114,6 +114,8 @@ enum Commands {
         #[arg(long)]
         qemu_qmp: Option<String>,
         #[arg(long)]
+        qemu_overlay: bool,
+        #[arg(long)]
         timeout: Option<u64>,
         #[arg(long, default_value = "./runs")]
         out: PathBuf,
@@ -166,6 +168,8 @@ enum Commands {
         qemu_disk: Option<String>,
         #[arg(long)]
         qemu_qmp: Option<String>,
+        #[arg(long)]
+        qemu_overlay: bool,
         /// Emit machine-readable JSON health & ecosystem report
         #[arg(long)]
         json: bool,
@@ -198,6 +202,8 @@ enum Commands {
         qemu_disk: Option<String>,
         #[arg(long)]
         qemu_qmp: Option<String>,
+        #[arg(long)]
+        qemu_overlay: bool,
         #[arg(long)]
         timeout: Option<u64>,
         #[arg(long, default_value = "./runs")]
@@ -315,6 +321,7 @@ async fn main() -> Result<()> {
             snapshot,
             qemu_disk,
             qemu_qmp,
+            qemu_overlay,
             timeout,
             out,
             case_id,
@@ -347,6 +354,7 @@ async fn main() -> Result<()> {
                     snapshot_name: snapshot,
                     qemu_disk_image: qemu_disk.filter(|s| !s.trim().is_empty()),
                     qemu_qmp_addr: qemu_qmp.filter(|s| !s.trim().is_empty()),
+                    qemu_ephemeral_overlay: qemu_overlay,
                     ..Default::default()
                 },
                 network_mode,
@@ -525,9 +533,11 @@ async fn main() -> Result<()> {
             snapshot,
             qemu_disk,
             qemu_qmp,
+            qemu_overlay,
             json,
         } => {
-            let report = build_doctor_report(backend, vm, snapshot, qemu_disk, qemu_qmp).await;
+            let report =
+                build_doctor_report(backend, vm, snapshot, qemu_disk, qemu_qmp, qemu_overlay).await;
             if json {
                 println!(
                     "{}",
@@ -599,6 +609,7 @@ async fn main() -> Result<()> {
             snapshot,
             qemu_disk,
             qemu_qmp,
+            qemu_overlay,
             timeout,
             out,
             listen,
@@ -660,6 +671,7 @@ async fn main() -> Result<()> {
                         snapshot_name: snapshot.clone(),
                         qemu_disk_image: vm_disk.clone(),
                         qemu_qmp_addr: vm_qmp.clone(),
+                        qemu_ephemeral_overlay: qemu_overlay,
                         ..Default::default()
                     },
                     network_mode,
@@ -1067,6 +1079,9 @@ fn print_triage_summary(summary: &StaticTriageSummary) {
         if let Some(masq) = &pe.masquerade_hint {
             println!("Masquerade   : {masq}");
         }
+        if let Some(signer) = &pe.authenticode_signer {
+            println!("AuthSigner   : {signer}");
+        }
         if let Some(imph) = &pe.import_hash {
             println!("Import Hash  : {imph}");
         }
@@ -1122,6 +1137,7 @@ async fn build_doctor_report(
     snapshot: String,
     qemu_disk: Option<String>,
     qemu_qmp: Option<String>,
+    qemu_overlay: bool,
 ) -> DoctorReport {
     let hypervisors = probe_hypervisors().await;
     let pre_flight = match backend {
@@ -1132,6 +1148,7 @@ async fn build_doctor_report(
                 snapshot_name: snapshot,
                 qemu_disk_image: qemu_disk.filter(|s| !s.trim().is_empty()),
                 qemu_qmp_addr: qemu_qmp.filter(|s| !s.trim().is_empty()),
+                qemu_ephemeral_overlay: qemu_overlay,
                 ..Default::default()
             };
             Some(verify_vm_prerequisites(kind, &cfg).await)
@@ -1734,6 +1751,7 @@ mod tests {
             "clean-base".to_string(),
             None,
             None,
+            false,
         ));
         let json_str =
             serde_json::to_string_pretty(&doctor_report_json(&doc)).expect("doctor json");

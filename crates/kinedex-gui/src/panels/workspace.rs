@@ -792,6 +792,16 @@ pub fn render_settings(app: &mut KineDexApp, ui: &mut egui::Ui) {
                 .add(egui::TextEdit::singleline(&mut app.qemu_qmp_addr).hint_text("127.0.0.1:4444"))
                 .changed();
         });
+        changed |= ui
+            .checkbox(
+                &mut app.qemu_ephemeral_overlay,
+                t(
+                    lang,
+                    "QEMU Geçici Disk Overlay (-snapshot)",
+                    "QEMU Ephemeral Disk Overlay (-snapshot)",
+                ),
+            )
+            .changed();
         ui.horizontal(|ui| {
             ui.label("Host Listen (TCP):");
             changed |= ui

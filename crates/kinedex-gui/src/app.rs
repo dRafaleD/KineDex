@@ -10,13 +10,14 @@ use kinedex_analyzer::{
     render_all_soc_artifacts, render_html_report, triage_sample,
 };
 use kinedex_ecosystem::{
-    EcosystemTools, VespDexCaptureV1, discover_ecosystem_tools, parse_asphdex_static_summary,
-    parse_banshee_summary,
+    AsphDexStaticSummary, BansheeSummary, EcosystemTools, VespDexCaptureV1,
+    discover_ecosystem_tools, finalize_banshee_summary, generate_vespdex_behavior_report,
+    parse_asphdex_static_summary, parse_banshee_summary, run_asphdex_static, run_banshee_behavior,
 };
 use kinedex_network::{NetworkMode, SinkholeConfig};
 use kinedex_orchestrator::{
     AnalysisOutcome, AnalysisRequest, AnalysisStage, CancellationHandle, Orchestrator,
-    OrchestratorEvent, cancellation_pair,
+    OrchestratorEvent, apply_suite_correlation, cancellation_pair, persist_report_files,
 };
 use kinedex_protocol::{EventKind, ExecutionPolicy, TelemetryEvent, TelemetrySource};
 use kinedex_vm::{
@@ -85,6 +86,20 @@ pub struct HistoryEntry {
     pub mitre_ids: Vec<String>,
 }
 
+enum ManualSuiteTaskOutput {
+    Banshee {
+        run_dir: PathBuf,
+        beh_path: PathBuf,
+        banshee_path: PathBuf,
+        summary: BansheeSummary,
+    },
+    AsphDex {
+        run_dir: PathBuf,
+        asph_path: PathBuf,
+        summary: AsphDexStaticSummary,
+    },
+}
+
 pub struct KineDexApp {
     pub runtime: Arc<Runtime>,
     pub lang: Lang,
@@ -143,6 +158,7 @@ pub struct KineDexApp {
     cancel_handle: Option<CancellationHandle>,
     rx: Option<broadcast::Receiver<OrchestratorEvent>>,
     hypervisor_rx: Option<tokio::sync::oneshot::Receiver<(Vec<VmHealth>, EcosystemTools)>>,
+    suite_task_rx: Option<tokio::sync::oneshot::Receiver<Result<ManualSuiteTaskOutput, String>>>,
     pub hypervisors: Vec<VmHealth>,
     pub history: Vec<HistoryEntry>,
     pub sample_queue: VecDeque<PathBuf>,
@@ -243,6 +259,7 @@ impl KineDexApp {
             cancel_handle: None,
             rx: None,
             hypervisor_rx: Some(hv_rx),
+            suite_task_rx: None,
             hypervisors: Vec::new(),
             history,
             sample_queue: VecDeque::new(),
@@ -673,9 +690,12 @@ impl KineDexApp {
         self.sample_path = None;
         let beh_path = run_dir.join("behavior.json");
         let banshee_path = run_dir.join("banshee-iocs.json");
-        let banshee_summary = std::fs::read_to_string(&banshee_path)
+        let mut banshee_summary = std::fs::read_to_string(&banshee_path)
             .ok()
             .and_then(|s| parse_banshee_summary(&s).ok());
+        if let Some(summary) = &mut banshee_summary {
+            finalize_banshee_summary(summary, &report.sample_sha256, self.events.len());
+        }
         let asph_path = run_dir.join("asphdex-static.json");
         let asphdex_summary = std::fs::read_to_string(&asph_path)
             .ok()
@@ -791,6 +811,170 @@ impl KineDexApp {
         }
     }
 
+    pub fn is_suite_task_running(&self) -> bool {
+        self.suite_task_rx.is_some()
+    }
+
+    pub fn trigger_banshee_extraction(&mut self, ctx: &egui::Context) {
+        if self.suite_task_rx.is_some() {
+            return;
+        }
+        let Some(outcome) = &self.outcome else {
+            return;
+        };
+        let capture_path = outcome.capture_path.clone();
+        let Some(run_dir) = capture_path.parent().map(Path::to_path_buf) else {
+            return;
+        };
+        let beh_path = run_dir.join("behavior.json");
+        let banshee_path = run_dir.join("banshee-iocs.json");
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.suite_task_rx = Some(rx);
+        self.last_error = None;
+        self.status_toast = Some(
+            t(
+                self.lang,
+                "Banshee IOC çıkarımı arka planda çalışıyor...",
+                "Running Banshee IOC extraction in background...",
+            )
+            .to_string(),
+        );
+        let ctx_clone = ctx.clone();
+        self.runtime.spawn(async move {
+            let res =
+                tokio::task::spawn_blocking(move || -> Result<ManualSuiteTaskOutput, String> {
+                    if !beh_path.is_file() {
+                        generate_vespdex_behavior_report(&capture_path, &beh_path)
+                            .map_err(|e| format!("VespDex: {e}"))?;
+                    }
+                    let summary = run_banshee_behavior(&beh_path, &banshee_path)
+                        .map_err(|e| format!("Banshee: {e}"))?;
+                    Ok(ManualSuiteTaskOutput::Banshee {
+                        run_dir,
+                        beh_path,
+                        banshee_path,
+                        summary,
+                    })
+                })
+                .await
+                .map_err(|e| format!("Task join error: {e}"))
+                .and_then(|inner| inner);
+            let _ = tx.send(res);
+            ctx_clone.request_repaint();
+        });
+    }
+
+    pub fn trigger_asphdex_static(&mut self, ctx: &egui::Context) {
+        if self.suite_task_rx.is_some() {
+            return;
+        }
+        let (Some(outcome), Some(sample)) = (&self.outcome, &self.sample_path) else {
+            return;
+        };
+        let Some(run_dir) = outcome.capture_path.parent().map(Path::to_path_buf) else {
+            return;
+        };
+        let sample_path = sample.clone();
+        let asph_path = run_dir.join("asphdex-static.json");
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.suite_task_rx = Some(rx);
+        self.last_error = None;
+        self.status_toast = Some(
+            t(
+                self.lang,
+                "AsphDex statik tarama arka planda çalışıyor...",
+                "Running AsphDex static scan in background...",
+            )
+            .to_string(),
+        );
+        let ctx_clone = ctx.clone();
+        self.runtime.spawn(async move {
+            let res =
+                tokio::task::spawn_blocking(move || -> Result<ManualSuiteTaskOutput, String> {
+                    let summary = run_asphdex_static(&sample_path, &asph_path)
+                        .map_err(|e| format!("AsphDex: {e}"))?;
+                    Ok(ManualSuiteTaskOutput::AsphDex {
+                        run_dir,
+                        asph_path,
+                        summary,
+                    })
+                })
+                .await
+                .map_err(|e| format!("Task join error: {e}"))
+                .and_then(|inner| inner);
+            let _ = tx.send(res);
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn handle_suite_task_output(&mut self, output: ManualSuiteTaskOutput) {
+        let lang = self.lang;
+        let Some(outcome) = &mut self.outcome else {
+            return;
+        };
+        let (expected_run_dir, toast) = match output {
+            ManualSuiteTaskOutput::Banshee {
+                run_dir,
+                beh_path,
+                banshee_path,
+                summary,
+            } => {
+                let count = summary.iocs.len();
+                if outcome.capture_path.parent() == Some(run_dir.as_path()) {
+                    outcome.vespdex_behavior_path = Some(beh_path);
+                    outcome.banshee_iocs_path = Some(banshee_path);
+                    outcome.banshee_summary = Some(summary);
+                }
+                (
+                    run_dir,
+                    format!(
+                        "{}: {count}",
+                        t(lang, "Banshee IOC'ler çıkarıldı", "Extracted Banshee IOCs")
+                    ),
+                )
+            }
+            ManualSuiteTaskOutput::AsphDex {
+                run_dir,
+                asph_path,
+                summary,
+            } => {
+                let msg = format!(
+                    "{}: {}",
+                    t(
+                        lang,
+                        "AsphDex statik tarama tamamlandı",
+                        "AsphDex static scan completed"
+                    ),
+                    summary.verdict.as_deref().unwrap_or("ok")
+                );
+                if outcome.capture_path.parent() == Some(run_dir.as_path()) {
+                    outcome.asphdex_static_path = Some(asph_path);
+                    outcome.asphdex_summary = Some(summary);
+                }
+                (run_dir, msg)
+            }
+        };
+
+        if outcome.capture_path.parent() == Some(expected_run_dir.as_path())
+            && apply_suite_correlation(
+                &mut outcome.report,
+                &outcome.sample_sha256,
+                outcome.banshee_summary.as_ref(),
+                outcome.asphdex_summary.as_ref(),
+            )
+            && let Err(err) = persist_report_files(
+                &outcome.report,
+                &self.events,
+                &outcome.report_json_path,
+                &outcome.html_report_path,
+            )
+        {
+            self.last_error = Some(err.to_string());
+            return;
+        }
+        self.status_toast = Some(toast);
+    }
+
     fn poll_events(&mut self, ctx: &egui::Context) {
         if let Some(hv_rx) = &mut self.hypervisor_rx {
             match hv_rx.try_recv() {
@@ -817,7 +1001,29 @@ impl KineDexApp {
                 }
             }
         }
+        if let Some(st_rx) = &mut self.suite_task_rx {
+            match st_rx.try_recv() {
+                Ok(Ok(output)) => {
+                    self.suite_task_rx = None;
+                    self.handle_suite_task_output(output);
+                }
+                Ok(Err(err)) => {
+                    self.suite_task_rx = None;
+                    self.last_error = Some(err);
+                }
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                    self.suite_task_rx = None;
+                }
+            }
+        }
         let Some(rx) = &mut self.rx else {
+            if self.suite_task_rx.is_some()
+                || self.hypervisor_rx.is_some()
+                || self.preflight_rx.is_some()
+            {
+                ctx.request_repaint_after(std::time::Duration::from_millis(80));
+            }
             return;
         };
         let mut received_any = false;
@@ -906,7 +1112,7 @@ impl KineDexApp {
                 self.start_analysis(ctx);
             }
         }
-        if received_any || self.running {
+        if received_any || self.running || self.suite_task_rx.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(80));
         }
     }

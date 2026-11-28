@@ -50,6 +50,64 @@ pub enum OrchestratorError {
     Output(std::io::Error),
 }
 
+/// Recompute [`AnalysisReport::suite_correlation`] when Banshee or AsphDex results are available.
+/// Returns `true` if at least one sibling summary is present and correlation was updated.
+pub fn apply_suite_correlation(
+    report: &mut AnalysisReport,
+    sample_sha256: &str,
+    banshee_summary: Option<&BansheeSummary>,
+    asphdex_summary: Option<&AsphDexStaticSummary>,
+) -> bool {
+    if banshee_summary.is_none() && asphdex_summary.is_none() {
+        return false;
+    }
+    let asph_score = asphdex_summary
+        .and_then(|s| s.score)
+        .map(|v| v.min(u64::from(u32::MAX)) as u32);
+    let asph_verdict = asphdex_summary.and_then(|s| s.verdict.clone());
+    let asph_yara = asphdex_summary
+        .map(|s| s.yara_hits.clone())
+        .unwrap_or_default();
+    let sha_verified =
+        asphdex_summary.is_some_and(|s| s.sha256.eq_ignore_ascii_case(sample_sha256));
+    let banshee_count = banshee_summary.map_or(0, |b| b.iocs.len());
+    report.suite_correlation = Some(compute_suite_correlation(
+        report.risk_score,
+        asph_score,
+        asph_verdict,
+        asph_yara,
+        banshee_count,
+        sha_verified,
+    ));
+    true
+}
+
+/// Serialize `kinedex-report.json` and render `report.html` for persistence.
+pub fn format_report_files(
+    report: &AnalysisReport,
+    events: &[TelemetryEvent],
+) -> Result<(String, String), OrchestratorError> {
+    let updated_report = serde_json::to_string_pretty(report)
+        .map_err(|e| OrchestratorError::Output(std::io::Error::other(e)))?;
+    Ok((
+        format!("{updated_report}\n"),
+        render_html_report(report, events),
+    ))
+}
+
+/// Write `kinedex-report.json` and `report.html` synchronously.
+pub fn persist_report_files(
+    report: &AnalysisReport,
+    events: &[TelemetryEvent],
+    report_json_path: &Path,
+    html_report_path: &Path,
+) -> Result<(), OrchestratorError> {
+    let (json_text, html_text) = format_report_files(report, events)?;
+    std::fs::write(report_json_path, json_text).map_err(OrchestratorError::Output)?;
+    std::fs::write(html_report_path, html_text).map_err(OrchestratorError::Output)?;
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum AnalysisStage {
@@ -591,35 +649,17 @@ impl Orchestrator {
             (None, None)
         };
 
-        if banshee_summary.is_some() || asphdex_summary.is_some() {
-            let asph_score = asphdex_summary
-                .as_ref()
-                .and_then(|s| s.score)
-                .map(|v| v.min(u64::from(u32::MAX)) as u32);
-            let asph_verdict = asphdex_summary.as_ref().and_then(|s| s.verdict.clone());
-            let asph_yara = asphdex_summary
-                .as_ref()
-                .map(|s| s.yara_hits.clone())
-                .unwrap_or_default();
-            let sha_verified = asphdex_summary
-                .as_ref()
-                .is_some_and(|s| s.sha256.eq_ignore_ascii_case(&sample_sha256));
-            let banshee_count = banshee_summary.as_ref().map_or(0, |b| b.iocs.len());
-            report.suite_correlation = Some(compute_suite_correlation(
-                report.risk_score,
-                asph_score,
-                asph_verdict,
-                asph_yara,
-                banshee_count,
-                sha_verified,
-            ));
-
-            let updated_report = serde_json::to_string_pretty(&report)
-                .map_err(|e| OrchestratorError::Output(std::io::Error::other(e)))?;
-            tokio::fs::write(&report_json_path, format!("{updated_report}\n"))
+        if apply_suite_correlation(
+            &mut report,
+            &sample_sha256,
+            banshee_summary.as_ref(),
+            asphdex_summary.as_ref(),
+        ) {
+            let (updated_report, html_report) = format_report_files(&report, &events)?;
+            tokio::fs::write(&report_json_path, updated_report)
                 .await
                 .map_err(OrchestratorError::Output)?;
-            tokio::fs::write(&html_report_path, render_html_report(&report, &events))
+            tokio::fs::write(&html_report_path, html_report)
                 .await
                 .map_err(OrchestratorError::Output)?;
         }
@@ -1489,5 +1529,43 @@ mod tests {
                 .any(|f| f.starts_with("tcp:10.0.2.2:443-tcp:127.0.0.1:"))
         );
         sink.shutdown();
+    }
+
+    #[test]
+    fn apply_suite_correlation_updates_report_for_manual_and_auto_runs() {
+        let sha = "a".repeat(64);
+        let mut report = analyze_telemetry("case-suite-test", &sha, b"sample-bytes", &[]);
+        assert!(!apply_suite_correlation(&mut report, &sha, None, None));
+        assert!(report.suite_correlation.is_none());
+
+        let banshee_raw = r#"{"sample_sha256":"","iocs":[{"kind":"domain","value":"evil.local","first_line":1}]}"#;
+        let banshee = kinedex_ecosystem::parse_banshee_summary(banshee_raw).unwrap();
+        let asph_raw = format!(
+            r#"{{"hashes":{{"sha256":"{}"}},"analysis":{{"threatScore":60,"threatLevel":"high"}},"yaraResults":[{{"ruleName":"Test_Rule"}}]}}"#,
+            sha.to_ascii_uppercase()
+        );
+        let asph = kinedex_ecosystem::parse_asphdex_static_summary(&asph_raw).unwrap();
+
+        assert!(apply_suite_correlation(
+            &mut report,
+            &sha,
+            Some(&banshee),
+            Some(&asph),
+        ));
+        let corr = report.suite_correlation.as_ref().expect("correlation set");
+        assert!(corr.sha256_verified);
+        assert_eq!(corr.banshee_ioc_count, 1);
+        assert_eq!(corr.asphdex_yara_hits, vec!["Test_Rule".to_string()]);
+        assert!(corr.combined_score > 0);
+
+        let dir = tempfile::tempdir().unwrap();
+        let json_path = dir.path().join("kinedex-report.json");
+        let html_path = dir.path().join("report.html");
+        persist_report_files(&report, &[], &json_path, &html_path).unwrap();
+        let persisted_json = std::fs::read_to_string(&json_path).unwrap();
+        assert!(persisted_json.contains("suiteCorrelation"));
+        assert!(persisted_json.contains("Test_Rule"));
+        let persisted_html = std::fs::read_to_string(&html_path).unwrap();
+        assert!(persisted_html.contains("Test_Rule"));
     }
 }

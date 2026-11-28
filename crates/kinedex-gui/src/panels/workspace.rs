@@ -5,9 +5,7 @@ use eframe::egui;
 use kinedex_analyzer::AnalysisReport;
 use kinedex_analyzer::Severity;
 use kinedex_analyzer::rules::{MatchGroup, RuleDefinition};
-use kinedex_ecosystem::{
-    generate_vespdex_behavior_report, launch_vespdex_gui, run_asphdex_static, run_banshee_behavior,
-};
+use kinedex_ecosystem::launch_vespdex_gui;
 use kinedex_protocol::EventKind;
 use kinedex_vm::VmBackendKind;
 use std::collections::BTreeSet;
@@ -93,84 +91,27 @@ pub fn render_reports(app: &mut KineDexApp, ui: &mut egui::Ui) {
             {
                 app.last_error = Some(err.to_string());
             }
+            let suite_busy = app.is_suite_task_running();
             if ui
                 .add_enabled(
-                    app.ecosystem.banshee.is_some() && app.ecosystem.vespdex.is_some(),
+                    app.ecosystem.banshee.is_some()
+                        && app.ecosystem.vespdex.is_some()
+                        && !suite_busy,
                     egui::Button::new(t(lang, "Banshee IOC Çıkar ↗", "Extract Banshee IOCs ↗")),
                 )
                 .clicked()
             {
-                let run_dir = outcome
-                    .capture_path
-                    .parent()
-                    .unwrap_or(&app.output_dir)
-                    .to_path_buf();
-                let beh_path = outcome
-                    .vespdex_behavior_path
-                    .clone()
-                    .unwrap_or_else(|| run_dir.join("behavior.json"));
-                let beh_ready = if beh_path.is_file() {
-                    Ok(beh_path)
-                } else {
-                    generate_vespdex_behavior_report(&outcome.capture_path, &beh_path)
-                };
-                match beh_ready {
-                    Ok(beh) => {
-                        let ioc_out = run_dir.join("banshee-iocs.json");
-                        match run_banshee_behavior(&beh, &ioc_out) {
-                            Ok(sum) => {
-                                if let Some(out_mut) = &mut app.outcome {
-                                    out_mut.vespdex_behavior_path = Some(beh);
-                                    out_mut.banshee_iocs_path = Some(ioc_out);
-                                    out_mut.banshee_summary = Some(sum);
-                                }
-                                app.status_toast = Some(
-                                    t(
-                                        lang,
-                                        "Banshee IOC çıkarımı tamamlandı.",
-                                        "Banshee IOC extraction finished.",
-                                    )
-                                    .to_string(),
-                                );
-                            }
-                            Err(err) => app.last_error = Some(err.to_string()),
-                        }
-                    }
-                    Err(err) => app.last_error = Some(err.to_string()),
-                }
+                app.trigger_banshee_extraction(ui.ctx());
             }
             let has_real_sample = app.sample_path.as_ref().is_some_and(|p| p.is_file());
             if ui
                 .add_enabled(
-                    app.ecosystem.asphdex_cli.is_some() && has_real_sample,
+                    app.ecosystem.asphdex_cli.is_some() && has_real_sample && !suite_busy,
                     egui::Button::new(t(lang, "AsphDex Statik Tara ↗", "Run AsphDex Static ↗")),
                 )
                 .clicked()
-                && let Some(sample) = &app.sample_path
             {
-                let run_dir = outcome
-                    .capture_path
-                    .parent()
-                    .unwrap_or(&app.output_dir)
-                    .to_path_buf();
-                let out_path = run_dir.join("asphdex-static.json");
-                match run_asphdex_static(sample, &out_path) {
-                    Ok(sum) => {
-                        if let Some(out_mut) = &mut app.outcome {
-                            out_mut.asphdex_static_path = Some(out_path);
-                            out_mut.asphdex_summary = Some(sum);
-                        }
-                        app.status_toast = Some(
-                            t(
-                                lang,
-                                "AsphDex statik korelasyonu tamamlandı.",
-                                "AsphDex static correlation finished.",
-                            )
-                            .to_string(),
-                        );
-                    }
-                    Err(err) => app.last_error = Some(err.to_string()),
-                }
+                app.trigger_asphdex_static(ui.ctx());
             }
         });
     });

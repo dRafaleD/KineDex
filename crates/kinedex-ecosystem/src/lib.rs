@@ -556,6 +556,26 @@ pub fn parse_banshee_summary(json_str: &str) -> Result<BansheeSummary, Ecosystem
     })
 }
 
+/// Fill missing sample metadata on [`BansheeSummary`] and strip self-hash IOC noise.
+pub fn finalize_banshee_summary(
+    summary: &mut BansheeSummary,
+    fallback_sha256: &str,
+    fallback_event_count: usize,
+) {
+    if summary.sample_sha256.is_empty() && !fallback_sha256.is_empty() {
+        summary.sample_sha256 = fallback_sha256.to_string();
+    }
+    if summary.event_count == 0 && fallback_event_count > 0 {
+        summary.event_count = fallback_event_count;
+    }
+    if !summary.sample_sha256.is_empty() {
+        summary.iocs.retain(|ioc| {
+            !(ioc.kind.as_deref() == Some("hash")
+                && ioc.value.eq_ignore_ascii_case(&summary.sample_sha256))
+        });
+    }
+}
+
 /// Invoke `banshee` (`behavior` or `extract --file <behavior.json> --json`) and parse observables.
 pub fn run_banshee_behavior(
     behavior_path: &Path,
@@ -587,33 +607,28 @@ pub fn run_banshee_behavior(
     }
     let json_raw = std::fs::read_to_string(out_path)?;
     let mut summary = parse_banshee_summary(&json_raw).map_err(std::io::Error::other)?;
+    let mut fallback_sha256 = String::new();
+    let mut fallback_event_count = 0usize;
     if (summary.sample_sha256.is_empty() || summary.event_count == 0)
         && let Ok(beh_raw) = std::fs::read_to_string(behavior_path)
         && let Ok(beh_val) = serde_json::from_str::<serde_json::Value>(&beh_raw)
     {
-        if summary.sample_sha256.is_empty()
-            && let Some(sha) = beh_val
-                .get("sampleSha256")
-                .or_else(|| beh_val.get("sample_sha256"))
-                .and_then(|v| v.as_str())
+        if let Some(sha) = beh_val
+            .get("sampleSha256")
+            .or_else(|| beh_val.get("sample_sha256"))
+            .and_then(|v| v.as_str())
         {
-            summary.sample_sha256 = sha.to_string();
+            fallback_sha256 = sha.to_string();
         }
-        if summary.event_count == 0
-            && let Some(ev_cnt) = beh_val
-                .get("events")
-                .and_then(|v| v.as_array())
-                .map(Vec::len)
+        if let Some(ev_cnt) = beh_val
+            .get("events")
+            .and_then(|v| v.as_array())
+            .map(Vec::len)
         {
-            summary.event_count = ev_cnt;
-        }
-        if !summary.sample_sha256.is_empty() {
-            summary.iocs.retain(|ioc| {
-                !(ioc.kind.as_deref() == Some("hash")
-                    && ioc.value.eq_ignore_ascii_case(&summary.sample_sha256))
-            });
+            fallback_event_count = ev_cnt;
         }
     }
+    finalize_banshee_summary(&mut summary, &fallback_sha256, fallback_event_count);
     Ok(summary)
 }
 
@@ -656,15 +671,13 @@ pub fn parse_asphdex_static_summary(
         .map(|arr| {
             arr.iter()
                 .filter_map(|item| {
-                    item.as_str()
-                        .map(ToString::to_string)
-                        .or_else(|| {
-                            item.get("ruleName")
-                                .or_else(|| item.get("rule"))
-                                .or_else(|| item.get("name"))
-                                .and_then(|r| r.as_str())
-                                .map(ToString::to_string)
-                        })
+                    item.as_str().map(ToString::to_string).or_else(|| {
+                        item.get("ruleName")
+                            .or_else(|| item.get("rule"))
+                            .or_else(|| item.get("name"))
+                            .and_then(|r| r.as_str())
+                            .map(ToString::to_string)
+                    })
                 })
                 .collect()
         })
@@ -678,7 +691,7 @@ pub fn parse_asphdex_static_summary(
     })
 }
 
-/// Run AsphDex static CLI (`node asphdex.js analyze --json --engine js --privacy <sample>`) and save output.
+/// Run AsphDex static CLI (`node asphdex.js analyze --json --engine auto --privacy <sample>`) and save output.
 pub fn run_asphdex_static(
     sample_path: &Path,
     out_path: &Path,
@@ -691,7 +704,7 @@ pub fn run_asphdex_static(
     })?;
     let output = Command::new(node_bin)
         .arg(asphdex_js)
-        .args(["analyze", "--json", "--engine", "js", "--privacy"])
+        .args(["analyze", "--json", "--engine", "auto", "--privacy"])
         .arg(sample_path)
         .output()?;
     if !output.status.success() {
@@ -765,6 +778,16 @@ mod tests {
         let be = parse_banshee_summary(b_extract).unwrap();
         assert_eq!(be.iocs.len(), 1);
         assert_eq!(be.iocs[0].value, "tele.kinedex.local");
+
+        let b_raw_extract = r#"{"iocs":[{"kind":"domain","value":"c2.example","first_line":2},{"kind":"hash","value":"DEAD","first_line":1}]}"#;
+        let mut bf = parse_banshee_summary(b_raw_extract).unwrap();
+        assert!(bf.sample_sha256.is_empty());
+        assert_eq!(bf.event_count, 0);
+        finalize_banshee_summary(&mut bf, "dead", 9);
+        assert_eq!(bf.sample_sha256, "dead");
+        assert_eq!(bf.event_count, 9);
+        assert_eq!(bf.iocs.len(), 1);
+        assert_eq!(bf.iocs[0].value, "c2.example");
 
         let a_json = r#"{"hashes":{"sha256":"DEAD"},"analysis":{"threatScore":42,"threatLevel":"medium"},"yaraResults":[{"rule":"Suspicious_Rule"},{"ruleName":"Obfuscation_PowerShell_EncodedCommand"}]}"#;
         let a = parse_asphdex_static_summary(a_json).unwrap();

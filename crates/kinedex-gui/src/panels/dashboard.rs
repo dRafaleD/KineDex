@@ -454,24 +454,34 @@ pub fn render(app: &mut KineDexApp, ui: &mut egui::Ui) {
         }
     });
 
-    if outcome.asphdex_summary.is_some() || outcome.banshee_summary.is_some() {
+    if outcome.vespdex_summary.is_some()
+        || outcome.asphdex_summary.is_some()
+        || outcome.banshee_summary.is_some()
+    {
         ui.add_space(10.0);
         card_frame(pal).show(ui, |ui| {
             ui.strong(t(
                 lang,
-                "Dex Ekosistemi Korelasyonu (AsphDex & Banshee)",
-                "Dex Ecosystem Correlation (AsphDex & Banshee)",
+                "Dex Ekosistemi Korelasyonu (VespDex, AsphDex & Banshee)",
+                "Dex Ecosystem Correlation (VespDex, AsphDex & Banshee)",
             ));
             ui.add_space(4.0);
+            if let Some(vsum) = &outcome.vespdex_summary {
+                ui.monospace(format!(
+                    "VespDex : events={} | processes={} | unattributed={}",
+                    vsum.event_count, vsum.process_count, vsum.unattributed_events
+                ));
+            }
             if let Some(asph) = &outcome.asphdex_summary {
                 let hash_match = asph.sha256.eq_ignore_ascii_case(&outcome.sample_sha256);
                 ui.monospace(format!(
-                    "AsphDex : sha256_match={} | score={:?} | verdict={:?} | yara_hits={} | coverage={}",
+                    "AsphDex : sha256_match={} | score={:?} | verdict={:?} | yara_hits={} | coverage={} | behavior_attached={}",
                     hash_match,
                     asph.score,
                     asph.verdict,
                     asph.yara_hits.len(),
-                    asph.yara_coverage.as_deref().unwrap_or("-")
+                    asph.yara_coverage.as_deref().unwrap_or("-"),
+                    asph.behavior_attached
                 ));
                 if !asph.mitre_techniques.is_empty() {
                     ui.monospace(format!(
@@ -481,8 +491,14 @@ pub fn render(app: &mut KineDexApp, ui: &mut egui::Ui) {
                 }
             }
             if let Some(ban) = &outcome.banshee_summary {
+                let mode_tag = outcome
+                    .report
+                    .suite_correlation
+                    .as_ref()
+                    .filter(|c| c.banshee_behavior_mode)
+                    .map_or("extract", |_| "behavior v1");
                 ui.monospace(format!(
-                    "Banshee : event_count={} | network_iocs={}",
+                    "Banshee : event_count={} | network_iocs={} | mode={mode_tag}",
                     ban.event_count,
                     ban.iocs.len()
                 ));

@@ -151,7 +151,7 @@ pub fn build_vespdex_capture(
     let safe_case = sanitize_case_id(case_id);
     let safe_sha = sample_sha256.trim().to_ascii_lowercase();
 
-    let mut mapped: Vec<(i128, VespDexCaptureEvent)> = events
+    let mut mapped: Vec<(i128, bool, VespDexCaptureEvent)> = events
         .iter()
         .map(|ev| {
             let parsed_ns = OffsetDateTime::parse(&ev.timestamp, &Rfc3339)
@@ -163,8 +163,14 @@ pub fn build_vespdex_capture(
             } else {
                 None
             };
+            let non_plain_start = ev.kind == EventKind::ProcessStart
+                && (ev.detail.starts_with("image-load: ")
+                    || ev.detail.starts_with("amsi-scan: ")
+                    || ev.detail.starts_with("ps-scriptblock: ")
+                    || ev.detail.starts_with("process-stop: "));
             (
                 parsed_ns,
+                non_plain_start,
                 VespDexCaptureEvent {
                     timestamp: ev.timestamp.clone(),
                     kind: ev.kind,
@@ -177,13 +183,13 @@ pub fn build_vespdex_capture(
         .collect();
 
     // VespDex expects ascending instant order and at most 2,000 events.
-    mapped.sort_by_key(|(ns, _)| *ns);
+    mapped.sort_by_key(|(ns, non_plain, _)| (*ns, *non_plain));
     // VespDex allows at most one `process-start` event per `processGuid`.
     let mut seen_start_guids = std::collections::HashSet::new();
     let events_vec: Vec<VespDexCaptureEvent> = mapped
         .into_iter()
         .take(MAX_VESPDEX_EVENTS)
-        .map(|(_, mut ev)| {
+        .map(|(_, _, mut ev)| {
             if ev.kind == EventKind::ProcessStart
                 && let Some(guid) = ev.process_guid.as_ref()
                 && !seen_start_guids.insert(guid.clone())
@@ -345,6 +351,52 @@ pub fn generate_vespdex_behavior_report(
     Ok(behavior_out.to_path_buf())
 }
 
+/// Read a VespDex-generated `asphdex-behavior-report` v1 JSON file and extract summary counts.
+pub fn inspect_vespdex_behavior_summary(
+    path: &Path,
+) -> Result<VespDexBehaviorSummary, std::io::Error> {
+    let raw = std::fs::read_to_string(path)?;
+    let val: serde_json::Value = serde_json::from_str(&raw).map_err(std::io::Error::other)?;
+    let kind = val.get("kind").and_then(|v| v.as_str()).unwrap_or_default();
+    let ver = val
+        .get("schemaVersion")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    if kind != "asphdex-behavior-report" || ver != 1 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("unexpected behavior report header: kind={kind} schemaVersion={ver}"),
+        ));
+    }
+    let case_id = val
+        .get("caseId")
+        .and_then(|v| v.as_str())
+        .map(ToString::to_string);
+    let sample_sha256 = val
+        .get("sampleSha256")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_ascii_lowercase());
+    let event_count = val
+        .get("events")
+        .and_then(|v| v.as_array())
+        .map_or(0, Vec::len);
+    let unattributed_events = val
+        .get("unattributedEventCount")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as usize;
+    let process_count = val
+        .get("processes")
+        .and_then(|v| v.as_object())
+        .map_or(0, |m| m.len());
+    Ok(VespDexBehaviorSummary {
+        case_id,
+        sample_sha256,
+        event_count,
+        unattributed_events,
+        process_count,
+    })
+}
+
 /// Launch the sibling VespDex desktop GUI with a generated `capture.json` file.
 pub fn launch_vespdex_gui(capture_path: &Path) -> Result<(), std::io::Error> {
     let bin = find_vespdex_binary().ok_or_else(|| {
@@ -359,6 +411,8 @@ pub fn launch_vespdex_gui(capture_path: &Path) -> Result<(), std::io::Error> {
 #[serde(rename_all = "camelCase")]
 pub struct EcosystemTools {
     pub vespdex: Option<PathBuf>,
+    #[serde(default)]
+    pub vespdex_supports_validate: bool,
     pub banshee: Option<PathBuf>,
     #[serde(default)]
     pub banshee_supports_behavior: bool,
@@ -367,6 +421,24 @@ pub struct EcosystemTools {
     pub asphdex_cli: Option<PathBuf>,
     #[serde(default)]
     pub asphdex_supports_behavior_report: bool,
+}
+
+impl EcosystemTools {
+    /// Returns `true` when all three sibling Dex suite tools are available.
+    pub fn ecosystem_ready(&self) -> bool {
+        self.vespdex.is_some() && self.banshee.is_some() && self.asphdex_cli.is_some()
+    }
+}
+
+/// Summary metadata extracted from a VespDex `asphdex-behavior-report` v1 JSON document.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VespDexBehaviorSummary {
+    pub case_id: Option<String>,
+    pub sample_sha256: Option<String>,
+    pub event_count: usize,
+    pub unattributed_events: usize,
+    pub process_count: usize,
 }
 
 /// Network observable extracted by Banshee (`extract` / `behavior`).
@@ -401,6 +473,8 @@ pub struct AsphDexStaticSummary {
     pub yara_coverage: Option<String>,
     #[serde(default)]
     pub mitre_techniques: Vec<String>,
+    #[serde(default)]
+    pub behavior_attached: bool,
 }
 
 fn find_on_path(exe_name: &str) -> Option<PathBuf> {
@@ -513,9 +587,16 @@ pub fn asphdex_has_behavior_report(asphdex_cli: &Path) -> bool {
         .is_some_and(|root| root.join("js").join("behavior-report.js").is_file())
 }
 
+fn detect_vespdex_validate(bin: &Path) -> bool {
+    Command::new(bin).arg("--help").output().is_ok_and(|out| {
+        out.status.success() && String::from_utf8_lossy(&out.stdout).contains("--validate")
+    })
+}
+
 /// Probe all sibling Dex suite tools (VespDex, Banshee, AsphDex).
 pub fn discover_ecosystem_tools() -> EcosystemTools {
     let vespdex = find_vespdex_binary();
+    let vespdex_supports_validate = vespdex.as_deref().is_some_and(detect_vespdex_validate);
     let (banshee, banshee_stale_candidates) = find_banshee_binary_with_stale();
     let banshee_supports_behavior = banshee
         .as_deref()
@@ -529,6 +610,7 @@ pub fn discover_ecosystem_tools() -> EcosystemTools {
         .is_some_and(asphdex_has_behavior_report);
     EcosystemTools {
         vespdex,
+        vespdex_supports_validate,
         banshee,
         banshee_supports_behavior,
         banshee_stale_candidates,
@@ -750,6 +832,10 @@ pub fn parse_asphdex_static_summary(
         })
         .unwrap_or_default();
 
+    let behavior_attached = val
+        .get("behaviorObservation")
+        .is_some_and(serde_json::Value::is_object);
+
     Ok(AsphDexStaticSummary {
         sha256,
         score,
@@ -757,6 +843,7 @@ pub fn parse_asphdex_static_summary(
         yara_hits,
         yara_coverage,
         mitre_techniques,
+        behavior_attached,
     })
 }
 
@@ -888,12 +975,13 @@ mod tests {
         assert_eq!(bf.iocs.len(), 1);
         assert_eq!(bf.iocs[0].value, "c2.example");
 
-        let a_json = r#"{"hashes":{"sha256":"DEAD"},"yaraCoverage":"native-complete","analysis":{"threatScore":42,"threatLevel":"medium","mitreTechniques":["T1059.001","T1547.001"]},"yaraResults":[{"rule":"Suspicious_Rule"},{"ruleName":"Obfuscation_PowerShell_EncodedCommand"}]}"#;
+        let a_json = r#"{"hashes":{"sha256":"DEAD"},"yaraCoverage":"native-complete","behaviorObservation":{"caseId":"c1"},"analysis":{"threatScore":42,"threatLevel":"medium","mitreTechniques":["T1059.001","T1547.001"]},"yaraResults":[{"rule":"Suspicious_Rule"},{"ruleName":"Obfuscation_PowerShell_EncodedCommand"}]}"#;
         let a = parse_asphdex_static_summary(a_json).unwrap();
         assert_eq!(a.sha256, "dead");
         assert_eq!(a.score, Some(42));
         assert_eq!(a.verdict.as_deref(), Some("medium"));
         assert_eq!(a.yara_coverage.as_deref(), Some("native-complete"));
+        assert!(a.behavior_attached);
         assert_eq!(
             a.mitre_techniques,
             vec!["T1059.001".to_string(), "T1547.001".to_string()]
@@ -929,6 +1017,27 @@ mod tests {
 
         std::fs::write(js_dir.join("behavior-report.js"), "module.exports = {};\n").unwrap();
         assert!(asphdex_has_behavior_report(&cli));
+
+        let beh_path = root.join("behavior.json");
+        std::fs::write(
+            &beh_path,
+            r#"{"kind":"asphdex-behavior-report","schemaVersion":1,"caseId":"demo","sampleSha256":"DEAD","processes":{"p1":{"image":"a.exe"},"p2":{"image":"b.exe"}},"unattributedEventCount":3,"events":[1,2,3,4,5]}"#,
+        )
+        .unwrap();
+        let vsum = inspect_vespdex_behavior_summary(&beh_path).unwrap();
+        assert_eq!(vsum.case_id.as_deref(), Some("demo"));
+        assert_eq!(vsum.sample_sha256.as_deref(), Some("dead"));
+        assert_eq!(vsum.event_count, 5);
+        assert_eq!(vsum.unattributed_events, 3);
+        assert_eq!(vsum.process_count, 2);
+
+        let mut tools = EcosystemTools::default();
+        assert!(!tools.ecosystem_ready());
+        tools.vespdex = Some(cli.clone());
+        tools.banshee = Some(cli.clone());
+        tools.asphdex_cli = Some(cli);
+        assert!(tools.ecosystem_ready());
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

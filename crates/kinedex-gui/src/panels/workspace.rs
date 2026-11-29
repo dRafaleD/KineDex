@@ -116,6 +116,18 @@ pub fn render_reports(app: &mut KineDexApp, ui: &mut egui::Ui) {
         });
     });
 
+    if let Some(vsum) = &outcome.vespdex_summary {
+        ui.add_space(8.0);
+        card_frame(pal).show(ui, |ui| {
+            ui.strong("VespDex Behavior Raporu (asphdex-behavior-report v1)");
+            ui.add_space(4.0);
+            ui.monospace(format!(
+                "Olaylar : {} | Süreçler: {} | İlişkisiz: {}",
+                vsum.event_count, vsum.process_count, vsum.unattributed_events
+            ));
+        });
+    }
+
     if let Some(ban) = &outcome.banshee_summary {
         ui.add_space(8.0);
         card_frame(pal).show(ui, |ui| {
@@ -143,8 +155,8 @@ pub fn render_reports(app: &mut KineDexApp, ui: &mut egui::Ui) {
             ui.add_space(4.0);
             ui.monospace(format!("SHA-256 : {}", asph.sha256));
             ui.monospace(format!(
-                "Skor    : {:?} | Verdict: {:?}",
-                asph.score, asph.verdict
+                "Skor    : {:?} | Verdict: {:?} | Behavior Attached: {}",
+                asph.score, asph.verdict, asph.behavior_attached
             ));
             if !asph.yara_hits.is_empty() {
                 ui.monospace(format!("YARA    : {}", asph.yara_hits.join(", ")));

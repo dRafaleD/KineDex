@@ -10,14 +10,16 @@ use kinedex_analyzer::{
     render_all_soc_artifacts, render_html_report, triage_sample,
 };
 use kinedex_ecosystem::{
-    AsphDexStaticSummary, BansheeSummary, EcosystemTools, VespDexCaptureV1,
+    AsphDexStaticSummary, BansheeSummary, EcosystemTools, VespDexBehaviorSummary, VespDexCaptureV1,
     discover_ecosystem_tools, finalize_banshee_summary, generate_vespdex_behavior_report,
-    parse_asphdex_static_summary, parse_banshee_summary, run_asphdex_static, run_banshee_behavior,
+    inspect_vespdex_behavior_summary, parse_asphdex_static_summary, parse_banshee_summary,
+    run_asphdex_static_with_behavior, run_banshee_behavior,
 };
 use kinedex_network::{NetworkMode, SinkholeConfig};
 use kinedex_orchestrator::{
     AnalysisOutcome, AnalysisRequest, AnalysisStage, CancellationHandle, Orchestrator,
-    OrchestratorEvent, apply_suite_correlation, cancellation_pair, persist_report_files,
+    OrchestratorEvent, apply_suite_correlation_with_context, cancellation_pair,
+    persist_report_files,
 };
 use kinedex_protocol::{EventKind, ExecutionPolicy, TelemetryEvent, TelemetrySource};
 use kinedex_vm::{
@@ -90,6 +92,7 @@ enum ManualSuiteTaskOutput {
     Banshee {
         run_dir: PathBuf,
         beh_path: PathBuf,
+        vespdex_summary: Option<VespDexBehaviorSummary>,
         banshee_path: PathBuf,
         summary: BansheeSummary,
     },
@@ -689,6 +692,10 @@ impl KineDexApp {
         self.static_triage = None;
         self.sample_path = None;
         let beh_path = run_dir.join("behavior.json");
+        let vespdex_summary = beh_path
+            .is_file()
+            .then(|| inspect_vespdex_behavior_summary(&beh_path).ok())
+            .flatten();
         let banshee_path = run_dir.join("banshee-iocs.json");
         let mut banshee_summary = std::fs::read_to_string(&banshee_path)
             .ok()
@@ -729,6 +736,7 @@ impl KineDexApp {
             html_report_path: run_dir.join("report.html"),
             report_json_path: report_path,
             vespdex_behavior_path: beh_path.is_file().then_some(beh_path),
+            vespdex_summary,
             banshee_iocs_path: banshee_path.is_file().then_some(banshee_path),
             banshee_summary,
             asphdex_static_path: asph_path.is_file().then_some(asph_path),
@@ -854,11 +862,13 @@ impl KineDexApp {
                         generate_vespdex_behavior_report(&capture_path, &beh_path)
                             .map_err(|e| format!("VespDex: {e}"))?;
                     }
+                    let vespdex_summary = inspect_vespdex_behavior_summary(&beh_path).ok();
                     let summary = run_banshee_behavior(&beh_path, &banshee_path)
                         .map_err(|e| format!("Banshee: {e}"))?;
                     Ok(ManualSuiteTaskOutput::Banshee {
                         run_dir,
                         beh_path,
+                        vespdex_summary,
                         banshee_path,
                         summary,
                     })
@@ -883,6 +893,7 @@ impl KineDexApp {
         };
         let sample_path = sample.clone();
         let asph_path = run_dir.join("asphdex-static.json");
+        let beh_path = run_dir.join("behavior.json");
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.suite_task_rx = Some(rx);
         self.last_error = None;
@@ -898,8 +909,10 @@ impl KineDexApp {
         self.runtime.spawn(async move {
             let res =
                 tokio::task::spawn_blocking(move || -> Result<ManualSuiteTaskOutput, String> {
-                    let summary = run_asphdex_static(&sample_path, &asph_path)
-                        .map_err(|e| format!("AsphDex: {e}"))?;
+                    let beh_opt = beh_path.is_file().then_some(beh_path.as_path());
+                    let summary =
+                        run_asphdex_static_with_behavior(&sample_path, &asph_path, beh_opt)
+                            .map_err(|e| format!("AsphDex: {e}"))?;
                     Ok(ManualSuiteTaskOutput::AsphDex {
                         run_dir,
                         asph_path,
@@ -923,12 +936,14 @@ impl KineDexApp {
             ManualSuiteTaskOutput::Banshee {
                 run_dir,
                 beh_path,
+                vespdex_summary,
                 banshee_path,
                 summary,
             } => {
                 let count = summary.iocs.len();
                 if outcome.capture_path.parent() == Some(run_dir.as_path()) {
                     outcome.vespdex_behavior_path = Some(beh_path);
+                    outcome.vespdex_summary = vespdex_summary;
                     outcome.banshee_iocs_path = Some(banshee_path);
                     outcome.banshee_summary = Some(summary);
                 }
@@ -963,10 +978,12 @@ impl KineDexApp {
         };
 
         if outcome.capture_path.parent() == Some(expected_run_dir.as_path())
-            && apply_suite_correlation(
+            && apply_suite_correlation_with_context(
                 &mut outcome.report,
                 &outcome.sample_sha256,
+                outcome.vespdex_summary.as_ref(),
                 outcome.banshee_summary.as_ref(),
+                self.ecosystem.banshee_supports_behavior,
                 outcome.asphdex_summary.as_ref(),
             )
             && let Err(err) = persist_report_files(

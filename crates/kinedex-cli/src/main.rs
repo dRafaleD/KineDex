@@ -449,7 +449,17 @@ async fn main() -> Result<()> {
                 }
             }
             if let Some(beh) = &outcome.vespdex_behavior_path {
-                println!("\nVespDex AsphDex Raporu : {}", beh.display());
+                if let Some(vsum) = &outcome.vespdex_summary {
+                    println!(
+                        "\nVespDex AsphDex Raporu : {} ({} olay, {} süreç, {} ilişkisiz)",
+                        beh.display(),
+                        vsum.event_count,
+                        vsum.process_count,
+                        vsum.unattributed_events
+                    );
+                } else {
+                    println!("\nVespDex AsphDex Raporu : {}", beh.display());
+                }
             } else {
                 println!(
                     "\nVespDex ile analiz etmek için:\n  vespdex \"{}\" --output behavior.json",
@@ -468,11 +478,12 @@ async fn main() -> Result<()> {
             }
             if let Some(asum) = &outcome.asphdex_summary {
                 println!(
-                    "AsphDex Statik Özeti   : skor={:?} verdict={:?} yara={} coverage={} mitre={} ({})",
+                    "AsphDex Statik Özeti   : skor={:?} verdict={:?} yara={} coverage={} behavior={} mitre={} ({})",
                     asum.score,
                     asum.verdict,
                     asum.yara_hits.len(),
                     asum.yara_coverage.as_deref().unwrap_or("-"),
+                    asum.behavior_attached,
                     asum.mitre_techniques.len(),
                     outcome
                         .asphdex_static_path
@@ -1228,7 +1239,15 @@ fn print_doctor_report(report: &DoctorReport) {
     println!("\n=== Dex Ekosistemi (Kardeş Araçlar) ===");
     let tools = &report.ecosystem;
     if let Some(vbin) = &tools.vespdex {
-        println!("[HAZIR  ] VespDex CLI        : {}", vbin.display());
+        let val_mode = if tools.vespdex_supports_validate {
+            " (+ --validate)"
+        } else {
+            ""
+        };
+        println!(
+            "[HAZIR  ] VespDex CLI        : {}{val_mode}",
+            vbin.display()
+        );
     } else {
         println!("[YOK    ] VespDex CLI");
     }

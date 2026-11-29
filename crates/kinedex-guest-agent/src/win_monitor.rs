@@ -1,6 +1,6 @@
 use kinedex_protocol::{EventKind, TelemetryEvent, TelemetrySource, encode_hex};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -382,6 +382,103 @@ pub fn decode_registry_value_bytes(val_type: u32, data: &[u8]) -> String {
         .take_while(|&w| w != 0)
         .collect();
     String::from_utf16_lossy(&words)
+}
+
+fn is_baseline_system_pipe(name_lower: &str) -> bool {
+    const SYSTEM_PIPE_PREFIXES: &[&str] = &[
+        "initshutdown",
+        "lsass",
+        "lsarpc",
+        "samr",
+        "wkssvc",
+        "srvsvc",
+        "atsvc",
+        "epmapper",
+        "spoolss",
+        "winreg",
+        "ntsvcs",
+        "scerpc",
+        "eventlog",
+        "netlogon",
+        "protected_storage",
+        "winsock",
+        "mojo.",
+        "crashpad_",
+        "pshost.",
+        "msys-",
+        "cygwin-",
+    ];
+    SYSTEM_PIPE_PREFIXES
+        .iter()
+        .any(|prefix| name_lower.starts_with(prefix))
+}
+
+#[cfg(windows)]
+pub fn snapshot_named_pipes() -> BTreeSet<String> {
+    let mut pipes = BTreeSet::new();
+    if let Ok(entries) = std::fs::read_dir(r"\\.\pipe\") {
+        for entry in entries.flatten().take(1024) {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let lower = name.to_ascii_lowercase();
+            if !name.is_empty() && !is_baseline_system_pipe(&lower) {
+                pipes.insert(name);
+            }
+        }
+    }
+    pipes
+}
+
+#[cfg(not(windows))]
+pub fn snapshot_named_pipes() -> BTreeSet<String> {
+    BTreeSet::new()
+}
+
+/// Tracks newly created non-baseline Windows named pipes inside the guest VM.
+pub struct NamedPipeTracker {
+    known: BTreeSet<String>,
+}
+
+impl Default for NamedPipeTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NamedPipeTracker {
+    pub fn new() -> Self {
+        Self {
+            known: snapshot_named_pipes(),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn from_baseline(baseline: BTreeSet<String>) -> Self {
+        Self { known: baseline }
+    }
+
+    pub fn poll_changes(&mut self) -> Vec<TelemetryEvent> {
+        let current = snapshot_named_pipes();
+        self.diff_pipes(&current)
+    }
+
+    pub fn diff_pipes(&mut self, current: &BTreeSet<String>) -> Vec<TelemetryEvent> {
+        const MAX_PIPE_EVENTS_PER_POLL: usize = 24;
+        let mut events = Vec::new();
+        for name in current {
+            let lower = name.to_ascii_lowercase();
+            if is_baseline_system_pipe(&lower) || !self.known.insert(name.clone()) {
+                continue;
+            }
+            if events.len() < MAX_PIPE_EVENTS_PER_POLL {
+                events.push(TelemetryEvent::new_now(
+                    EventKind::FileWrite,
+                    format!("named-pipe: \\\\.\\pipe\\{name}"),
+                    TelemetrySource::GuestAgent,
+                ));
+            }
+        }
+        events
+    }
 }
 
 #[cfg(windows)]
@@ -963,5 +1060,25 @@ mod tests {
         let procs = snapshot_processes();
         assert!(!procs.is_empty());
         let _run_keys = read_run_persistence_values();
+        let _pipes = snapshot_named_pipes();
+    }
+
+    #[test]
+    fn named_pipe_tracker_emits_new_custom_pipes_only_once() {
+        let mut baseline = BTreeSet::new();
+        baseline.insert("existing_pipe".to_string());
+        let mut tracker = NamedPipeTracker::from_baseline(baseline);
+
+        let mut next = BTreeSet::new();
+        next.insert("existing_pipe".to_string());
+        next.insert("lsass".to_string());
+        next.insert("kdx_beacon_ipc".to_string());
+
+        let first = tracker.diff_pipes(&next);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].detail, "named-pipe: \\\\.\\pipe\\kdx_beacon_ipc");
+
+        // Second poll with unchanged pipe set emits nothing new.
+        assert!(tracker.diff_pipes(&next).is_empty());
     }
 }

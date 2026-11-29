@@ -9,9 +9,10 @@ pub use pcap::{
     parse_http_request, parse_socks5_connect, parse_tls_client_hello,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -137,6 +138,14 @@ pub async fn start_sinkhole(
                             TelemetrySource::HostNetworkSink,
                         );
                         let _ = dns_tx.send(ev).await;
+                        if let Some(decoded) = extract_dns_exfil_preview(&q.qname) {
+                            let exfil_ev = TelemetryEvent::new_now(
+                                EventKind::NetworkConnection,
+                                format!("dns-exfil: {} -> decoded='{}'", q.qname, decoded),
+                                TelemetrySource::HostNetworkSink,
+                            );
+                            let _ = dns_tx.send(exfil_ev).await;
+                        }
                         if let Some(tag_label) = match q.qtype {
                             16 => Some("TXT"),
                             65 => Some("HTTPS"),
@@ -161,6 +170,7 @@ pub async fn start_sinkhole(
         }
     });
 
+    let sweep_tracker = Arc::new(Mutex::new(SweepTracker::default()));
     spawn_tcp_sinkhole_loop(
         http_listener,
         http_addr,
@@ -168,6 +178,7 @@ pub async fn start_sinkhole(
         event_tx.clone(),
         shutdown_rx.clone(),
         pcap_writer.clone(),
+        Arc::clone(&sweep_tracker),
     );
     if let (Some(listener), Some(local_addr)) = (tls_listener, tls_addr) {
         spawn_tcp_sinkhole_loop(
@@ -177,6 +188,7 @@ pub async fn start_sinkhole(
             event_tx,
             shutdown_rx,
             pcap_writer,
+            sweep_tracker,
         );
     }
 
@@ -189,6 +201,50 @@ pub async fn start_sinkhole(
     })
 }
 
+#[derive(Default)]
+struct SweepTracker {
+    targets: BTreeSet<String>,
+    emitted: bool,
+}
+
+impl SweepTracker {
+    fn record(&mut self, target: &str) -> Option<String> {
+        let trimmed = target.trim();
+        if trimmed.is_empty() || self.emitted {
+            return None;
+        }
+        self.targets.insert(trimmed.chars().take(64).collect());
+        if self.targets.len() >= 6 {
+            self.emitted = true;
+            let sample: Vec<&str> = self.targets.iter().take(6).map(String::as_str).collect();
+            Some(format!(
+                "port-sweep: {} distinct network targets/channels probed ({})",
+                self.targets.len(),
+                sample.join(", ")
+            ))
+        } else {
+            None
+        }
+    }
+}
+
+async fn record_sweep_target(
+    tracker: &Arc<Mutex<SweepTracker>>,
+    tx: &mpsc::Sender<TelemetryEvent>,
+    target: &str,
+) {
+    let maybe_msg = tracker.lock().ok().and_then(|mut s| s.record(target));
+    if let Some(msg) = maybe_msg {
+        let _ = tx
+            .send(TelemetryEvent::new_now(
+                EventKind::NetworkConnection,
+                msg,
+                TelemetrySource::HostNetworkSink,
+            ))
+            .await;
+    }
+}
+
 fn spawn_tcp_sinkhole_loop(
     listener: TcpListener,
     local_addr: SocketAddr,
@@ -196,6 +252,7 @@ fn spawn_tcp_sinkhole_loop(
     event_tx: mpsc::Sender<TelemetryEvent>,
     mut shutdown: watch::Receiver<bool>,
     pcap_writer: Option<Arc<PcapWriter>>,
+    sweep_tracker: Arc<Mutex<SweepTracker>>,
 ) {
     tokio::spawn(async move {
         loop {
@@ -205,8 +262,9 @@ fn spawn_tcp_sinkhole_loop(
                     let Ok((stream, peer)) = accepted else { break; };
                     let tx = event_tx.clone();
                     let writer = pcap_writer.clone();
+                    let tracker = Arc::clone(&sweep_tracker);
                     tokio::spawn(async move {
-                        handle_tcp_sinkhole_connection(stream, peer, local_addr, sink_ip, tx, writer).await;
+                        handle_tcp_sinkhole_connection(stream, peer, local_addr, sink_ip, tx, writer, tracker).await;
                     });
                 }
             }
@@ -249,6 +307,7 @@ async fn handle_tcp_sinkhole_connection(
     sink_ip: Ipv4Addr,
     tx: mpsc::Sender<TelemetryEvent>,
     writer: Option<Arc<PcapWriter>>,
+    sweep_tracker: Arc<Mutex<SweepTracker>>,
 ) {
     let mut buf = [0u8; 4096];
     let n = stream.read(&mut buf).await.unwrap_or(0);
@@ -282,6 +341,12 @@ async fn handle_tcp_sinkhole_connection(
             TelemetrySource::HostNetworkSink,
         );
         let _ = tx.send(conn_ev).await;
+        record_sweep_target(
+            &sweep_tracker,
+            &tx,
+            &format!("tls:{}", tls.sni.as_deref().unwrap_or("raw")),
+        )
+        .await;
         let alert = build_tls_handshake_failure_alert(tls.tls_version);
         write_reply_and_pcap(&mut stream, local_addr, peer, &writer, &alert).await;
         return;
@@ -331,6 +396,16 @@ async fn handle_tcp_sinkhole_connection(
             TelemetrySource::HostNetworkSink,
         );
         let _ = tx.send(ev).await;
+        if let Some(auth) = &http.authorization {
+            let _ = tx
+                .send(TelemetryEvent::new_now(
+                    EventKind::NetworkConnection,
+                    format!("net-cred-exfil: http-auth host={host} preview={auth} ({peer})"),
+                    TelemetrySource::HostNetworkSink,
+                ))
+                .await;
+        }
+        record_sweep_target(&sweep_tracker, &tx, &format!("http:{host}{}", http.path)).await;
         let resp = build_synthetic_http_response_for_ip(&http, sink_ip);
         write_reply_and_pcap(&mut stream, local_addr, peer, &writer, &resp).await;
         return;
@@ -361,6 +436,7 @@ async fn handle_tcp_sinkhole_connection(
                         TelemetrySource::HostNetworkSink,
                     );
                     let _ = tx.send(ev).await;
+                    record_sweep_target(&sweep_tracker, &tx, &format!("socks5:{target}")).await;
                     write_reply_and_pcap(
                         &mut stream,
                         local_addr,
@@ -391,6 +467,24 @@ async fn handle_tcp_sinkhole_connection(
         .next()
         .unwrap_or("tcp-connect")
         .to_string();
+    let upper_raw = req_line.to_ascii_uppercase();
+    if upper_raw.starts_with("USER ")
+        || upper_raw.starts_with("PASS ")
+        || upper_raw.starts_with("AUTH PLAIN")
+        || upper_raw.starts_with("AUTH LOGIN")
+    {
+        let _ = tx
+            .send(TelemetryEvent::new_now(
+                EventKind::NetworkConnection,
+                format!(
+                    "net-cred-exfil: cleartext-auth '{}' ({peer})",
+                    req_line.trim()
+                ),
+                TelemetrySource::HostNetworkSink,
+            ))
+            .await;
+    }
+    record_sweep_target(&sweep_tracker, &tx, &req_line).await;
     let ev = TelemetryEvent::new_now(
         EventKind::NetworkConnection,
         format!("{peer} ({req_line})"),
@@ -451,6 +545,70 @@ pub fn parse_dns_question(packet: &[u8]) -> Option<DnsQuestion> {
 /// Extract the first DNS question QNAME from a raw UDP DNS packet safely.
 pub fn parse_dns_qname(packet: &[u8]) -> Option<String> {
     parse_dns_question(packet).map(|q| q.qname)
+}
+
+/// Decode hex- or base64url-encoded DNS tunneling subdomains into a bounded printable ASCII preview.
+pub fn extract_dns_exfil_preview(qname: &str) -> Option<String> {
+    for raw_label in qname.split('.') {
+        let label = raw_label.trim();
+        if label.len() < 12 {
+            continue;
+        }
+        let decoded_bytes =
+            if label.len().is_multiple_of(2) && label.bytes().all(|b| b.is_ascii_hexdigit()) {
+                let mut bytes = Vec::with_capacity(label.len() / 2);
+                for pair in label.as_bytes().as_chunks::<2>().0 {
+                    let hi = (pair[0] as char).to_digit(16)? as u8;
+                    let lo = (pair[1] as char).to_digit(16)? as u8;
+                    bytes.push((hi << 4) | lo);
+                }
+                Some(bytes)
+            } else {
+                decode_base64url_label(label)
+            };
+        if let Some(bytes) = decoded_bytes {
+            let printable = bytes.iter().filter(|b| matches!(b, 0x20..=0x7e)).count();
+            let alnum = bytes.iter().filter(|b| b.is_ascii_alphanumeric()).count();
+            if bytes.len() >= 6 && printable * 4 >= bytes.len() * 3 && alnum >= 4 {
+                let text = String::from_utf8_lossy(&bytes)
+                    .chars()
+                    .map(|c| if c.is_control() { ' ' } else { c })
+                    .take(96)
+                    .collect::<String>();
+                return Some(text);
+            }
+        }
+    }
+    None
+}
+
+fn decode_base64url_label(input: &str) -> Option<Vec<u8>> {
+    if !input
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'+'))
+    {
+        return None;
+    }
+    let mut out = Vec::with_capacity((input.len() * 3) / 4);
+    let mut val = 0u32;
+    let mut bits = -8i32;
+    for b in input.bytes() {
+        let idx = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'_' => 63,
+            _ => return None,
+        };
+        val = (val << 6) | u32::from(idx);
+        bits += 6;
+        if bits >= 0 {
+            out.push(((val >> bits) & 0xff) as u8);
+            bits -= 8;
+        }
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 /// Build a synthetic DNS response (Type `A` -> IPv4 sinkhole, Type `AAAA` -> IPv6 sinkhole, others -> NoError NODATA).
@@ -703,5 +861,58 @@ mod tests {
         }
         assert!(saw_dns);
         assert!(saw_doh_conn);
+    }
+
+    #[tokio::test]
+    async fn dns_exfil_hex_and_http_cred_and_port_sweep_emit_telemetry() {
+        assert_eq!(
+            extract_dns_exfil_preview("63322e626561636f6e.evil.invalid").as_deref(),
+            Some("c2.beacon")
+        );
+
+        let (tx, mut rx) = mpsc::channel(32);
+        let handle = start_sinkhole(SinkholeConfig::default(), tx).await.unwrap();
+        let dns_addr = handle.dns_addr.unwrap();
+        let http_addr = handle.http_addr.unwrap();
+
+        let mut query = vec![
+            0x22, 0x11, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        query.extend_from_slice(b"\x1263322e626561636f6e\x04evil\x04test\x00");
+        query.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]);
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        udp.send_to(&query, dns_addr).await.unwrap();
+
+        for i in 0..6u8 {
+            let mut tcp = tokio::net::TcpStream::connect(http_addr).await.unwrap();
+            let req = if i == 0 {
+                "GET /gate0 HTTP/1.1\r\nHost: exfil.c2.test\r\nAuthorization: Bearer topsecret\r\n\r\n".to_string()
+            } else {
+                format!("PROBE_{i} target_{i}\r\n")
+            };
+            tcp.write_all(req.as_bytes()).await.unwrap();
+        }
+
+        let mut saw_dns_exfil = false;
+        let mut saw_cred_exfil = false;
+        let mut saw_sweep = false;
+        for _ in 0..20 {
+            if let Ok(Some(ev)) =
+                tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv()).await
+            {
+                if ev.detail.contains("dns-exfil:") && ev.detail.contains("c2.beacon") {
+                    saw_dns_exfil = true;
+                }
+                if ev.detail.contains("net-cred-exfil:") {
+                    saw_cred_exfil = true;
+                }
+                if ev.detail.contains("port-sweep:") {
+                    saw_sweep = true;
+                }
+            }
+        }
+        assert!(saw_dns_exfil);
+        assert!(saw_cred_exfil);
+        assert!(saw_sweep);
     }
 }

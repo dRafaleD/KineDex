@@ -2,6 +2,20 @@
 
 Tüm önemli KineDex değişiklikleri bu dosyada belgelenir.
 
+## [1.7.0] - 2026-11-29
+### Added
+- **DNS-over-HTTPS (`DoH`), HTTP Sızdırma Başlıkları, NCSI Öykünmesi & RDP/SMB/SSH Algılama (`kinedex-network`):**
+  - `parse_doh_request` & `build_doh_http_response`: `GET /dns-query?name=...` (`application/dns-json`), `GET /dns-query?dns=...` (base64url) ve `POST /dns-query` (`application/dns-message` RFC 8484) sorgularını ayrıştırarak hem `DnsQuery` hem `doh-query:` telemetrisi üretir ve aktif `sinkhole_ip` ile geçerli DoH yanıtı döner.
+  - `HttpRequestInfo` artık `Content-Type`, `Authorization`, `Cookie` ve özel `X-*` başlıklarını (`auth=`, `cookie=`, `hdr=`) yakalar; `build_synthetic_http_response_for_ip` ise `/ncsi.txt` (`Microsoft NCSI`), `/connecttest.txt` (`Microsoft Connect Test`) ve `/ip` (`ipify.org`/`ifconfig.me`) bağlantı doğrulama isteklerine gerçekçi yanıt vererek sandbox içindeki zararlıların sonraki aşamaları tetiklemesini sağlar.
+  - `inspect_raw_tcp_protocol` içine **SSH** banner (`SSH-2.0-...`), **RDP** (`0x03 0x00 ... Cookie: mstshash=...`) ve **SMB1/2/3** Negotiate (`\xfeSMB`/`\xffSMB`) protokol algılamaları eklendi.
+- **ETW `ImageLoad`/`AMSI`, Yeni Kalıcılık Anahtarları & `.lnk`/`.reg`/`.inf` Sandbox Desteği (`kinedex-guest-agent`):**
+  - `etw_monitor.rs` içine `Kernel-Process` `ImageLoad` (`event_id = 5`, temel OS DLL gürültü filtresi ile `image-load: ...`) ve `Microsoft-Antimalware-Scan-Interface` (**AMSI** `GUID_AMSI`, `event_id = 1101` — `amsi-scan: ...`) sağlayıcıları eklendi.
+  - `win_monitor.rs` içine `SilentProcessExit\*\MonitorProcess`, `HKCU`/`HKLM\...\Command Processor\AutoRun` ve `Accessibility\Configuration` kalıcılık izlemesi; `build_guest_sample_command` ve `HASH_EXTENSIONS` içine `.lnk`, `.reg` ve `.inf` yürütme/özet desteği eklendi.
+- **MS-SHLLINK (`.lnk`) İkili Ayrıştırıcısı, PE CheckSum/Forwarder Analizi & 60 MITRE ATT&CK Kuralı (`kinedex-analyzer`, `rules/default_rules.json`, `kinedex-cli`, `kinedex-gui`):**
+  - `#![forbid(unsafe_code)]` altında saf Rust **`lnk.rs`** (`LnkMetadata`, `parse_lnk_bytes`) modülü eklendi; hedef yol, argümanlar, çalışma dizini, ikon ve `Hidden`/`Minimized` pencere bayrakları çıkarılarak deobfuskasyon + `KDX-STAT-013` (`T1204.002`) kuralıyla taranır ve CLI `triage`, Markdown, `report.html`, `iocs.json` ile GUI **Intake** / **PE & Stringler** görünümlerinde gösterilir.
+  - `pe.rs` içine Microsoft `IMAGEHLP` **`CheckSum` doğrulaması** (`claimed_checksum` / `computed_checksum`, `compute_pe_checksum`) ve Data Directory `[0]` **Export Forwarder** çıkarımı (`forwarded_exports`, örn. `StealthInit -> NTDLL.RtlAllocateHeap`) eklendi.
+  - Gömülü kural seti **60 MITRE ATT&CK kuralına** çıkarıldı (`KDX-DYN-054` WMI EventSubscription/Process Create `T1546.003`, `KDX-DYN-055` BITSAdmin/BITS Jobs `T1197`, `KDX-DYN-056` LSASS MiniDump/`comsvcs.dll` `T1003.001`, `KDX-DYN-057` Veri Arşivleme `T1560.001`, `KDX-NET-007` DoH/RDP/SMB/SSH Tüneli `T1572`).
+
 ## [1.6.2] - 2026-11-28
 ### Changed & Fixed
 - **AsphDex `--engine auto` (Yerel YARA-X + JS Geri Düşüşü) (`kinedex-ecosystem`):** `run_asphdex_static` artık `--engine js` yerine `--engine auto` kullanır; kardeş `Malware-analysis-AsphDex/engine/target/release/engine.exe` mevcut olduğunda tam yerel Rust `YARA-X` taraması (`native-complete`), olmadığında `js-fallback` çalışır.

@@ -5,7 +5,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/Rust-2024_Edition-000000?style=flat-square&logo=rust&logoColor=white" alt="Rust 2024">
   <img src="https://img.shields.io/badge/Platform-Windows_x64-0078D6?style=flat-square&logo=windows&logoColor=white" alt="Windows x64">
-  <img src="https://img.shields.io/badge/Version-1.6.2-28ff73?style=flat-square" alt="Version 1.6.2">
+  <img src="https://img.shields.io/badge/Version-1.7.0-28ff73?style=flat-square" alt="Version 1.7.0">
   <img src="https://img.shields.io/badge/License-ISC-blue?style=flat-square" alt="License: ISC">
 </p>
 
@@ -27,18 +27,21 @@
 crates/
 ├── kinedex-protocol     # Host <-> Guest IPC çerçeveleri, olay şemaları, BMP kare, DroppedArtifact ve ConsoleOutput aktarımı
 ├── kinedex-ecosystem    # VespDex v1 Capture doğrulama ve Dex Ekosistemi (`AsphDex` / `Banshee`) köprüsü
-├── kinedex-analyzer     # Modüler saf Rust (`pe.rs`, `report_html.rs`, `export.rs`, `rules.rs`) analizör, komut deobfuskasyonu, Authenticode imzalayıcı, Masquerading (`KDX-STAT-012`), 55 MITRE kuralı, SARIF birleştirme
+├── kinedex-analyzer     # Modüler saf Rust (`lnk.rs`, `pe.rs`, `report_html.rs`, `export.rs`, `rules.rs`) analizör, MS-SHLLINK (.lnk), PE CheckSum/Forwarders, 60 MITRE kuralı, SARIF birleştirme
 ├── kinedex-vm           # VmBackend trait'i (Hyper-V, QEMU `guestfwd`/-snapshot/QMP, VirtualBox, DryRun), SandboxPreset profilleri ve ağ izolasyonu ön-kontrolü
-├── kinedex-network      # İzole VM Sinkhole (DNS :53, HTTP :80, TLS :443), PCAP, TLS ALPN + JA3 MD5 + SNI, SOCKS4/5, SMTP/FTP/IRC & ham C2 tespiti
+├── kinedex-network      # İzole VM Sinkhole (DNS/DoH :53/:80, HTTP/NCSI :80, TLS :443), PCAP, TLS ALPN + JA3 MD5 + SNI, SOCKS4/5, RDP/SMB/SSH, SMTP/FTP/IRC & ham C2 tespiti
 ├── kinedex-orchestrator # Analiz yaşam döngüsü, otomatik VM Host IP sinkhole yönlendirmesi, karantina (`manifest.json`), `console-output.log` & iptal
-├── kinedex-guest-agent  # Windows VM içinde ETW, Win32 Job, stdout/stderr akışı, COM CLSID / Print Monitor / LSA (`REG_MULTI_SZ`) / Services / UAC izleme
+├── kinedex-guest-agent  # Windows VM içinde ETW (Process/ImageLoad/AMSI/File/Reg/Net/DNS), Win32 Job, stdout/stderr, SilentProcessExit/COM/LSA/UAC & .lnk/.reg/.inf yürütme
 ├── kinedex-cli          # Tehdit avı CLI (`triage`, `batch --sarif`, `rules --tactic`, `--dns-listen`/`--sinkhole-ip`, `search`, `diff`, `export --format sarif|all`, `doctor --json`)
 └── kinedex-gui          # Native DX12 masaüstü kontrol paneli (`eframe` + `wgpu`, TR/EN, 4 tema, YARA/Sigma/SARIF önizleme modalı, Masquerade uyarısı, Host Listen / Sinkhole ayarları)
 ```
 
 ---
 
-## Öne Çıkan Özellikler (`v1.6.0`)
+## Öne Çıkan Özellikler (`v1.7.0`)
+
+- **DoH Sinkhole, NCSI Öykünmesi, HTTP Sızdırma Başlıkları & RDP/SMB/SSH Algılama (`kinedex-network`):** `GET/POST /dns-query` (`application/dns-json` & RFC 8484 `application/dns-message` + base64url `dns=`) DNS-over-HTTPS sorguları yakalanıp sentetik DNS cevabıyla karşılanır; `Authorization`/`Cookie`/`X-*` başlıkları telemetriye alınır; `/ncsi.txt`, `/connecttest.txt`, `/ip` (`ipify`) bağlantı doğrulama uçları öykünür; raw TCP motoru **SSH**, **RDP (`mstshash`)** ve **SMB1/2/3 Negotiate** paketlerini çözer.
+- **ETW `ImageLoad` / `AMSI`, MS-SHLLINK (`.lnk`), PE CheckSum/Forwarders & 60 MITRE Kuralı (`kinedex-guest-agent`, `kinedex-analyzer`):** ETW oturumu artık `Kernel-Process ImageLoad` (`5`, temel OS DLL gürültüsü hariç) ve `AMSI` (`GUID_AMSI` `1101`) olaylarını yakalar; `.lnk`/`.reg`/`.inf` yürütme + `SilentProcessExit` & `Command Processor\AutoRun` kalıcılığı izlenir. Saf Rust `lnk.rs` ikili `.lnk` dosyalarının hedef/argüman/`SW_HIDE` yapısını çözerek `KDX-STAT-013` üretir; `pe.rs` `IMAGEHLP` `CheckSum` ve Export Forwarder'ları (`dll.func`) çıkarır; kural paketi **60 MITRE ATT&CK kuralına** ulaşır (`KDX-DYN-054..057`, `KDX-NET-007`).
 
 - **QEMU İzole `guestfwd` / `-snapshot` Overlay & Hyper-V/VirtualBox Ağ İzolasyonu Ön-Kontrolü (`kinedex-vm`, `kinedex-orchestrator`):** QEMU `restrict=on` usernet ağı üzerinde konuk (`10.0.2.2`) ile Host arasındaki yalnızca Agent (`9440`), HTTP (`80`) ve TLS (`443`) portları otomatik `guestfwd` ile yönlendirilir; `--qemu-overlay` (ve GUI *QEMU Geçici Disk Overlay*) baz `.qcow2` diski korur. `kinedex doctor` Hyper-V VM'lerin `Internal` switch'te ve VirtualBox VM'lerin `hostonly`/`intnet` + hedeflenen snapshot'ta olduğunu doğrular.
 - **Komut Gizleme Çözücüsü (`Deobfuscation`), Authenticode İmzacı Analizi & 55 MITRE Kuralı:** CMD caret (`^`), PowerShell backtick (`` ` ``) ve inline boş tırnak kaçışlarını normalize eden kural motoru, Hex (`0x`/`\xHH`) & ters stager çözücüsü, `WIN_CERTIFICATE` DER içinden `authenticode_signer` çıkarımı (sahte Microsoft `CompanyName` vs harici imza tutarsızlığı dahil) ve `MSBuild`/`CSC`, `Forfiles`/`Pcalua`/`Conhost`, `Auditpol`/USN, `WinRS`/`WMIC /node:`, `PowerShell profile.ps1`/`RunOnceEx` kapsayan **55 MITRE ATT&CK kuralı** (`KDX-DYN-049..053`) + Guest `.cpl` desteği.
@@ -78,7 +81,7 @@ crates/
 # Tüm workspace testlerini, Clippy denetimini ve release derlemesini çalıştır
 cargo test --workspace; if ($LASTEXITCODE -eq 0) { cargo build --release --workspace }
 
-# Ortam, hypervisor ve 55 gömülü MITRE kuralını doğrula (opsiyonel canlı VM ön-kontrolü ve taktik filtresi ile)
+# Ortam, hypervisor ve 60 gömülü MITRE kuralını doğrula (opsiyonel canlı VM ön-kontrolü ve taktik filtresi ile)
 .\target\release\kinedex.exe doctor --json --backend dry-run
 .\target\release\kinedex.exe doctor --backend hyperv --vm kinedex-win11-sandbox --snapshot clean-base
 .\target\release\kinedex.exe rules --validate
@@ -109,7 +112,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\setup-hyperv-sandbox.ps1 -Dry
 # Masaüstü GUI'yi başlat
 .\target\release\kinedex-gui.exe
 
-# Taşınabilir Windows x64 release arşivi üret (target/dist/KineDex-1.6.2-windows-x64.zip)
+# Taşınabilir Windows x64 release arşivi üret (target/dist/KineDex-1.7.0-windows-x64.zip)
 powershell -ExecutionPolicy Bypass -File .\scripts\package-windows.ps1
 ```
 

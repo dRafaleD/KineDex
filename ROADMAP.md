@@ -104,3 +104,8 @@ KineDex, **Dex Ekosistemi** (AsphDex · KineDex · VespDex · Banshee) içinde d
 ## v1.6.2 — Yerel YARA-X `auto` Motoru & Kilitsiz GUI Suite Korelasyonu (Tamamlandı)
 - [x] `kinedex-ecosystem`: `finalize_banshee_summary` ortak normalizasyonu ve yerel Rust `YARA-X` (`engine.exe`) + JS geri düşüşünü destekleyen `--engine auto`
 - [x] `kinedex-orchestrator` & `kinedex-gui`: Paylaşılan `apply_suite_correlation`/`persist_report_files` yardımcıları, arka plan `Banshee`/`AsphDex` GUI görevleri ve arşiv yüklemesinde tutarlı Banshee IOC temizliği
+
+## v1.7.0 — DoH/RDP/SMB/SSH Sinkhole, ETW AMSI/ImageLoad, `.lnk` Ayrıştırıcı, PE CheckSum/Forwarder & 60 MITRE Kuralı (Tamamlandı)
+- [x] `kinedex-network`: DNS-over-HTTPS (`GET`/`POST` + base64url `dns=`) sinkhole yanıtlayıcısı, `Authorization`/`Cookie`/`X-*` başlık çıkarımı, Microsoft NCSI/ConnectTest/ipify öykünmesi ve **SSH / RDP (`mstshash`) / SMB1-3** protokol algılayıcıları
+- [x] `kinedex-guest-agent`: ETW `ImageLoad` (`event_id=5`, baseline DLL gürültü filtresi) & **AMSI** (`GUID_AMSI`, `1101`) yakalaması; `SilentProcessExit`/`Command Processor AutoRun`/`Accessibility` kalıcılığı ve `.lnk`/`.reg`/`.inf` sandbox başlatımı
+- [x] `kinedex-analyzer`, `rules`, `kinedex-cli`, `kinedex-gui`: `#![forbid(unsafe_code)]` MS-SHLLINK (`.lnk`) ayrıştırıcısı (`KDX-STAT-013`), PE `IMAGEHLP` `CheckSum` doğrulaması, EAT **Export Forwarder** analizi (`forwarded_exports`), **60 MITRE ATT&CK kuralı** (`KDX-DYN-054..057`, `KDX-NET-007`) ve HTML/Markdown/IOC JSON/CLI/GUI entegrasyonu

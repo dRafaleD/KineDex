@@ -2,6 +2,21 @@
 
 Tüm önemli KineDex değişiklikleri bu dosyada belgelenir.
 
+## [1.9.0] - 2026-11-29
+### Added
+- **ETW PowerShell ScriptBlock / ProcessStop & İsimlendirilmiş Kanal (Named Pipe) İzleme (`kinedex-guest-agent`):**
+  - `etw_monitor.rs` içine `Microsoft-Windows-PowerShell` (`GUID_POWERSHELL`, event `4104` -> `ps-scriptblock:`) ve `Kernel-Process` `ProcessStop` (`event_id = 2` -> `process-stop: pid=...`) telemetrisi eklendi.
+  - `win_monitor.rs` içinde konuk VM üzerindeki temel sistem kanallarını (`lsass`, `mojo.`, `crashpad_`, vb.) dışlayan `NamedPipeTracker` (`snapshot_named_pipes`) ve `named-pipe: \\.\pipe\<ad>` yakalama eklendi.
+- **DNS Exfiltration Kod Çözme, Cleartext Kimlik & Ağ Port Sweep Algılama (`kinedex-network`):**
+  - `extract_dns_exfil_preview` ile tek/çoklu hex ve base64url DNS tünelleme alt alan adlarından `dns-exfil:` önizlemesi çıkarılır.
+  - `SweepTracker` (`>= 6` benzersiz hedef/kanal -> `port-sweep:`) ve HTTP `Authorization` / FTP `USER` & `PASS` / SMTP `AUTH` yakalayan `net-cred-exfil:` telemetrisi eklendi.
+- **71 JSON + 4 Korelasyonlu MITRE ATT&CK Kuralı (`kinedex-analyzer`, `rules/default_rules.json`):**
+  - `rules/default_rules.json` **71 gömülü JSON kuralına** çıkarıldı: `KDX-DYN-066` (PowerShell ETW ScriptBlock), `KDX-DYN-067` (Şüpheli Named Pipe C2/IPC), `KDX-DYN-068` (ETW Güvenlik Süreci Durdurma), `KDX-NET-009` (Hızlı Port Sweep) ve `KDX-NET-010` (DNS Tünelleme / Açık Metin Kimlik Sızdırma).
+  - `correlate_dynamic_sequences` içine `ransomware-burst:` + gölge kopya/kurtarma devre dışı bırakma (`vssadmin`/`wbadmin`/`bcdedit`/`Win32_ShadowCopy`) çok olaylı korelasyonu (**`KDX-DYN-069`**) eklendi; `is_plain_process_start` artık `ps-scriptblock:` ve `process-stop:` öneklerini çocuk süreç sayımından hariç tutar.
+- **Derin 4'lü Dex Ekosistemi Korelasyonu (`kinedex-ecosystem`, `kinedex-orchestrator`, `kinedex-cli`, `kinedex-gui`):**
+  - `EcosystemTools::vespdex_supports_validate`, `ecosystem_ready()` ve `VespDexBehaviorSummary` (`inspect_vespdex_behavior_summary`) eklendi; `AsphDexStaticSummary::behavior_attached` ve `SuiteCorrelation` alanları (`asphdexBehaviorAttached`, `bansheeBehaviorMode`, `vespdexEventCount`, `vespdexUnattributedEvents`) HTML, Markdown, Defanged IOC, CLI ve Dashboard/Rapor GUI panellerine entegre edildi.
+  - GUI arka plan `AsphDex Statik Tara ↗` düğmesi artık mevcut `behavior.json` dosyasını `--behavior` ile geçirir.
+
 ## [1.8.0] - 2026-11-29
 ### Added
 - **Genişletilmiş Canlı Konuk VM İzleme, Fidye Patlaması & Ağ/RDP Sabotajı (`kinedex-guest-agent`):**

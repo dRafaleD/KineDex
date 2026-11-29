@@ -3,11 +3,57 @@ use crate::i18n::t;
 use crate::widgets::{card_frame, pill_badge};
 use eframe::egui;
 use kinedex_analyzer::{
-    Severity, classify_mitre_tactic, defang_indicator, format_pe_timestamp,
+    ExtractedIocs, Severity, classify_mitre_tactic, defang_indicator, format_pe_timestamp,
     render_attack_navigator_layer, render_defanged_iocs, render_iocs_json, render_markdown_summary,
     render_misp_event, render_sarif_report, render_sigma_rule, render_stix_bundle,
     render_yara_rule,
 };
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct ProtocolBreakdown {
+    dns: usize,
+    doh: usize,
+    tls_ja3: usize,
+    http: usize,
+    http_auth_cookie: usize,
+    rdp_smb_ssh: usize,
+    socks_raw: usize,
+}
+
+fn summarize_network_protocols(iocs: &ExtractedIocs) -> ProtocolBreakdown {
+    let mut pb = ProtocolBreakdown {
+        dns: iocs.domains.len(),
+        tls_ja3: iocs.ja3_hashes.len(),
+        http: iocs.http_requests.len(),
+        ..Default::default()
+    };
+    for req in &iocs.http_requests {
+        let lower = req.to_ascii_lowercase();
+        if lower.contains("; auth=") || lower.contains("; cookie=") || lower.contains("; hdr=") {
+            pb.http_auth_cookie += 1;
+        }
+    }
+    for ep in &iocs.network_endpoints {
+        let lower = ep.to_ascii_lowercase();
+        if lower.starts_with("doh-query:") {
+            pb.doh += 1;
+        } else if lower.starts_with("rdp:")
+            || lower.starts_with("smb:")
+            || lower.starts_with("ssh:")
+        {
+            pb.rdp_smb_ssh += 1;
+        } else if lower.starts_with("socks4:")
+            || lower.starts_with("socks5:")
+            || lower.starts_with("smtp:")
+            || lower.starts_with("ftp:")
+            || lower.starts_with("irc:")
+            || lower.starts_with("bin:")
+        {
+            pb.socks_raw += 1;
+        }
+    }
+    pb
+}
 use std::collections::BTreeMap;
 
 pub fn render_findings(app: &mut KineDexApp, ui: &mut egui::Ui) {
@@ -431,6 +477,40 @@ pub fn render_iocs(app: &mut KineDexApp, ui: &mut egui::Ui) {
     ui.add_space(6.0);
 
     let iocs = &report.iocs;
+    let pb = summarize_network_protocols(iocs);
+    if pb.dns > 0
+        || pb.doh > 0
+        || pb.tls_ja3 > 0
+        || pb.http > 0
+        || pb.rdp_smb_ssh > 0
+        || pb.socks_raw > 0
+    {
+        card_frame(pal).show(ui, |ui| {
+            ui.strong(t(
+                lang,
+                "Ağ Protokol Kırılımı (Sinkhole)",
+                "Network Protocol Breakdown (Sinkhole)",
+            ));
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                for (lbl, count, col) in [
+                    ("DNS", pb.dns, pal.info),
+                    ("DoH", pb.doh, pal.warn),
+                    ("TLS JA3", pb.tls_ja3, pal.accent_soft),
+                    ("HTTP", pb.http, pal.info),
+                    ("HTTP Auth/Cookie", pb.http_auth_cookie, pal.error),
+                    ("RDP/SMB/SSH", pb.rdp_smb_ssh, pal.warn),
+                    ("SOCKS/Raw", pb.socks_raw, pal.error),
+                ] {
+                    if count > 0 {
+                        pill_badge(ui, &format!("{lbl}: {count}"), col, pal.line, pal.surface);
+                    }
+                }
+            });
+        });
+        ui.add_space(6.0);
+    }
+
     for (title, items) in [
         (
             t(lang, "DNS / Domain Sorguları", "DNS / Domain Queries"),
@@ -1048,5 +1128,37 @@ pub fn render_pe_and_strings(app: &mut KineDexApp, ui: &mut egui::Ui) {
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protocol_breakdown_counts_doh_ja3_http_auth_rdp_and_socks() {
+        let iocs = ExtractedIocs {
+            domains: vec!["c2.example.invalid".to_string()],
+            ja3_hashes: vec!["4d7a28d6f2263ed61de88ca66eb011e3".to_string()],
+            http_requests: vec![
+                "http POST http://c2.example.invalid/checkin ; auth=Bearer; cookie=sid=1"
+                    .to_string(),
+                "http GET http://c2.example.invalid/ping".to_string(),
+            ],
+            network_endpoints: vec![
+                "doh-query:dns.evil.test [type=16]".to_string(),
+                "rdp:connect user=admin".to_string(),
+                "socks5:connect target=10.0.0.5:4444".to_string(),
+            ],
+            ..Default::default()
+        };
+        let pb = summarize_network_protocols(&iocs);
+        assert_eq!(pb.dns, 1);
+        assert_eq!(pb.doh, 1);
+        assert_eq!(pb.tls_ja3, 1);
+        assert_eq!(pb.http, 2);
+        assert_eq!(pb.http_auth_cookie, 1);
+        assert_eq!(pb.rdp_smb_ssh, 1);
+        assert_eq!(pb.socks_raw, 1);
     }
 }

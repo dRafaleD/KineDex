@@ -3,8 +3,8 @@ use crate::i18n::{t, verdict_label};
 use crate::widgets::{card_frame, draw_threat_gauge, pill_badge};
 use eframe::egui;
 use kinedex_analyzer::{
-    render_attack_navigator_layer, render_defanged_iocs, render_iocs_json, render_sarif_report,
-    render_stix_bundle,
+    classify_mitre_tactic, render_attack_navigator_layer, render_defanged_iocs, render_iocs_json,
+    render_sarif_report, render_stix_bundle,
 };
 use std::collections::BTreeSet;
 
@@ -245,14 +245,26 @@ pub fn render(app: &mut KineDexApp, ui: &mut egui::Ui) {
         });
     }
 
+    let mut jump_to_tactic: Option<String> = None;
     if !outcome.report.kill_chain.is_empty() {
         ui.add_space(10.0);
         card_frame(pal).show(ui, |ui| {
-            ui.strong(t(
-                lang,
-                "MITRE ATT&CK Kill-Chain Özeti",
-                "MITRE ATT&CK Kill-Chain Summary",
-            ));
+            ui.horizontal(|ui| {
+                ui.strong(t(
+                    lang,
+                    "MITRE ATT&CK Kill-Chain Özeti",
+                    "MITRE ATT&CK Kill-Chain Summary",
+                ));
+                ui.label(
+                    egui::RichText::new(t(
+                        lang,
+                        "· filtrelemek için taktiğe tıklayın",
+                        "· click a stage to filter findings",
+                    ))
+                    .size(11.0)
+                    .color(pal.muted),
+                );
+            });
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 for (idx, stage) in outcome.report.kill_chain.iter().enumerate() {
@@ -260,13 +272,18 @@ pub fn render(app: &mut KineDexApp, ui: &mut egui::Ui) {
                         ui.label(egui::RichText::new("→").monospace().color(pal.muted));
                     }
                     let col = severity_color(stage.max_severity, pal);
-                    pill_badge(
-                        ui,
-                        &format!("{} ({})", stage.tactic, stage.finding_count),
-                        col,
-                        col,
-                        pal.active,
-                    );
+                    let lbl = format!("{} ({})", stage.tactic, stage.finding_count);
+                    if ui
+                        .selectable_label(false, egui::RichText::new(lbl).monospace().color(col))
+                        .on_hover_text(t(
+                            lang,
+                            "Bulgular sekmesinde bu taktiğe atla",
+                            "Jump to Findings filtered by this tactic",
+                        ))
+                        .clicked()
+                    {
+                        jump_to_tactic = Some(stage.tactic.clone());
+                    }
                 }
             });
         });
@@ -311,7 +328,101 @@ pub fn render(app: &mut KineDexApp, ui: &mut egui::Ui) {
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 for tech in techniques {
-                    pill_badge(ui, tech, pal.accent_soft, pal.line, pal.active);
+                    let tactic = classify_mitre_tactic(tech);
+                    if ui
+                        .selectable_label(
+                            false,
+                            egui::RichText::new(tech).monospace().color(pal.accent_soft),
+                        )
+                        .on_hover_text(format!(
+                            "{}: {tactic}",
+                            t(lang, "Taktik filtresini aç", "Open tactic filter")
+                        ))
+                        .clicked()
+                    {
+                        jump_to_tactic = Some(tactic.to_string());
+                    }
+                }
+            });
+        });
+    }
+
+    if let Some(tac) = jump_to_tactic {
+        app.findings_tactic_filter = Some(tac);
+        app.active_panel = NavPanel::Findings;
+    }
+
+    if let Some(dp) = &outcome.report.dynamic_profile {
+        ui.add_space(10.0);
+        card_frame(pal).show(ui, |ui| {
+            ui.strong(t(
+                lang,
+                "Canlı Çalışma Profili (Dynamic Execution Profile)",
+                "Dynamic Execution Profile",
+            ));
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                pill_badge(
+                    ui,
+                    &format!("{} {}s", t(lang, "Süre", "Span"), dp.observed_span_secs),
+                    pal.info,
+                    pal.line,
+                    pal.surface,
+                );
+                let gap_col = if dp.max_idle_gap_secs >= 15 {
+                    pal.warn
+                } else {
+                    pal.muted
+                };
+                pill_badge(
+                    ui,
+                    &format!(
+                        "{} {}s",
+                        t(lang, "Max Bekleme", "Max Gap"),
+                        dp.max_idle_gap_secs
+                    ),
+                    gap_col,
+                    pal.line,
+                    pal.surface,
+                );
+                pill_badge(
+                    ui,
+                    &format!(
+                        "{} {}",
+                        t(lang, "Alt Süreç", "Children"),
+                        dp.child_process_count
+                    ),
+                    pal.accent_soft,
+                    pal.line,
+                    pal.surface,
+                );
+                pill_badge(
+                    ui,
+                    &format!(
+                        "{} {}",
+                        t(lang, "Derinlik", "Depth"),
+                        dp.max_process_tree_depth
+                    ),
+                    pal.accent_soft,
+                    pal.line,
+                    pal.surface,
+                );
+                for (lbl, cnt) in [
+                    ("ETW", dp.etw_events),
+                    ("Agent", dp.agent_events),
+                    ("Hook", dp.hook_events),
+                    ("NetSink", dp.net_sink_events),
+                    ("Sim", dp.sim_events),
+                ] {
+                    if cnt > 0 {
+                        pill_badge(
+                            ui,
+                            &format!("{lbl}: {cnt}"),
+                            pal.muted,
+                            pal.line,
+                            pal.surface,
+                        );
+                    }
                 }
             });
         });
@@ -355,12 +466,19 @@ pub fn render(app: &mut KineDexApp, ui: &mut egui::Ui) {
             if let Some(asph) = &outcome.asphdex_summary {
                 let hash_match = asph.sha256.eq_ignore_ascii_case(&outcome.sample_sha256);
                 ui.monospace(format!(
-                    "AsphDex : sha256_match={} | score={:?} | verdict={:?} | yara_hits={}",
+                    "AsphDex : sha256_match={} | score={:?} | verdict={:?} | yara_hits={} | coverage={}",
                     hash_match,
                     asph.score,
                     asph.verdict,
-                    asph.yara_hits.len()
+                    asph.yara_hits.len(),
+                    asph.yara_coverage.as_deref().unwrap_or("-")
                 ));
+                if !asph.mitre_techniques.is_empty() {
+                    ui.monospace(format!(
+                        "          mitre={}",
+                        asph.mitre_techniques.join(", ")
+                    ));
+                }
             }
             if let Some(ban) = &outcome.banshee_summary {
                 ui.monospace(format!(

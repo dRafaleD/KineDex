@@ -423,6 +423,19 @@ async fn main() -> Result<()> {
 
             let outcome = Orchestrator::run(req, Some(tx)).await?;
             let _ = printer.await;
+            if let Some(dp) = &outcome.report.dynamic_profile {
+                println!(
+                    "[PROFILE] span={}s max_gap={}s children={} depth={} etw={} agent={} net={} sim={}",
+                    dp.observed_span_secs,
+                    dp.max_idle_gap_secs,
+                    dp.child_process_count,
+                    dp.max_process_tree_depth,
+                    dp.etw_events,
+                    dp.agent_events,
+                    dp.net_sink_events,
+                    dp.sim_events
+                );
+            }
             if !outcome.report.findings.is_empty() {
                 println!("\n=== Tespit Edilen Davranışsal Bulgular ===");
                 for f in &outcome.report.findings {
@@ -455,10 +468,12 @@ async fn main() -> Result<()> {
             }
             if let Some(asum) = &outcome.asphdex_summary {
                 println!(
-                    "AsphDex Statik Özeti   : skor={:?} verdict={:?} yara={} ({})",
+                    "AsphDex Statik Özeti   : skor={:?} verdict={:?} yara={} coverage={} mitre={} ({})",
                     asum.score,
                     asum.verdict,
                     asum.yara_hits.len(),
+                    asum.yara_coverage.as_deref().unwrap_or("-"),
+                    asum.mitre_techniques.len(),
                     outcome
                         .asphdex_static_path
                         .as_ref()

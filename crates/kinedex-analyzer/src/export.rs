@@ -146,10 +146,30 @@ pub fn render_markdown_summary(report: &AnalysisReport) -> String {
         "- **Dinamik Risk Skoru:** `{}/100` — {}",
         report.risk_score, report.verdict
     );
-    if let Some(corr) = &report.suite_correlation {
+    if let Some(dp) = &report.dynamic_profile {
         let _ = writeln!(
             out,
-            "- **Birleşik Dex Suite Skoru:** `{}/100` ({}) · AsphDex=`{:?}` · Banshee IOC=`{}`",
+            "- **Çalışma Profili:** süre=`{}s` · max_bekleme=`{}s` · alt_süreç=`{}` · derinlik=`{}` · ETW=`{}` · Agent=`{}` · NetSink=`{}` · Sim=`{}`",
+            dp.observed_span_secs,
+            dp.max_idle_gap_secs,
+            dp.child_process_count,
+            dp.max_process_tree_depth,
+            dp.etw_events,
+            dp.agent_events,
+            dp.net_sink_events,
+            dp.sim_events
+        );
+    }
+    if let Some(corr) = &report.suite_correlation {
+        let cov = corr.asphdex_yara_coverage.as_deref().unwrap_or("-");
+        let mitre = if corr.asphdex_mitre_techniques.is_empty() {
+            "-".to_string()
+        } else {
+            corr.asphdex_mitre_techniques.join(", ")
+        };
+        let _ = writeln!(
+            out,
+            "- **Birleşik Dex Suite Skoru:** `{}/100` ({}) · AsphDex=`{:?}` (yaraCoverage=`{cov}`, mitre=`{mitre}`) · Banshee IOC=`{}`",
             corr.combined_score, corr.combined_verdict, corr.asphdex_score, corr.banshee_ioc_count
         );
     }

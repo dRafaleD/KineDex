@@ -434,8 +434,17 @@ pub fn render_html_report(report: &AnalysisReport, events: &[TelemetryEvent]) ->
             } else {
                 corr.asphdex_yara_hits.join(", ")
             };
+            let cov_str = corr.asphdex_yara_coverage.as_deref().unwrap_or("-");
+            let mitre_str = if corr.asphdex_mitre_techniques.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " · MITRE: <code>{}</code>",
+                    escape_html(&corr.asphdex_mitre_techniques.join(", "))
+                )
+            };
             format!(
-                "<div class='card'><div class='row'><span class='badge sev-med'>DEX SUITE KORELASYONU</span><strong>Birleşik Skor: {}/100 ({})</strong><span class='tag'>SHA-256 Eşleşme: {}</span></div><ul><li>AsphDex Statik: <code>{}</code> ({}) · YARA: <code>{}</code></li><li>Banshee Ağ IOC: <code>{}</code> gözlem · KineDex Dinamik: <code>{}/100</code></li></ul></div>",
+                "<div class='card'><div class='row'><span class='badge sev-med'>DEX SUITE KORELASYONU</span><strong>Birleşik Skor: {}/100 ({})</strong><span class='tag'>SHA-256 Eşleşme: {}</span><span class='tag'>YARA Kapsam: {}</span></div><ul><li>AsphDex Statik: <code>{}</code> ({}) · YARA: <code>{}</code>{}</li><li>Banshee Ağ IOC: <code>{}</code> gözlem · KineDex Dinamik: <code>{}/100</code></li></ul></div>",
                 corr.combined_score,
                 escape_html(&corr.combined_verdict),
                 if corr.sha256_verified {
@@ -443,13 +452,30 @@ pub fn render_html_report(report: &AnalysisReport, events: &[TelemetryEvent]) ->
                 } else {
                     "Hayır"
                 },
+                escape_html(cov_str),
                 escape_html(&asph_str),
                 escape_html(asph_verdict),
                 escape_html(&yara_str),
+                mitre_str,
                 corr.banshee_ioc_count,
                 report.risk_score,
             )
         }
+        None => String::new(),
+    };
+
+    let dynamic_profile_html = match &report.dynamic_profile {
+        Some(dp) => format!(
+            "<div><strong>Dinamik Profil:</strong> süre=<code>{}s</code> · max-bekleme=<code>{}s</code> · alt-süreç=<code>{}</code> · derinlik=<code>{}</code> · ETW=<code>{}</code> · Agent=<code>{}</code> · NetSink=<code>{}</code> · Sim=<code>{}</code></div>",
+            dp.observed_span_secs,
+            dp.max_idle_gap_secs,
+            dp.child_process_count,
+            dp.max_process_tree_depth,
+            dp.etw_events,
+            dp.agent_events,
+            dp.net_sink_events,
+            dp.sim_events,
+        ),
         None => String::new(),
     };
 
@@ -608,6 +634,7 @@ pub fn render_html_report(report: &AnalysisReport, events: &[TelemetryEvent]) ->
       <div><strong>SHA-256:</strong> <code>{sha256}</code> ({size} bayt)</div>
       <div><strong>Statik PE:</strong> {pe_summary}</div>
       <div><strong>Toplam Olay:</strong> {total_events} · <strong>Bulgu:</strong> {finding_count}</div>
+      {dynamic_profile_html}
       {tags_html}
       {capabilities_html}
       {kill_chain_html}
@@ -746,6 +773,7 @@ function downloadArtifact(elId, filename) {{
         tags_html = tags_html,
         capabilities_html = capabilities_html,
         kill_chain_html = kill_chain_html,
+        dynamic_profile_html = dynamic_profile_html,
         defanged_json = defanged_json,
         yara_json = yara_json,
         sigma_json = sigma_json,
@@ -877,8 +905,21 @@ mod tests {
             show_command: Some("Hidden (SW_HIDE)".to_string()),
             ..Default::default()
         });
+        rep_lnk.dynamic_profile = Some(crate::DynamicProfile {
+            observed_span_secs: 18,
+            max_idle_gap_secs: 5,
+            child_process_count: 2,
+            max_process_tree_depth: 3,
+            etw_events: 4,
+            agent_events: 2,
+            hook_events: 0,
+            net_sink_events: 1,
+            sim_events: 0,
+        });
         let html_lnk = render_html_report(&rep_lnk, &events);
         assert!(html_lnk.contains("Windows Kısayol (.lnk)"));
         assert!(html_lnk.contains("mshta.exe"));
+        assert!(html_lnk.contains("Dinamik Profil:"));
+        assert!(html_lnk.contains("derinlik=<code>3</code>"));
     }
 }

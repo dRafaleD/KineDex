@@ -5,6 +5,15 @@ use eframe::egui;
 use kinedex_protocol::{EventKind, TelemetryEvent};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+#[derive(Debug, Clone, Default)]
+struct KindCounters {
+    proc: usize,
+    file: usize,
+    reg: usize,
+    net: usize,
+    dns: usize,
+}
+
 #[derive(Debug, Clone)]
 struct ProcessNode {
     guid: String,
@@ -12,6 +21,7 @@ struct ProcessNode {
     command: String,
     pid: Option<u32>,
     event_count: usize,
+    kinds: KindCounters,
 }
 
 struct ProcessTreeData {
@@ -24,10 +34,19 @@ struct ProcessTreeData {
 fn build_tree(events: &[TelemetryEvent]) -> ProcessTreeData {
     let mut nodes: HashMap<String, ProcessNode> = HashMap::new();
     let mut event_counts: HashMap<String, usize> = HashMap::new();
+    let mut kind_counts: HashMap<String, KindCounters> = HashMap::new();
 
     for ev in events {
         if let Some(guid) = &ev.process_guid {
             *event_counts.entry(guid.clone()).or_insert(0) += 1;
+            let kc = kind_counts.entry(guid.clone()).or_default();
+            match ev.kind {
+                EventKind::ProcessStart => kc.proc += 1,
+                EventKind::FileWrite => kc.file += 1,
+                EventKind::RegistryWrite => kc.reg += 1,
+                EventKind::NetworkConnection => kc.net += 1,
+                EventKind::DnsQuery => kc.dns += 1,
+            }
         }
         if ev.kind == EventKind::ProcessStart
             && let Some(guid) = &ev.process_guid
@@ -38,12 +57,16 @@ fn build_tree(events: &[TelemetryEvent]) -> ProcessTreeData {
                 command: ev.detail.clone(),
                 pid: ev.pid,
                 event_count: 0,
+                kinds: KindCounters::default(),
             });
         }
     }
 
     for (guid, node) in &mut nodes {
         node.event_count = *event_counts.get(guid).unwrap_or(&1);
+        if let Some(kc) = kind_counts.remove(guid) {
+            node.kinds = kc;
+        }
     }
 
     let mut children: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -190,6 +213,17 @@ fn render_node(
             pal.line_hot,
             pal.active,
         );
+        for (tag, count, col) in [
+            ("P", node.kinds.proc, pal.info),
+            ("F", node.kinds.file, pal.warn),
+            ("R", node.kinds.reg, pal.warn),
+            ("N", node.kinds.net, pal.error),
+            ("D", node.kinds.dns, pal.error),
+        ] {
+            if count > 0 {
+                pill_badge(ui, &format!("{tag}:{count}"), col, pal.line, pal.surface);
+            }
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
                 .button(t(lang, "Olayları Filtrele ↗", "Filter Events ↗"))
@@ -282,5 +316,8 @@ mod tests {
             &vec!["g-grand".to_string()]
         );
         assert_eq!(nodes.get("g-child").unwrap().event_count, 2);
+        assert_eq!(nodes.get("g-child").unwrap().kinds.proc, 1);
+        assert_eq!(nodes.get("g-child").unwrap().kinds.file, 1);
+        assert_eq!(nodes.get("g-child").unwrap().kinds.reg, 0);
     }
 }

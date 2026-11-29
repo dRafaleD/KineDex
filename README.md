@@ -5,7 +5,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/Rust-2024_Edition-000000?style=flat-square&logo=rust&logoColor=white" alt="Rust 2024">
   <img src="https://img.shields.io/badge/Platform-Windows_x64-0078D6?style=flat-square&logo=windows&logoColor=white" alt="Windows x64">
-  <img src="https://img.shields.io/badge/Version-1.7.0-28ff73?style=flat-square" alt="Version 1.7.0">
+  <img src="https://img.shields.io/badge/Version-1.8.0-28ff73?style=flat-square" alt="Version 1.8.0">
   <img src="https://img.shields.io/badge/License-ISC-blue?style=flat-square" alt="License: ISC">
 </p>
 
@@ -27,7 +27,7 @@
 crates/
 ├── kinedex-protocol     # Host <-> Guest IPC çerçeveleri, olay şemaları, BMP kare, DroppedArtifact ve ConsoleOutput aktarımı
 ├── kinedex-ecosystem    # VespDex v1 Capture doğrulama ve Dex Ekosistemi (`AsphDex` / `Banshee`) köprüsü
-├── kinedex-analyzer     # Modüler saf Rust (`lnk.rs`, `pe.rs`, `report_html.rs`, `export.rs`, `rules.rs`) analizör, MS-SHLLINK (.lnk), PE CheckSum/Forwarders, 60 MITRE kuralı, SARIF birleştirme
+├── kinedex-analyzer     # Modüler saf Rust (`lnk.rs`, `pe.rs`, `report_html.rs`, `export.rs`, `rules.rs`) analizör, DynamicProfile, çok olaylı korelasyon, 66 MITRE kuralı, SARIF birleştirme
 ├── kinedex-vm           # VmBackend trait'i (Hyper-V, QEMU `guestfwd`/-snapshot/QMP, VirtualBox, DryRun), SandboxPreset profilleri ve ağ izolasyonu ön-kontrolü
 ├── kinedex-network      # İzole VM Sinkhole (DNS/DoH :53/:80, HTTP/NCSI :80, TLS :443), PCAP, TLS ALPN + JA3 MD5 + SNI, SOCKS4/5, RDP/SMB/SSH, SMTP/FTP/IRC & ham C2 tespiti
 ├── kinedex-orchestrator # Analiz yaşam döngüsü, otomatik VM Host IP sinkhole yönlendirmesi, karantina (`manifest.json`), `console-output.log` & iptal
@@ -38,7 +38,10 @@ crates/
 
 ---
 
-## Öne Çıkan Özellikler (`v1.7.0`)
+## Öne Çıkan Özellikler (`v1.8.0`)
+
+- **Dinamik Çalışma Profili (`DynamicProfile`), Çok Olaylı Korelasyon & 66 Gömülü MITRE Kuralı (`kinedex-analyzer`, `rules`):** Olay zaman damgaları ve `process_guid` soyundan oturum süresi, max bekleme boşluğu (`max_idle_gap_secs`), alt süreç sayısı/derinliği ve ETW/Agent/NetSink dağılımı çıkarılır; **Drop-and-Execute** (`KDX-DYN-062`), **Süreç Soyu Tırmanması** (`KDX-DYN-063`) ve **Uyku/Anti-Sandbox Probu** (`KDX-DYN-064`) otomatik eşlenir. Gömülü kural seti `SilentProcessExit`, `Command Processor AutoRun`, ETW `amsi-scan:`, kullanıcı dizini `image-load:`, `ransomware-burst:` ve HTTP Auth/Cookie/Proxy/RDP sabotajıyla **66 kurala** (`KDX-DYN-058..065`, `KDX-NET-008`) genişletilmiştir.
+- **Genişletilmiş Guest Canary İzleme, AsphDex `yaraCoverage` Korelasyonu & Etkileşimli GUI (`kinedex-guest-agent`, `kinedex-ecosystem`, `kinedex-gui`):** `%ProgramData%`, `Desktop` & `Downloads` canary izleme ve gürültü sınırlı `ransomware-burst:` özeti; `AsphDex` `yaraCoverage`/`mitreTechniques` korelasyonu; tıklanabilir Dashboard Kill-Chain/MITRE filtreleri, Process Tree `P/F/R/N/D` olay rozetleri ve **Ağ Protokol Kırılım Çubuğu**.
 
 - **DoH Sinkhole, NCSI Öykünmesi, HTTP Sızdırma Başlıkları & RDP/SMB/SSH Algılama (`kinedex-network`):** `GET/POST /dns-query` (`application/dns-json` & RFC 8484 `application/dns-message` + base64url `dns=`) DNS-over-HTTPS sorguları yakalanıp sentetik DNS cevabıyla karşılanır; `Authorization`/`Cookie`/`X-*` başlıkları telemetriye alınır; `/ncsi.txt`, `/connecttest.txt`, `/ip` (`ipify`) bağlantı doğrulama uçları öykünür; raw TCP motoru **SSH**, **RDP (`mstshash`)** ve **SMB1/2/3 Negotiate** paketlerini çözer.
 - **ETW `ImageLoad` / `AMSI`, MS-SHLLINK (`.lnk`), PE CheckSum/Forwarders & 60 MITRE Kuralı (`kinedex-guest-agent`, `kinedex-analyzer`):** ETW oturumu artık `Kernel-Process ImageLoad` (`5`, temel OS DLL gürültüsü hariç) ve `AMSI` (`GUID_AMSI` `1101`) olaylarını yakalar; `.lnk`/`.reg`/`.inf` yürütme + `SilentProcessExit` & `Command Processor\AutoRun` kalıcılığı izlenir. Saf Rust `lnk.rs` ikili `.lnk` dosyalarının hedef/argüman/`SW_HIDE` yapısını çözerek `KDX-STAT-013` üretir; `pe.rs` `IMAGEHLP` `CheckSum` ve Export Forwarder'ları (`dll.func`) çıkarır; kural paketi **60 MITRE ATT&CK kuralına** ulaşır (`KDX-DYN-054..057`, `KDX-NET-007`).
@@ -81,7 +84,7 @@ crates/
 # Tüm workspace testlerini, Clippy denetimini ve release derlemesini çalıştır
 cargo test --workspace; if ($LASTEXITCODE -eq 0) { cargo build --release --workspace }
 
-# Ortam, hypervisor ve 60 gömülü MITRE kuralını doğrula (opsiyonel canlı VM ön-kontrolü ve taktik filtresi ile)
+# Ortam, hypervisor ve 66 gömülü MITRE kuralını doğrula (opsiyonel canlı VM ön-kontrolü ve taktik filtresi ile)
 .\target\release\kinedex.exe doctor --json --backend dry-run
 .\target\release\kinedex.exe doctor --backend hyperv --vm kinedex-win11-sandbox --snapshot clean-base
 .\target\release\kinedex.exe rules --validate
@@ -112,7 +115,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\setup-hyperv-sandbox.ps1 -Dry
 # Masaüstü GUI'yi başlat
 .\target\release\kinedex-gui.exe
 
-# Taşınabilir Windows x64 release arşivi üret (target/dist/KineDex-1.7.0-windows-x64.zip)
+# Taşınabilir Windows x64 release arşivi üret (target/dist/KineDex-1.8.0-windows-x64.zip)
 powershell -ExecutionPolicy Bypass -File .\scripts\package-windows.ps1
 ```
 

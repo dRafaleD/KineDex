@@ -2,6 +2,23 @@
 
 Tüm önemli KineDex değişiklikleri bu dosyada belgelenir.
 
+## [1.8.0] - 2026-11-29
+### Added
+- **Genişletilmiş Canlı Konuk VM İzleme, Fidye Patlaması & Ağ/RDP Sabotajı (`kinedex-guest-agent`):**
+  - `default_watch_dirs` içine `%ProgramData%`, `%USERPROFILE%\Downloads` ve `%USERPROFILE%\Desktop` yem dizinleri eklendi.
+  - `DirectoryWriteTracker::poll_changes_with_artifacts` içinde ani çoklu yazma/şifreleme fırtınalarında (`>= 12` değişim veya şifreli fidye uzantıları) olay hacmini `MAX_VESPDEX_EVENTS` altında tutarak yüksek sinyalli `ransomware-burst:` olayı üreten algoritma eklendi.
+  - `RegistryRunTracker` izleme listesine `Internet Settings` (`ProxyEnable`/`ProxyServer`/`AutoConfigURL`) ve `Terminal Server` (`fDenyTSConnections`) çalışma zamanı müdahale anahtarları eklendi.
+- **Dinamik Çalışma Profili, Çok Olaylı Korelasyon & 66 Gömülü MITRE Kuralı (`kinedex-analyzer`, `rules/default_rules.json`):**
+  - Canlı oturum telemetrisinden türetilen `DynamicProfile` (`observed_span_secs`, `max_idle_gap_secs`, `child_process_count`, `max_process_tree_depth`, kaynak dağılımı: ETW/Agent/Hook/NetSink/Sim) ve `correlate_dynamic_sequences` eklendi: **Drop-and-Execute** (`KDX-DYN-062` — `T1204.002`), **Süreç Soyu Tırmanması** (`KDX-DYN-063` — `T1204`) ve **Çalışma Zamanı Uyku / Anti-Sandbox Probu** (`KDX-DYN-064` — `T1497.003`).
+  - Gömülü kural katalogu **66 MITRE ATT&CK kuralına** çıkarıldı (`KDX-DYN-058` SilentProcessExit, `KDX-DYN-059` Command Processor AutoRun, `KDX-DYN-060` ETW AMSI `amsi-scan:`, `KDX-DYN-061` ETW kullanıcı dizininden DLL yükleme `image-load:`, `KDX-DYN-065` `ransomware-burst:`, `KDX-NET-008` HTTP `; auth=`/`: cookie=`/`: hdr=` ve Proxy/RDP sabotajı).
+- **AsphDex `yaraCoverage` / `mitreTechniques` Aktarımı & `DryRun` v1.8 Dinamik Telemetri (`kinedex-ecosystem`, `kinedex-orchestrator`):**
+  - `AsphDexStaticSummary` (`parse_asphdex_static_summary`) ve `SuiteCorrelation` artık statik analizden gelen `yaraCoverage` ve `mitreTechniques` verilerini doğrudan korelasyon raporuna yansıtır.
+  - `run_simulated_guest` çevrimdışı simülatörü artık Drop-and-Execute (`payload_stage2.dll` -> ETW `image-load:`), `amsi-scan:`, `Command Processor\AutoRun` ve gerçek localhost sinkhole üzerinden HTTP Auth/Cookie beacon olayları üretir.
+- **CLI, HTML/Markdown & Etkileşimli GUI Yükseltmeleri (`export.rs`, `report_html.rs`, `kinedex-cli`, `kinedex-gui`):**
+  - `Dashboard`: tıklanabilir Kill-Chain & MITRE ATT&CK filtre atlamaları (`NavPanel::Findings` + `findings_tactic_filter`), **Canlı Çalışma Profili** kartı ve AsphDex `coverage`/`mitre` detayı.
+  - `Process Tree`: her süreç düğümünde olay türü kırılım rozetleri (`P`/`F`/`R`/`N`/`D`).
+  - `IOCler & Dışa Aktarım`: **Ağ Protokol Kırılım Çubuğu** (`DNS`, `DoH`, `TLS JA3`, `HTTP Auth/Cookie`, `RDP/SMB/SSH`, `SOCKS/Raw`).
+
 ## [1.7.0] - 2026-11-29
 ### Added
 - **DNS-over-HTTPS (`DoH`), HTTP Sızdırma Başlıkları, NCSI Öykünmesi & RDP/SMB/SSH Algılama (`kinedex-network`):**

@@ -164,7 +164,18 @@ pub struct HttpRequestInfo {
     pub path: String,
     pub host: Option<String>,
     pub user_agent: Option<String>,
+    pub content_type: Option<String>,
+    pub cookie: Option<String>,
+    pub authorization: Option<String>,
+    pub custom_headers: Vec<String>,
     pub body_preview: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DohQueryInfo {
+    pub qname: String,
+    pub qtype: u16,
+    pub wire_query: Option<Vec<u8>>,
 }
 
 fn is_tls_grease(val: u16) -> bool {
@@ -408,13 +419,18 @@ pub fn parse_http_request(buf: &[u8]) -> Option<HttpRequestInfo> {
 
     let mut host = None;
     let mut user_agent = None;
+    let mut content_type = None;
+    let mut cookie = None;
+    let mut authorization = None;
+    let mut custom_headers = Vec::new();
     for line in lines {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             break;
         }
         if let Some((name, val)) = trimmed.split_once(':') {
-            let lower = name.trim().to_ascii_lowercase();
+            let header_name = name.trim();
+            let lower = header_name.to_ascii_lowercase();
             let cleaned = clean_http_field(val, 160);
             if cleaned.is_empty() {
                 continue;
@@ -423,6 +439,16 @@ pub fn parse_http_request(buf: &[u8]) -> Option<HttpRequestInfo> {
                 host = Some(clean_http_field(&cleaned, 128));
             } else if lower == "user-agent" && user_agent.is_none() {
                 user_agent = Some(cleaned);
+            } else if lower == "content-type" && content_type.is_none() {
+                content_type = Some(clean_http_field(&cleaned, 96));
+            } else if lower == "cookie" && cookie.is_none() {
+                cookie = Some(clean_http_field(&cleaned, 128));
+            } else if lower == "authorization" && authorization.is_none() {
+                authorization = Some(clean_http_field(&cleaned, 128));
+            } else if lower.starts_with("x-") && custom_headers.len() < 4 && header_name.len() <= 40
+            {
+                let safe_name = clean_http_field(header_name, 40);
+                custom_headers.push(format!("{safe_name}={}", clean_http_field(&cleaned, 96)));
             }
         }
     }
@@ -442,8 +468,172 @@ pub fn parse_http_request(buf: &[u8]) -> Option<HttpRequestInfo> {
         path: clean_http_field(raw_path, 256),
         host,
         user_agent,
+        content_type,
+        cookie,
+        authorization,
+        custom_headers,
         body_preview,
     })
+}
+
+fn decode_base64url(input: &str) -> Option<Vec<u8>> {
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'-' | b'+' => Some(62),
+            b'_' | b'/' => Some(63),
+            _ => None,
+        }
+    }
+
+    let cleaned: Vec<u8> = input
+        .bytes()
+        .take_while(|&b| b != b'=')
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if cleaned.len() < 4 {
+        return None;
+    }
+
+    let mut out = Vec::with_capacity((cleaned.len() * 3) / 4);
+    let mut idx = 0usize;
+    while idx < cleaned.len() {
+        let rem = cleaned.len() - idx;
+        if rem == 1 {
+            return None;
+        }
+        let a = val(cleaned[idx])?;
+        let b = val(cleaned[idx + 1])?;
+        out.push((a << 2) | (b >> 4));
+        if rem >= 3 {
+            let c = val(cleaned[idx + 2])?;
+            out.push((b << 4) | (c >> 2));
+            if rem >= 4 {
+                let d = val(cleaned[idx + 3])?;
+                out.push((c << 6) | d);
+            }
+        }
+        idx += 4;
+    }
+    Some(out)
+}
+
+fn parse_doh_qtype(raw: &str) -> u16 {
+    let up = raw.trim().to_ascii_uppercase();
+    match up.as_str() {
+        "AAAA" => 28,
+        "TXT" => 16,
+        "HTTPS" => 65,
+        _ => up.parse::<u16>().unwrap_or(1),
+    }
+}
+
+/// Extract a DNS-over-HTTPS (DoH JSON GET or RFC 8484 DNS wire GET/POST) query cleanly.
+pub fn parse_doh_request(buf: &[u8], req: &HttpRequestInfo) -> Option<DohQueryInfo> {
+    let (base_path, query_str) = req
+        .path
+        .split_once('?')
+        .map_or((req.path.as_str(), ""), |(p, q)| (p, q));
+    let lower_base = base_path.to_ascii_lowercase();
+    let is_doh_ctype = req
+        .content_type
+        .as_deref()
+        .is_some_and(|c| c.to_ascii_lowercase().contains("application/dns-"));
+    let is_doh_path = lower_base == "/dns-query" || lower_base == "/resolve";
+    if !is_doh_path && !is_doh_ctype {
+        return None;
+    }
+
+    if req.method == "POST"
+        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+    {
+        let body = &buf[pos + 4..];
+        if let Some(q) = crate::parse_dns_question(body) {
+            return Some(DohQueryInfo {
+                qname: q.qname,
+                qtype: q.qtype,
+                wire_query: Some(body.to_vec()),
+            });
+        }
+    }
+
+    let mut qname: Option<String> = None;
+    let mut qtype = 1u16;
+    for pair in query_str.split('&') {
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
+        match k.to_ascii_lowercase().as_str() {
+            "dns" => {
+                if let Some(wire) = decode_base64url(v)
+                    && let Some(q) = crate::parse_dns_question(&wire)
+                {
+                    return Some(DohQueryInfo {
+                        qname: q.qname,
+                        qtype: q.qtype,
+                        wire_query: Some(wire),
+                    });
+                }
+            }
+            "name" => {
+                let safe: String = v
+                    .trim()
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+                    .take(253)
+                    .collect();
+                if !safe.is_empty() {
+                    qname = Some(safe);
+                }
+            }
+            "type" => qtype = parse_doh_qtype(v),
+            _ => {}
+        }
+    }
+
+    qname.map(|q| DohQueryInfo {
+        qname: q,
+        qtype,
+        wire_query: None,
+    })
+}
+
+/// Build an RFC 8484 (`application/dns-message`) or JSON (`application/dns-json`) DoH response.
+pub fn build_doh_http_response(doh: &DohQueryInfo, sinkhole_ip: Ipv4Addr) -> Vec<u8> {
+    if let Some(wire) = &doh.wire_query
+        && let Some(dns_reply) = crate::build_dns_response(wire, sinkhole_ip)
+    {
+        let mut resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            dns_reply.len()
+        )
+        .into_bytes();
+        resp.extend_from_slice(&dns_reply);
+        return resp;
+    }
+
+    let safe_name: String = doh
+        .qname
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .take(253)
+        .collect();
+    let answer_data = match doh.qtype {
+        28 => Ipv6Addr::LOCALHOST.to_string(),
+        16 => "kinedex-sinkhole".to_string(),
+        _ => sinkhole_ip.to_string(),
+    };
+    let body = format!(
+        r#"{{"Status":0,"TC":false,"RD":true,"RA":true,"AD":false,"CD":false,"Question":[{{"name":"{safe_name}","type":{}}}],"Answer":[{{"name":"{safe_name}","type":{},"TTL":60,"data":"{answer_data}"}}]}}"#,
+        doh.qtype, doh.qtype
+    );
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/dns-json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .into_bytes()
 }
 
 /// Build a valid minimal TLS fatal alert record (`handshake_failure`) for TLS sinkhole peers.
@@ -575,6 +765,52 @@ pub fn inspect_raw_tcp_protocol(buf: &[u8]) -> Option<RawProtocolProbe> {
             response: b":kinedex-sink 001 sandbox :Welcome\r\n".to_vec(),
         });
     }
+    if upper.starts_with("SSH-1.") || upper.starts_with("SSH-2.") {
+        return Some(RawProtocolProbe {
+            protocol: "ssh",
+            detail: format!("ssh:banner {first_line}"),
+            target_domain: None,
+            needs_socks5_connect: false,
+            response: b"SSH-2.0-OpenSSH_8.9\r\n".to_vec(),
+        });
+    }
+    if buf.len() >= 11 && buf[0] == 0x03 && buf[1] == 0x00 && buf[5] == 0xE0 {
+        let user_suffix = lossy
+            .find("mstshash=")
+            .map(|pos| {
+                let raw_user = &lossy[pos + 9..];
+                let clean = clean_http_field(raw_user.split(['\r', '\n']).next().unwrap_or(""), 48);
+                if clean.is_empty() {
+                    String::new()
+                } else {
+                    format!(" user={clean}")
+                }
+            })
+            .unwrap_or_default();
+        return Some(RawProtocolProbe {
+            protocol: "rdp",
+            detail: format!("rdp:connect{user_suffix}"),
+            target_domain: None,
+            needs_socks5_connect: false,
+            response: vec![
+                0x03, 0x00, 0x00, 0x0b, 0x06, 0xd0, 0x00, 0x00, 0x12, 0x34, 0x00,
+            ],
+        });
+    }
+    if buf.len() >= 8 && (&buf[4..8] == b"\xfeSMB" || &buf[4..8] == b"\xffSMB") {
+        let dialect = if &buf[4..8] == b"\xfeSMB" {
+            "SMB2/3"
+        } else {
+            "SMB1"
+        };
+        return Some(RawProtocolProbe {
+            protocol: "smb",
+            detail: format!("smb:negotiate proto={dialect} ({}B)", buf.len()),
+            target_domain: None,
+            needs_socks5_connect: false,
+            response: Vec::new(),
+        });
+    }
 
     if buf[..buf.len().min(16)]
         .iter()
@@ -597,9 +833,43 @@ pub fn inspect_raw_tcp_protocol(buf: &[u8]) -> Option<RawProtocolProbe> {
     None
 }
 
-/// Build an appropriate synthetic HTTP response based on the requested path.
-pub fn build_synthetic_http_response(req: &HttpRequestInfo) -> Vec<u8> {
+/// Build an appropriate synthetic HTTP response based on the requested path and sinkhole IP.
+pub fn build_synthetic_http_response_for_ip(
+    req: &HttpRequestInfo,
+    sinkhole_ip: Ipv4Addr,
+) -> Vec<u8> {
     let lower_path = req.path.to_ascii_lowercase();
+    let lower_host = req.host.as_deref().unwrap_or("").to_ascii_lowercase();
+    if lower_path == "/ncsi.txt" || lower_host.contains("msftncsi.com") {
+        let body = b"Microsoft NCSI";
+        return format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            String::from_utf8_lossy(body)
+        )
+        .into_bytes();
+    }
+    if lower_path == "/connecttest.txt" || lower_host.contains("msftconnecttest.com") {
+        let body = b"Microsoft Connect Test";
+        return format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            String::from_utf8_lossy(body)
+        )
+        .into_bytes();
+    }
+    if lower_path == "/ip"
+        || lower_host.contains("ipify.org")
+        || lower_host.contains("ifconfig.me")
+        || lower_host.contains("icanhazip.com")
+    {
+        let body = sinkhole_ip.to_string();
+        return format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes();
+    }
     if lower_path.ends_with(".ps1") || lower_path.ends_with(".bat") || lower_path.ends_with(".cmd")
     {
         let body = b"# kinedex sinkhole stub\r\n";
@@ -623,6 +893,11 @@ pub fn build_synthetic_http_response(req: &HttpRequestInfo) -> Vec<u8> {
         .into_bytes();
     }
     b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec()
+}
+
+/// Build an appropriate synthetic HTTP response based on the requested path.
+pub fn build_synthetic_http_response(req: &HttpRequestInfo) -> Vec<u8> {
+    build_synthetic_http_response_for_ip(req, Ipv4Addr::LOCALHOST)
 }
 
 #[cfg(test)]
@@ -724,16 +999,34 @@ mod tests {
         let (target, dom) = parse_socks5_connect(&s5_conn).expect("socks5 connect");
         assert_eq!(target, "tor.net:9050");
         assert_eq!(dom.as_deref(), Some("tor.net"));
+
+        let ssh = inspect_raw_tcp_protocol(b"SSH-2.0-libssh_0.10.0\r\n").expect("ssh probe");
+        assert_eq!(ssh.protocol, "ssh");
+        assert!(ssh.detail.contains("SSH-2.0-libssh_0.10.0"));
+
+        let mut rdp = vec![0x03, 0x00, 0x00, 0x24, 0x1f, 0xe0, 0, 0, 0, 0, 0];
+        rdp.extend_from_slice(b"Cookie: mstshash=Administrator\r\n");
+        let rdp_probe = inspect_raw_tcp_protocol(&rdp).expect("rdp probe");
+        assert_eq!(rdp_probe.protocol, "rdp");
+        assert!(rdp_probe.detail.contains("user=Administrator"));
+
+        let smb = [0x00, 0x00, 0x00, 0x20, 0xfe, b'S', b'M', b'B', 0x40, 0x00];
+        let smb_probe = inspect_raw_tcp_protocol(&smb).expect("smb probe");
+        assert_eq!(smb_probe.protocol, "smb");
+        assert!(smb_probe.detail.contains("SMB2/3"));
     }
 
     #[test]
     fn parses_http_request_host_and_user_agent() {
-        let req = b"GET /stage2.bin HTTP/1.1\r\nHost: c2.evil.local:8443\r\nUser-Agent: KineDexTest/1.0\r\n\r\n";
+        let req = b"GET /stage2.bin HTTP/1.1\r\nHost: c2.evil.local:8443\r\nUser-Agent: KineDexTest/1.0\r\nAuthorization: Bearer topsecret\r\nCookie: sid=xyz\r\nX-C2-Session: node-01\r\n\r\n";
         let info = parse_http_request(req).expect("valid HTTP request");
         assert_eq!(info.method, "GET");
         assert_eq!(info.path, "/stage2.bin");
         assert_eq!(info.host.as_deref(), Some("c2.evil.local:8443"));
         assert_eq!(info.user_agent.as_deref(), Some("KineDexTest/1.0"));
+        assert_eq!(info.authorization.as_deref(), Some("Bearer topsecret"));
+        assert_eq!(info.cookie.as_deref(), Some("sid=xyz"));
+        assert_eq!(info.custom_headers, vec!["X-C2-Session=node-01"]);
         assert!(info.body_preview.is_none());
         assert!(parse_http_request(b"\x16\x03\x01binary").is_none());
 
@@ -744,6 +1037,49 @@ mod tests {
         assert_eq!(
             post_info.body_preview.as_deref(),
             Some("user=victim&host=WIN11-SANDBOX")
+        );
+    }
+
+    #[test]
+    fn parses_doh_json_and_wire_requests_and_ncsi_stubs() {
+        let get_json =
+            b"GET /dns-query?name=beacon.doh.test&type=AAAA HTTP/1.1\r\nHost: dns.google\r\n\r\n";
+        let req = parse_http_request(get_json).unwrap();
+        let doh = parse_doh_request(get_json, &req).expect("DoH GET");
+        assert_eq!(doh.qname, "beacon.doh.test");
+        assert_eq!(doh.qtype, 28);
+        let resp = String::from_utf8(build_doh_http_response(
+            &doh,
+            Ipv4Addr::new(192, 168, 56, 1),
+        ))
+        .unwrap();
+        assert!(resp.contains("application/dns-json"));
+        assert!(resp.contains("beacon.doh.test"));
+
+        // RFC 8484 POST application/dns-message
+        let mut dns_wire = vec![
+            0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        dns_wire.extend_from_slice(b"\x03doh\x04evil\x03org\x00");
+        dns_wire.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]);
+        let mut post_wire = format!(
+            "POST /dns-query HTTP/1.1\r\nHost: cloudflare-dns.com\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\n\r\n",
+            dns_wire.len()
+        )
+        .into_bytes();
+        post_wire.extend_from_slice(&dns_wire);
+        let post_req = parse_http_request(&post_wire).unwrap();
+        let post_doh = parse_doh_request(&post_wire, &post_req).expect("DoH wire POST");
+        assert_eq!(post_doh.qname, "doh.evil.org");
+        let wire_resp = build_doh_http_response(&post_doh, Ipv4Addr::new(10, 10, 0, 5));
+        assert!(String::from_utf8_lossy(&wire_resp).contains("application/dns-message"));
+        assert_eq!(&wire_resp[wire_resp.len() - 4..], &[10, 10, 0, 5]);
+
+        let ncsi = parse_http_request(b"GET /ncsi.txt HTTP/1.1\r\nHost: www.msftncsi.com\r\n\r\n")
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&build_synthetic_http_response(&ncsi))
+                .ends_with("Microsoft NCSI")
         );
     }
 

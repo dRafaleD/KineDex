@@ -3,9 +3,10 @@ pub mod pcap;
 use kinedex_protocol::{EventKind, TelemetryEvent, TelemetrySource};
 use pcap::PcapWriter;
 pub use pcap::{
-    HttpRequestInfo, RawProtocolProbe, TlsClientHelloInfo, build_synthetic_http_response,
-    build_tls_handshake_failure_alert, inspect_raw_tcp_protocol, md5_hex, parse_http_request,
-    parse_socks5_connect, parse_tls_client_hello,
+    DohQueryInfo, HttpRequestInfo, RawProtocolProbe, TlsClientHelloInfo, build_doh_http_response,
+    build_synthetic_http_response, build_synthetic_http_response_for_ip,
+    build_tls_handshake_failure_alert, inspect_raw_tcp_protocol, md5_hex, parse_doh_request,
+    parse_http_request, parse_socks5_connect, parse_tls_client_hello,
 };
 use serde::{Deserialize, Serialize};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -163,12 +164,20 @@ pub async fn start_sinkhole(
     spawn_tcp_sinkhole_loop(
         http_listener,
         http_addr,
+        sink_ip,
         event_tx.clone(),
         shutdown_rx.clone(),
         pcap_writer.clone(),
     );
     if let (Some(listener), Some(local_addr)) = (tls_listener, tls_addr) {
-        spawn_tcp_sinkhole_loop(listener, local_addr, event_tx, shutdown_rx, pcap_writer);
+        spawn_tcp_sinkhole_loop(
+            listener,
+            local_addr,
+            sink_ip,
+            event_tx,
+            shutdown_rx,
+            pcap_writer,
+        );
     }
 
     Ok(SinkholeHandle {
@@ -183,6 +192,7 @@ pub async fn start_sinkhole(
 fn spawn_tcp_sinkhole_loop(
     listener: TcpListener,
     local_addr: SocketAddr,
+    sink_ip: Ipv4Addr,
     event_tx: mpsc::Sender<TelemetryEvent>,
     mut shutdown: watch::Receiver<bool>,
     pcap_writer: Option<Arc<PcapWriter>>,
@@ -196,7 +206,7 @@ fn spawn_tcp_sinkhole_loop(
                     let tx = event_tx.clone();
                     let writer = pcap_writer.clone();
                     tokio::spawn(async move {
-                        handle_tcp_sinkhole_connection(stream, peer, local_addr, tx, writer).await;
+                        handle_tcp_sinkhole_connection(stream, peer, local_addr, sink_ip, tx, writer).await;
                     });
                 }
             }
@@ -236,6 +246,7 @@ async fn handle_tcp_sinkhole_connection(
     mut stream: TcpStream,
     peer: SocketAddr,
     local_addr: SocketAddr,
+    sink_ip: Ipv4Addr,
     tx: mpsc::Sender<TelemetryEvent>,
     writer: Option<Arc<PcapWriter>>,
 ) {
@@ -281,21 +292,46 @@ async fn handle_tcp_sinkhole_connection(
             emit_domain_if_hostname(&tx, host).await;
         }
         let ua = http.user_agent.as_deref().unwrap_or("-");
+        if let Some(doh) = parse_doh_request(slice, &http) {
+            emit_domain_if_hostname(&tx, &doh.qname).await;
+            let doh_ev = TelemetryEvent::new_now(
+                EventKind::NetworkConnection,
+                format!(
+                    "doh-query:{} [type={} ua={ua}] ({peer})",
+                    doh.qname, doh.qtype
+                ),
+                TelemetrySource::HostNetworkSink,
+            );
+            let _ = tx.send(doh_ev).await;
+            let resp = build_doh_http_response(&doh, sink_ip);
+            write_reply_and_pcap(&mut stream, local_addr, peer, &writer, &resp).await;
+            return;
+        }
+
         let host = http.host.as_deref().unwrap_or("-");
-        let body_part = http
-            .body_preview
-            .as_deref()
-            .map_or_else(String::new, |b| format!("; body={b}"));
+        let mut extras = String::new();
+        if let Some(auth) = &http.authorization {
+            extras.push_str(&format!("; auth={auth}"));
+        }
+        if let Some(cookie) = &http.cookie {
+            extras.push_str(&format!("; cookie={cookie}"));
+        }
+        if !http.custom_headers.is_empty() {
+            extras.push_str(&format!("; hdr={}", http.custom_headers.join(",")));
+        }
+        if let Some(body) = &http.body_preview {
+            extras.push_str(&format!("; body={body}"));
+        }
         let ev = TelemetryEvent::new_now(
             EventKind::NetworkConnection,
             format!(
-                "http {} {}{} [ua={ua}{body_part}] ({peer})",
-                http.method, host, http.path
+                "http {} {host}{} [ua={ua}{extras}] ({peer})",
+                http.method, http.path
             ),
             TelemetrySource::HostNetworkSink,
         );
         let _ = tx.send(ev).await;
-        let resp = build_synthetic_http_response(&http);
+        let resp = build_synthetic_http_response_for_ip(&http, sink_ip);
         write_reply_and_pcap(&mut stream, local_addr, peer, &writer, &resp).await;
         return;
     }
@@ -625,5 +661,47 @@ mod tests {
         assert!(saw_socks_dns);
         assert!(saw_socks_conn);
         assert!(saw_tls);
+    }
+
+    #[tokio::test]
+    async fn doh_over_http_emits_dns_and_doh_telemetry_and_json_reply() {
+        let (tx, mut rx) = mpsc::channel(16);
+        let cfg = SinkholeConfig {
+            sinkhole_ip: Ipv4Addr::new(192, 168, 56, 1),
+            ..Default::default()
+        };
+        let handle = start_sinkhole(cfg, tx).await.unwrap();
+        let http_addr = handle.http_addr.unwrap();
+
+        let mut stream = tokio::net::TcpStream::connect(http_addr).await.unwrap();
+        stream
+            .write_all(b"GET /dns-query?name=doh-c2.kinedex.local&type=A HTTP/1.1\r\nHost: dns.google\r\nUser-Agent: DoHClient/1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut buf = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut buf)
+            .await
+            .unwrap();
+        let resp_text = String::from_utf8_lossy(&buf);
+        assert!(resp_text.contains("192.168.56.1"));
+
+        let mut saw_dns = false;
+        let mut saw_doh_conn = false;
+        for _ in 0..8 {
+            if let Ok(Some(ev)) =
+                tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv()).await
+            {
+                if ev.kind == EventKind::DnsQuery && ev.detail == "doh-c2.kinedex.local" {
+                    saw_dns = true;
+                }
+                if ev.kind == EventKind::NetworkConnection
+                    && ev.detail.contains("doh-query:doh-c2.kinedex.local")
+                {
+                    saw_doh_conn = true;
+                }
+            }
+        }
+        assert!(saw_dns);
+        assert!(saw_doh_conn);
     }
 }

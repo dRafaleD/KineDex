@@ -99,30 +99,67 @@ impl DirectoryWriteTracker {
         max_bytes: usize,
         remaining_budget: usize,
     ) -> (Vec<TelemetryEvent>, Vec<CollectedArtifact>) {
+        const BURST_THRESHOLD: usize = 12;
+        const RANSOM_EXT_THRESHOLD: usize = 5;
+        const MAX_INDIVIDUAL_EVENTS: usize = 24;
+
         let mut current = HashMap::new();
         for dir in &self.dirs {
             Self::scan_dir(dir, 2, &mut current);
         }
 
+        let mut changed: Vec<(&PathBuf, &(u64, Option<SystemTime>))> = current
+            .iter()
+            .filter(|(path, meta)| self.seen.get(*path) != Some(*meta))
+            .collect();
+        changed.sort_by(|a, b| a.0.cmp(b.0));
+
         let mut events = Vec::new();
         let mut artifacts = Vec::new();
-        for (path, meta) in &current {
-            if self.seen.get(path) != Some(meta) {
-                let (detail, artifact) = inspect_dropped_file(
-                    path,
-                    meta.0,
-                    collect && artifacts.len() < remaining_budget,
-                    max_bytes,
+        let mut ransom_ext_count = 0usize;
+        let mut sample_paths = Vec::new();
+
+        for (path, meta) in &changed {
+            if is_ransomware_indicator_path(path) {
+                ransom_ext_count += 1;
+            }
+            if sample_paths.len() < 4 {
+                sample_paths.push(
+                    path.file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("file")
+                        .to_string(),
                 );
+            }
+            let (detail, artifact) = inspect_dropped_file(
+                path,
+                meta.0,
+                collect && artifacts.len() < remaining_budget,
+                max_bytes,
+            );
+            let is_high_value = detail.contains("[sha256=") || is_ransomware_indicator_path(path);
+            if let Some(art) = artifact {
+                artifacts.push(art);
+            }
+            if is_high_value || events.len() < MAX_INDIVIDUAL_EVENTS {
                 events.push(TelemetryEvent::new_now(
                     EventKind::FileWrite,
                     detail,
                     TelemetrySource::GuestAgent,
                 ));
-                if let Some(art) = artifact {
-                    artifacts.push(art);
-                }
             }
+        }
+
+        if changed.len() >= BURST_THRESHOLD || ransom_ext_count >= RANSOM_EXT_THRESHOLD {
+            events.push(TelemetryEvent::new_now(
+                EventKind::FileWrite,
+                format!(
+                    "ransomware-burst: {} rapid file writes (ransom_indicators={ransom_ext_count}; samples={})",
+                    changed.len(),
+                    sample_paths.join(", ")
+                ),
+                TelemetrySource::GuestAgent,
+            ));
         }
         self.seen = current;
         (events, artifacts)
@@ -219,6 +256,31 @@ impl RegistryRunTracker {
     }
 }
 
+fn is_ransomware_indicator_path(path: &Path) -> bool {
+    const RANSOM_EXTS: &[&str] = &[
+        "locked", "enc", "crypted", "crypt", "ryk", "lockbit", "blackcat", "akira", "wncry",
+        "wcry", "zepto", "cerber",
+    ];
+    if let Some(ext) = path.extension().and_then(|e| e.to_str())
+        && RANSOM_EXTS.contains(&ext.to_ascii_lowercase().as_str())
+    {
+        return true;
+    }
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    [
+        "readme_decrypt",
+        "decrypt_instructions",
+        "how_to_decrypt",
+        "restore_files",
+    ]
+    .iter()
+    .any(|kw| name.contains(kw))
+}
+
 pub fn default_watch_dirs(staging_dir: &Path) -> Vec<PathBuf> {
     let mut set = HashSet::new();
     set.insert(staging_dir.to_path_buf());
@@ -240,6 +302,10 @@ pub fn default_watch_dirs(staging_dir: &Path) -> Vec<PathBuf> {
         }
     }
     if let Ok(program_data) = std::env::var("ProgramData") {
+        let pd_path = PathBuf::from(&program_data);
+        if pd_path.is_dir() {
+            set.insert(pd_path);
+        }
         let common_startup = PathBuf::from(program_data)
             .join("Microsoft")
             .join("Windows")
@@ -260,7 +326,14 @@ pub fn default_watch_dirs(staging_dir: &Path) -> Vec<PathBuf> {
         }
     }
     if let Ok(userprofile) = std::env::var("USERPROFILE") {
-        let docs = PathBuf::from(userprofile).join("Documents");
+        let home = PathBuf::from(userprofile);
+        for user_canary in ["Desktop", "Downloads"] {
+            let p = home.join(user_canary);
+            if p.is_dir() {
+                set.insert(p);
+            }
+        }
+        let docs = home.join("Documents");
         for ps_dir in ["WindowsPowerShell", "PowerShell"] {
             let p = docs.join(ps_dir);
             if p.is_dir() {
@@ -566,6 +639,20 @@ mod win32_impl {
             Some(&["configuration"]),
             &mut out,
         );
+        read_registry_values(
+            HKEY_CURRENT_USER,
+            "HKCU",
+            r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+            Some(&["proxyenable", "proxyserver", "autoconfigurl"]),
+            &mut out,
+        );
+        read_registry_values(
+            HKEY_LOCAL_MACHINE,
+            "HKLM",
+            r"SYSTEM\CurrentControlSet\Control\Terminal Server",
+            Some(&["fdenytsconnections"]),
+            &mut out,
+        );
         read_com_clsid_inproc_values(&mut out);
         out
     }
@@ -849,6 +936,25 @@ mod tests {
             decode_registry_value_bytes(7, &multi),
             "kerberos, msv1_0, evilssp"
         );
+    }
+
+    #[test]
+    fn directory_tracker_emits_ransomware_burst_and_caps_ordinary_noise() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut tracker = DirectoryWriteTracker::new(vec![tmp.path().to_path_buf()]);
+        for i in 0..30 {
+            let ext = if i < 6 { "locked" } else { "txt" };
+            std::fs::write(tmp.path().join(format!("doc_{i:02}.{ext}")), b"enc").unwrap();
+        }
+        let changes = tracker.poll_changes();
+        let burst = changes
+            .iter()
+            .find(|e| e.detail.contains("ransomware-burst:"))
+            .expect("expected ransomware-burst telemetry event");
+        assert!(burst.detail.contains("30 rapid file writes"));
+        assert!(burst.detail.contains("ransom_indicators=6"));
+        // 24 ordinary + 1 summary = 25 max events even when 30 files changed.
+        assert!(changes.len() <= 25);
     }
 
     #[cfg(windows)]

@@ -443,8 +443,25 @@ pub fn render_html_report(report: &AnalysisReport, events: &[TelemetryEvent]) ->
                     escape_html(&corr.asphdex_mitre_techniques.join(", "))
                 )
             };
+            let beh_badge = if corr.asphdex_behavior_attached {
+                "<span class='tag'>AsphDex --behavior: Bağlı</span>"
+            } else {
+                ""
+            };
+            let banshee_mode = if corr.banshee_behavior_mode {
+                " (behavior v1)"
+            } else {
+                ""
+            };
+            let vespdex_str = match corr.vespdex_event_count {
+                Some(total) => format!(
+                    " · VespDex: <code>{total} olay</code> (ilişkisiz={})",
+                    corr.vespdex_unattributed_events.unwrap_or(0)
+                ),
+                None => String::new(),
+            };
             format!(
-                "<div class='card'><div class='row'><span class='badge sev-med'>DEX SUITE KORELASYONU</span><strong>Birleşik Skor: {}/100 ({})</strong><span class='tag'>SHA-256 Eşleşme: {}</span><span class='tag'>YARA Kapsam: {}</span></div><ul><li>AsphDex Statik: <code>{}</code> ({}) · YARA: <code>{}</code>{}</li><li>Banshee Ağ IOC: <code>{}</code> gözlem · KineDex Dinamik: <code>{}/100</code></li></ul></div>",
+                "<div class='card'><div class='row'><span class='badge sev-med'>DEX SUITE KORELASYONU</span><strong>Birleşik Skor: {}/100 ({})</strong><span class='tag'>SHA-256 Eşleşme: {}</span><span class='tag'>YARA Kapsam: {}</span>{beh_badge}</div><ul><li>AsphDex Statik: <code>{}</code> ({}) · YARA: <code>{}</code>{}</li><li>Banshee Ağ IOC: <code>{}</code> gözlem{banshee_mode}{} · KineDex Dinamik: <code>{}/100</code></li></ul></div>",
                 corr.combined_score,
                 escape_html(&corr.combined_verdict),
                 if corr.sha256_verified {
@@ -458,6 +475,7 @@ pub fn render_html_report(report: &AnalysisReport, events: &[TelemetryEvent]) ->
                 escape_html(&yara_str),
                 mitre_str,
                 corr.banshee_ioc_count,
+                vespdex_str,
                 report.risk_score,
             )
         }

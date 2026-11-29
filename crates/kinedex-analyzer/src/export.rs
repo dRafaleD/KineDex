@@ -86,8 +86,14 @@ pub fn render_defanged_iocs(report: &AnalysisReport) -> String {
     if let Some(corr) = &report.suite_correlation {
         let _ = writeln!(
             out,
-            "Suite Score: {}/100 ({}) | AsphDex={:?} | Banshee IOC={}",
-            corr.combined_score, corr.combined_verdict, corr.asphdex_score, corr.banshee_ioc_count
+            "Suite Score: {}/100 ({}) | AsphDex={:?} (behaviorAttached={}) | Banshee IOC={} (behaviorMode={}) | VespDex={:?}",
+            corr.combined_score,
+            corr.combined_verdict,
+            corr.asphdex_score,
+            corr.asphdex_behavior_attached,
+            corr.banshee_ioc_count,
+            corr.banshee_behavior_mode,
+            corr.vespdex_event_count
         );
     }
     if let Some(imph) = report
@@ -167,10 +173,24 @@ pub fn render_markdown_summary(report: &AnalysisReport) -> String {
         } else {
             corr.asphdex_mitre_techniques.join(", ")
         };
+        let vesp = corr
+            .vespdex_event_count
+            .map(|n| {
+                format!(
+                    " · VespDex=`{n} olay` (ilişkisiz=`{}`)",
+                    corr.vespdex_unattributed_events.unwrap_or(0)
+                )
+            })
+            .unwrap_or_default();
         let _ = writeln!(
             out,
-            "- **Birleşik Dex Suite Skoru:** `{}/100` ({}) · AsphDex=`{:?}` (yaraCoverage=`{cov}`, mitre=`{mitre}`) · Banshee IOC=`{}`",
-            corr.combined_score, corr.combined_verdict, corr.asphdex_score, corr.banshee_ioc_count
+            "- **Birleşik Dex Suite Skoru:** `{}/100` ({}) · AsphDex=`{:?}` (yaraCoverage=`{cov}`, behavior=`{}`, mitre=`{mitre}`) · Banshee IOC=`{}` (behaviorMode=`{}`){vesp}",
+            corr.combined_score,
+            corr.combined_verdict,
+            corr.asphdex_score,
+            corr.asphdex_behavior_attached,
+            corr.banshee_ioc_count,
+            corr.banshee_behavior_mode
         );
     }
     if let Some(pe) = &report.static_pe {

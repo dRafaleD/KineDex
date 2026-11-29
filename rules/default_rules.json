@@ -1074,5 +1074,111 @@
         "any": []
       }
     ]
+  },
+  {
+    "id": "KDX-DYN-066",
+    "title": "PowerShell ETW ScriptBlock İle Şüpheli/Kötücül Kod Yürütme",
+    "mitreTechnique": "T1059.001 (PowerShell)",
+    "severity": "high",
+    "eventKinds": ["process-start"],
+    "matchGroups": [
+      {
+        "all": ["ps-scriptblock:"],
+        "any": [
+          "invoke-expression",
+          "iex ",
+          "frombase64string",
+          "downloadstring",
+          "downloadfile",
+          "net.webclient",
+          "virtualalloc",
+          "amsiutils",
+          "amsiinitfailed",
+          "-encodedcommand",
+          "invoke-mimikatz",
+          "reflection.assembly",
+          "add-mppreference",
+          "start-bitstransfer"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "KDX-DYN-067",
+    "title": "Şüpheli İsimlendirilmiş Kanal (Named Pipe) C2 / IPC Oluşturma",
+    "mitreTechnique": "T1559 (Inter-Process Communication)",
+    "severity": "medium",
+    "eventKinds": ["file-write", "process-start"],
+    "matchGroups": [
+      {
+        "all": ["named-pipe:"],
+        "any": [
+          "c2",
+          "beacon",
+          "cobalt",
+          "msagent_",
+          "postex_",
+          "status_",
+          "msse-",
+          "meterpreter",
+          "implant",
+          "kinedex",
+          "exfil",
+          "shell",
+          "agent",
+          "ransom"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "KDX-DYN-068",
+    "title": "Güvenlik veya Telemetri Süreci Durdurma (ETW ProcessStop)",
+    "mitreTechnique": "T1562.001 (Disable or Modify Tools)",
+    "severity": "high",
+    "eventKinds": ["process-start"],
+    "matchGroups": [
+      {
+        "all": ["process-stop:"],
+        "any": [
+          "msmpeng",
+          "windefend",
+          "sysmon",
+          "kinedex-guest-agent",
+          "vssvc",
+          "wevtutil"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "KDX-NET-009",
+    "title": "Hızlı Çoklu Hedef / Ağ Port Tarama Patlaması (Port Sweep)",
+    "mitreTechnique": "T1046 (Network Service Discovery)",
+    "severity": "medium",
+    "eventKinds": ["network-connection"],
+    "matchGroups": [
+      {
+        "all": ["port-sweep:"],
+        "any": []
+      }
+    ]
+  },
+  {
+    "id": "KDX-NET-010",
+    "title": "DNS Tünelleme Yükü veya Açık Metin Kimlik Sızdırma",
+    "mitreTechnique": "T1048.003 (Exfiltration Over Unencrypted Non-C2 Protocol)",
+    "severity": "high",
+    "eventKinds": ["network-connection"],
+    "matchGroups": [
+      {
+        "all": ["dns-exfil:"],
+        "any": []
+      },
+      {
+        "all": ["net-cred-exfil:"],
+        "any": []
+      }
+    ]
   }
 ]

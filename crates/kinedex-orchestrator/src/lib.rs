@@ -1074,7 +1074,7 @@ async fn run_simulated_guest(
             kind: EventKind::ProcessStart,
             detail: "image-load: C:\\Users\\Public\\AppData\\Local\\Temp\\payload_stage2.dll"
                 .to_string(),
-            process_guid: Some(child_guid.clone()),
+            process_guid: None,
             parent_process_guid: None,
             pid: Some(5384),
             ppid: Some(4120),
@@ -1085,7 +1085,7 @@ async fn run_simulated_guest(
             kind: EventKind::ProcessStart,
             detail: "amsi-scan: Invoke-Expression ([Convert]::FromBase64String('SQBFAFgA'))"
                 .to_string(),
-            process_guid: Some(child_guid.clone()),
+            process_guid: None,
             parent_process_guid: None,
             pid: Some(5384),
             ppid: None,

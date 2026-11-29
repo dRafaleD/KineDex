@@ -178,10 +178,21 @@ pub fn build_vespdex_capture(
 
     // VespDex expects ascending instant order and at most 2,000 events.
     mapped.sort_by_key(|(ns, _)| *ns);
+    // VespDex allows at most one `process-start` event per `processGuid`.
+    let mut seen_start_guids = std::collections::HashSet::new();
     let events_vec: Vec<VespDexCaptureEvent> = mapped
         .into_iter()
         .take(MAX_VESPDEX_EVENTS)
-        .map(|(_, ev)| ev)
+        .map(|(_, mut ev)| {
+            if ev.kind == EventKind::ProcessStart
+                && let Some(guid) = ev.process_guid.as_ref()
+                && !seen_start_guids.insert(guid.clone())
+            {
+                ev.process_guid = None;
+                ev.parent_process_guid = None;
+            }
+            ev
+        })
         .collect();
 
     let capture_window = match (events_vec.first(), events_vec.last()) {
@@ -784,17 +795,32 @@ mod tests {
             origin: TelemetrySource::GuestEtw,
         };
 
+        let ev3 = TelemetryEvent {
+            timestamp: "2026-11-24T10:00:02Z".into(),
+            kind: EventKind::ProcessStart,
+            detail: "image-load: C:\\Users\\Public\\stage2.dll".into(),
+            process_guid: Some("{AABBCCDD-1111-2222-3333-444455556666}".into()),
+            parent_process_guid: None,
+            pid: Some(42),
+            ppid: Some(4),
+            origin: TelemetrySource::GuestEtw,
+        };
+
         let sha = "a".repeat(64);
-        let doc = build_vespdex_capture("case 01!", &sha, "kinedex-test", &[ev1, ev2]).unwrap();
+        let doc =
+            build_vespdex_capture("case 01!", &sha, "kinedex-test", &[ev1, ev2, ev3]).unwrap();
         assert_eq!(doc.case_id, "case-01-");
-        assert_eq!(doc.events.len(), 2);
-        // Sorted chronologically: process-start first, dns-query second
+        assert_eq!(doc.events.len(), 3);
+        // Sorted chronologically: process-start first, image-load second (deduped GUID), dns-query third
         assert_eq!(doc.events[0].kind, EventKind::ProcessStart);
         assert!(doc.events[0].parent_process_guid.is_some());
-        assert_eq!(doc.events[1].kind, EventKind::DnsQuery);
-        assert_eq!(doc.events[1].detail, "evil.example line2");
-        // Non-process-start must omit parentProcessGuid per VespDex v1
+        assert_eq!(doc.events[1].kind, EventKind::ProcessStart);
+        assert!(doc.events[1].process_guid.is_none());
         assert!(doc.events[1].parent_process_guid.is_none());
+        assert_eq!(doc.events[2].kind, EventKind::DnsQuery);
+        assert_eq!(doc.events[2].detail, "evil.example line2");
+        // Non-process-start must omit parentProcessGuid per VespDex v1
+        assert!(doc.events[2].parent_process_guid.is_none());
         assert_eq!(
             doc.events[0].process_guid.as_deref(),
             Some("aabbccdd-1111-2222-3333-444455556666")

@@ -382,6 +382,10 @@ pub struct AsphDexStaticSummary {
     pub score: Option<u64>,
     pub verdict: Option<String>,
     pub yara_hits: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub yara_coverage: Option<String>,
+    #[serde(default)]
+    pub mitre_techniques: Vec<String>,
 }
 
 fn find_on_path(exe_name: &str) -> Option<PathBuf> {
@@ -683,11 +687,45 @@ pub fn parse_asphdex_static_summary(
         })
         .unwrap_or_default();
 
+    let yara_coverage = val
+        .get("yaraCoverage")
+        .or_else(|| val.get("analysis").and_then(|a| a.get("yaraCoverage")))
+        .and_then(|v| {
+            v.as_str().map(ToString::to_string).or_else(|| {
+                v.get("mode")
+                    .or_else(|| v.get("status"))
+                    .and_then(|s| s.as_str())
+                    .map(ToString::to_string)
+            })
+        });
+
+    let mitre_techniques = val
+        .get("analysis")
+        .and_then(|a| a.get("mitreTechniques"))
+        .or_else(|| val.get("mitreTechniques"))
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    item.as_str().map(ToString::to_string).or_else(|| {
+                        item.get("id")
+                            .or_else(|| item.get("technique"))
+                            .or_else(|| item.get("name"))
+                            .and_then(|s| s.as_str())
+                            .map(ToString::to_string)
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
     Ok(AsphDexStaticSummary {
         sha256,
         score,
         verdict,
         yara_hits,
+        yara_coverage,
+        mitre_techniques,
     })
 }
 
@@ -789,11 +827,16 @@ mod tests {
         assert_eq!(bf.iocs.len(), 1);
         assert_eq!(bf.iocs[0].value, "c2.example");
 
-        let a_json = r#"{"hashes":{"sha256":"DEAD"},"analysis":{"threatScore":42,"threatLevel":"medium"},"yaraResults":[{"rule":"Suspicious_Rule"},{"ruleName":"Obfuscation_PowerShell_EncodedCommand"}]}"#;
+        let a_json = r#"{"hashes":{"sha256":"DEAD"},"yaraCoverage":"native-complete","analysis":{"threatScore":42,"threatLevel":"medium","mitreTechniques":["T1059.001","T1547.001"]},"yaraResults":[{"rule":"Suspicious_Rule"},{"ruleName":"Obfuscation_PowerShell_EncodedCommand"}]}"#;
         let a = parse_asphdex_static_summary(a_json).unwrap();
         assert_eq!(a.sha256, "dead");
         assert_eq!(a.score, Some(42));
         assert_eq!(a.verdict.as_deref(), Some("medium"));
+        assert_eq!(a.yara_coverage.as_deref(), Some("native-complete"));
+        assert_eq!(
+            a.mitre_techniques,
+            vec!["T1059.001".to_string(), "T1547.001".to_string()]
+        );
         assert_eq!(
             a.yara_hits,
             vec![

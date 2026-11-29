@@ -68,17 +68,24 @@ pub fn apply_suite_correlation(
     let asph_yara = asphdex_summary
         .map(|s| s.yara_hits.clone())
         .unwrap_or_default();
+    let asph_coverage = asphdex_summary.and_then(|s| s.yara_coverage.clone());
+    let asph_mitre = asphdex_summary
+        .map(|s| s.mitre_techniques.clone())
+        .unwrap_or_default();
     let sha_verified =
         asphdex_summary.is_some_and(|s| s.sha256.eq_ignore_ascii_case(sample_sha256));
     let banshee_count = banshee_summary.map_or(0, |b| b.iocs.len());
-    report.suite_correlation = Some(compute_suite_correlation(
-        report.risk_score,
-        asph_score,
-        asph_verdict,
-        asph_yara,
-        banshee_count,
-        sha_verified,
-    ));
+    report.suite_correlation = Some(
+        compute_suite_correlation(
+            report.risk_score,
+            asph_score,
+            asph_verdict,
+            asph_yara,
+            banshee_count,
+            sha_verified,
+        )
+        .with_asphdex_context(asph_coverage, asph_mitre),
+    );
     true
 }
 
@@ -476,8 +483,9 @@ impl Orchestrator {
         // In DryRun mode, spawn an in-memory simulated Guest Agent that speaks the exact WireMessage IPC protocol.
         if req.backend == VmBackendKind::DryRun {
             let dns_target = sink_handle.dns_addr;
+            let http_target = sink_handle.http_addr;
             tokio::spawn(async move {
-                let _ = run_simulated_guest(listen_addr, dns_target).await;
+                let _ = run_simulated_guest(listen_addr, dns_target, http_target).await;
             });
         }
 
@@ -980,6 +988,7 @@ fn sanitize_quarantine_name(raw: &str) -> String {
 async fn run_simulated_guest(
     host_addr: SocketAddr,
     dns_addr: Option<SocketAddr>,
+    http_addr: Option<SocketAddr>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let stream = TcpStream::connect(host_addr).await?;
     let (read_half, mut write_half) = stream.into_split();
@@ -1062,14 +1071,47 @@ async fn run_simulated_guest(
         });
         events.push(TelemetryEvent {
             timestamp: fmt_offset(3),
+            kind: EventKind::ProcessStart,
+            detail: "image-load: C:\\Users\\Public\\AppData\\Local\\Temp\\payload_stage2.dll"
+                .to_string(),
+            process_guid: Some(child_guid.clone()),
+            parent_process_guid: None,
+            pid: Some(5384),
+            ppid: Some(4120),
+            origin: TelemetrySource::GuestEtw,
+        });
+        events.push(TelemetryEvent {
+            timestamp: fmt_offset(4),
+            kind: EventKind::ProcessStart,
+            detail: "amsi-scan: Invoke-Expression ([Convert]::FromBase64String('SQBFAFgA'))"
+                .to_string(),
+            process_guid: Some(child_guid.clone()),
+            parent_process_guid: None,
+            pid: Some(5384),
+            ppid: None,
+            origin: TelemetrySource::GuestEtw,
+        });
+        events.push(TelemetryEvent {
+            timestamp: fmt_offset(5),
             kind: EventKind::RegistryWrite,
             detail: "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\Updater = C:\\Users\\Public\\updater.exe"
+                .to_string(),
+            process_guid: Some(child_guid.clone()),
+            parent_process_guid: None,
+            pid: Some(5384),
+            ppid: None,
+            origin: TelemetrySource::Simulator,
+        });
+        events.push(TelemetryEvent {
+            timestamp: fmt_offset(6),
+            kind: EventKind::RegistryWrite,
+            detail: "HKCU\\Software\\Microsoft\\Command Processor\\AutoRun = C:\\Users\\Public\\stage2.cmd"
                 .to_string(),
             process_guid: Some(child_guid),
             parent_process_guid: None,
             pid: Some(5384),
             ppid: None,
-            origin: TelemetrySource::Simulator,
+            origin: TelemetrySource::GuestAgent,
         });
         dns_hosts.push("tele.kinedex.local".to_string());
     } else {
@@ -1235,6 +1277,22 @@ async fn run_simulated_guest(
         tokio::time::sleep(std::time::Duration::from_millis(90)).await;
     }
 
+    if is_demo_name && let Some(http_target) = http_addr {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        if let Ok(mut http_stream) = TcpStream::connect(http_target).await {
+            let req_bytes = b"POST /checkin HTTP/1.1\r\nHost: tele.kinedex.local\r\nUser-Agent: DropperAgent/1.8\r\nAuthorization: Bearer simtoken\r\nCookie: sid=kdx18\r\nContent-Length: 14\r\nConnection: close\r\n\r\nstatus=beacon\n";
+            let _ = http_stream.write_all(req_bytes).await;
+            let _ = http_stream.flush().await;
+            let mut reply = [0u8; 256];
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_millis(200),
+                http_stream.read(&mut reply),
+            )
+            .await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+    }
+
     if policy.collect_artifacts && has_dropped_dll {
         let stub = b"KINEDEX-DRYRUN-QUARANTINE-STUB";
         write_frame(
@@ -1380,7 +1438,29 @@ mod tests {
         let outcome = Orchestrator::run(req, Some(tx)).await.unwrap();
 
         assert!(outcome.capture_path.exists());
-        assert!(outcome.event_count >= 4);
+        assert!(outcome.event_count >= 7);
+        assert!(outcome.report.dynamic_profile.is_some());
+        assert!(
+            outcome
+                .report
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "KDX-DYN-060")
+        );
+        assert!(
+            outcome
+                .report
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "KDX-DYN-061")
+        );
+        assert!(
+            outcome
+                .report
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "KDX-DYN-062")
+        );
         assert!(!outcome.screenshots.is_empty());
         assert!(outcome.screenshots[0].is_file());
         assert!(!outcome.quarantined_artifacts.is_empty());
@@ -1541,7 +1621,7 @@ mod tests {
         let banshee_raw = r#"{"sample_sha256":"","iocs":[{"kind":"domain","value":"evil.local","first_line":1}]}"#;
         let banshee = kinedex_ecosystem::parse_banshee_summary(banshee_raw).unwrap();
         let asph_raw = format!(
-            r#"{{"hashes":{{"sha256":"{}"}},"analysis":{{"threatScore":60,"threatLevel":"high"}},"yaraResults":[{{"ruleName":"Test_Rule"}}]}}"#,
+            r#"{{"hashes":{{"sha256":"{}"}},"yaraCoverage":"native-complete","analysis":{{"threatScore":60,"threatLevel":"high","mitreTechniques":["T1059.001"]}},"yaraResults":[{{"ruleName":"Test_Rule"}}]}}"#,
             sha.to_ascii_uppercase()
         );
         let asph = kinedex_ecosystem::parse_asphdex_static_summary(&asph_raw).unwrap();
@@ -1556,6 +1636,11 @@ mod tests {
         assert!(corr.sha256_verified);
         assert_eq!(corr.banshee_ioc_count, 1);
         assert_eq!(corr.asphdex_yara_hits, vec!["Test_Rule".to_string()]);
+        assert_eq!(
+            corr.asphdex_yara_coverage.as_deref(),
+            Some("native-complete")
+        );
+        assert_eq!(corr.asphdex_mitre_techniques, vec!["T1059.001".to_string()]);
         assert!(corr.combined_score > 0);
 
         let dir = tempfile::tempdir().unwrap();

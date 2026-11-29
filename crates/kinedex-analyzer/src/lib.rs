@@ -806,10 +806,27 @@ pub struct SuiteCorrelation {
     pub asphdex_verdict: Option<String>,
     #[serde(default)]
     pub asphdex_yara_hits: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asphdex_yara_coverage: Option<String>,
+    #[serde(default)]
+    pub asphdex_mitre_techniques: Vec<String>,
     pub banshee_ioc_count: usize,
     pub sha256_verified: bool,
     pub combined_score: u8,
     pub combined_verdict: String,
+}
+
+impl SuiteCorrelation {
+    /// Attach detailed static YARA coverage and MITRE techniques parsed from AsphDex.
+    pub fn with_asphdex_context(
+        mut self,
+        yara_coverage: Option<String>,
+        mitre_techniques: Vec<String>,
+    ) -> Self {
+        self.asphdex_yara_coverage = yara_coverage;
+        self.asphdex_mitre_techniques = mitre_techniques;
+        self
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -948,6 +965,8 @@ pub fn compute_suite_correlation(
         asphdex_score,
         asphdex_verdict,
         asphdex_yara_hits,
+        asphdex_yara_coverage: None,
+        asphdex_mitre_techniques: Vec::new(),
         banshee_ioc_count,
         sha256_verified,
         combined_score,

@@ -527,7 +527,8 @@ pub fn render_iocs(app: &mut KineDexApp, ui: &mut egui::Ui) {
 pub fn render_pe_and_strings(app: &mut KineDexApp, ui: &mut egui::Ui) {
     let pal = app.palette;
     let lang = app.lang;
-    if app.static_pe.is_none() && app.static_indicators.is_none() {
+    let active_lnk = app.active_lnk().cloned();
+    if app.static_pe.is_none() && app.static_indicators.is_none() && active_lnk.is_none() {
         card_frame(pal).show(ui, |ui| {
             ui.label(
                 egui::RichText::new(t(
@@ -539,6 +540,33 @@ pub fn render_pe_and_strings(app: &mut KineDexApp, ui: &mut egui::Ui) {
             );
         });
         return;
+    }
+
+    if let Some(lnk) = &active_lnk {
+        card_frame(pal).show(ui, |ui| {
+            ui.strong(t(
+                lang,
+                "Windows Kısayol İncelemesi (MS-SHLLINK .lnk)",
+                "Windows Shortcut Inspection (MS-SHLLINK .lnk)",
+            ));
+            ui.add_space(4.0);
+            if let Some(target) = lnk.target_path.as_deref().or(lnk.relative_path.as_deref()) {
+                ui.monospace(format!("Target   : {target}"));
+            }
+            if let Some(args) = &lnk.arguments {
+                ui.colored_label(pal.warn, format!("Args     : {args}"));
+            }
+            if let Some(wd) = &lnk.working_dir {
+                ui.monospace(format!("WorkDir  : {wd}"));
+            }
+            if let Some(icon) = &lnk.icon_location {
+                ui.monospace(format!("Icon     : {icon}"));
+            }
+            if let Some(show) = &lnk.show_command {
+                ui.monospace(format!("ShowCmd  : {show}"));
+            }
+        });
+        ui.add_space(8.0);
     }
 
     if let Some(pe) = &app.static_pe {
@@ -576,10 +604,26 @@ pub fn render_pe_and_strings(app: &mut KineDexApp, ui: &mut egui::Ui) {
                     t(lang, "İmzasız", "Unsigned").to_string()
                 };
                 ui.monospace(format!(
-                    "AuthCode  : {auth_text} | Exports: {} | Delay-IAT: {} DLL",
+                    "AuthCode  : {auth_text} | Exports: {} | Forwarded: {} | Delay-IAT: {} DLL",
                     pe.exports.len(),
+                    pe.forwarded_exports.len(),
                     pe.delay_imports.len()
                 ));
+                if let Some(claimed) = pe.claimed_checksum {
+                    match pe.computed_checksum {
+                        Some(calc) if calc != claimed => {
+                            ui.colored_label(
+                                pal.warn,
+                                format!(
+                                    "CheckSum  : 0x{claimed:08x} (computed 0x{calc:08x} - MISMATCH)"
+                                ),
+                            );
+                        }
+                        _ => {
+                            ui.monospace(format!("CheckSum  : 0x{claimed:08x} (valid)"));
+                        }
+                    }
+                }
                 if pe.overlay_bytes > 0 {
                     ui.monospace(format!(
                         "Overlay   : {} B (entropy={:.2})",
@@ -779,6 +823,13 @@ pub fn render_pe_and_strings(app: &mut KineDexApp, ui: &mut egui::Ui) {
                     .max_height(140.0)
                     .show(ui, |ui| {
                         ui.monospace(pe.exports.join(", "));
+                        if !pe.forwarded_exports.is_empty() {
+                            ui.add_space(4.0);
+                            ui.colored_label(
+                                pal.accent_soft,
+                                format!("Forwarded: {}", pe.forwarded_exports.join(" | ")),
+                            );
+                        }
                     });
             });
         }

@@ -177,6 +177,16 @@ pub fn render(app: &mut KineDexApp, ui: &mut egui::Ui, ctx: &egui::Context, hove
                     t(lang, "Statik Bulgu", "Static Findings"),
                     tri.findings.len()
                 )
+            } else if let Some(lnk) = &tri.lnk {
+                format!(
+                    "LNK Shortcut | {} | {}: {}",
+                    lnk.target_path
+                        .as_deref()
+                        .or(lnk.relative_path.as_deref())
+                        .unwrap_or("-"),
+                    t(lang, "Statik Bulgu", "Static Findings"),
+                    tri.findings.len()
+                )
             } else {
                 format!(
                     "non-pe | entropy={:.2} | {}: {}",
@@ -186,6 +196,9 @@ pub fn render(app: &mut KineDexApp, ui: &mut egui::Ui, ctx: &egui::Context, hove
                 )
             };
             ui.monospace(pe_line);
+            if let Some(args) = tri.lnk.as_ref().and_then(|l| l.arguments.as_deref()) {
+                ui.colored_label(pal.warn, format!("LNK Args: {args}"));
+            }
             if let Some(masq) = &tri.pe.masquerade_hint {
                 ui.colored_label(pal.error, format!("! {masq}"));
             }

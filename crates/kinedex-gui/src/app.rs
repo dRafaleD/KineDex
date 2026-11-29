@@ -815,6 +815,13 @@ impl KineDexApp {
         self.suite_task_rx.is_some()
     }
 
+    pub fn active_lnk(&self) -> Option<&kinedex_analyzer::LnkMetadata> {
+        self.outcome
+            .as_ref()
+            .and_then(|o| o.report.static_lnk.as_ref())
+            .or_else(|| self.static_triage.as_ref().and_then(|t| t.lnk.as_ref()))
+    }
+
     pub fn trigger_banshee_extraction(&mut self, ctx: &egui::Context) {
         if self.suite_task_rx.is_some() {
             return;

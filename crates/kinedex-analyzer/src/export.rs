@@ -212,6 +212,35 @@ pub fn render_markdown_summary(report: &AnalysisReport) -> String {
         if let Some(imph) = &pe.import_hash {
             let _ = writeln!(out, "- **Import Hash:** `{imph}`");
         }
+        if let Some(claimed) = pe.claimed_checksum {
+            let status = match pe.computed_checksum {
+                Some(calc) if calc == claimed => format!("0x{claimed:08x} (Geçerli)"),
+                Some(calc) => format!("0x{claimed:08x} != hesaplanan 0x{calc:08x} (Uyumsuz!)"),
+                None => format!("0x{claimed:08x}"),
+            };
+            let _ = writeln!(out, "- **PE CheckSum:** `{status}`");
+        }
+        if !pe.forwarded_exports.is_empty() {
+            let _ = writeln!(
+                out,
+                "- **Export Forwarder'lar ({}):** `{}`",
+                pe.forwarded_exports.len(),
+                pe.forwarded_exports.join("`, `")
+            );
+        }
+    }
+    if let Some(lnk) = &report.static_lnk {
+        let _ = writeln!(
+            out,
+            "- **Windows Kısayol (LNK):** hedef=`{}` · argümanlar=`{}` · çalışma=`{}` · pencere=`{}`",
+            lnk.target_path
+                .as_deref()
+                .or(lnk.relative_path.as_deref())
+                .unwrap_or("-"),
+            lnk.arguments.as_deref().unwrap_or("-"),
+            lnk.working_dir.as_deref().unwrap_or("-"),
+            lnk.show_command.as_deref().unwrap_or("-")
+        );
     }
     if !report.capabilities.is_empty() {
         let _ = writeln!(
@@ -1121,6 +1150,10 @@ pub fn render_iocs_json(report: &AnalysisReport) -> String {
         "masqueradeHint": report.static_pe.as_ref().and_then(|p| p.masquerade_hint.as_deref()),
         "overlayPayloadType": report.static_pe.as_ref().and_then(|p| p.overlay_payload_type.as_deref()),
         "versionInfo": report.static_pe.as_ref().and_then(|p| p.version_info.as_ref()),
+        "forwardedExports": report.static_pe.as_ref().map(|p| &p.forwarded_exports).unwrap_or(&Vec::new()),
+        "claimedChecksum": report.static_pe.as_ref().and_then(|p| p.claimed_checksum),
+        "computedChecksum": report.static_pe.as_ref().and_then(|p| p.computed_checksum),
+        "staticLnk": report.static_lnk,
         "mitreTechniques": mitre_techniques.into_iter().collect::<Vec<_>>(),
         "iocs": report.iocs,
         "decodedCommands": report.decoded_commands,
@@ -1548,5 +1581,21 @@ mod tests {
 
         let iocs_json: Value = serde_json::from_str(&render_iocs_json(&rep)).expect("json");
         assert_eq!(iocs_json["capabilities"][0], "System Persistence");
+
+        rep.static_lnk = Some(crate::LnkMetadata {
+            is_lnk: true,
+            target_path: Some(r"C:\Windows\System32\cmd.exe".to_string()),
+            arguments: Some("/c powershell -enc SQBFAFgA".to_string()),
+            show_command: Some("Minimized (SW_SHOWMINNOACTIVE)".to_string()),
+            ..Default::default()
+        });
+        let md_lnk = render_markdown_summary(&rep);
+        assert!(md_lnk.contains("Windows Kısayol (LNK)"));
+        assert!(md_lnk.contains("cmd.exe"));
+        let ioc_lnk: Value = serde_json::from_str(&render_iocs_json(&rep)).expect("json lnk");
+        assert_eq!(
+            ioc_lnk["staticLnk"]["targetPath"],
+            r"C:\Windows\System32\cmd.exe"
+        );
     }
 }

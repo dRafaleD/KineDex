@@ -992,6 +992,8 @@ fn print_triage_table(total_scanned: usize, min_risk: u8, matches: &[&StaticTria
     for s in matches {
         let arch = if s.pe.is_pe {
             s.pe.arch.as_str()
+        } else if s.lnk.as_ref().is_some_and(|l| l.is_lnk) {
+            "LNK"
         } else {
             "non-pe"
         };
@@ -1085,6 +1087,34 @@ fn print_triage_summary(summary: &StaticTriageSummary) {
         }
         if let Some(imph) = &pe.import_hash {
             println!("Import Hash  : {imph}");
+        }
+        if let Some(claimed) = pe.claimed_checksum {
+            match pe.computed_checksum {
+                Some(calc) if calc == claimed => {
+                    println!("PE CheckSum  : 0x{claimed:08x} (VALID)");
+                }
+                Some(calc) => {
+                    println!("PE CheckSum  : 0x{claimed:08x} (MISMATCH computed=0x{calc:08x})");
+                }
+                None => println!("PE CheckSum  : 0x{claimed:08x}"),
+            }
+        }
+        if !pe.forwarded_exports.is_empty() {
+            println!("ForwardedEAT : {}", pe.forwarded_exports.join(", "));
+        }
+    } else if let Some(lnk) = &summary.lnk {
+        println!("Format       : Windows Shortcut (.lnk)");
+        if let Some(target) = lnk.target_path.as_deref().or(lnk.relative_path.as_deref()) {
+            println!("LNK Target   : {target}");
+        }
+        if let Some(args) = &lnk.arguments {
+            println!("LNK Args     : {args}");
+        }
+        if let Some(wd) = &lnk.working_dir {
+            println!("LNK WorkDir  : {wd}");
+        }
+        if let Some(show) = &lnk.show_command {
+            println!("LNK ShowCmd  : {show}");
         }
     } else {
         println!("Format       : non-pe (entropy={:.2})", pe.file_entropy);

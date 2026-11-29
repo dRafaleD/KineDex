@@ -810,6 +810,7 @@ mod tests {
             console_preview: vec!["[stdout] beacon ok".to_string()],
             capabilities: vec!["Process Injection & Native API".to_string()],
             static_lnk: None,
+            dynamic_profile: None,
         };
         let events = vec![TelemetryEvent::new_now(
             EventKind::ProcessStart,

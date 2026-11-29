@@ -896,6 +896,7 @@ fn triage_summary_to_report(summary: &StaticTriageSummary) -> AnalysisReport {
         console_preview: Vec::new(),
         capabilities: summary.capabilities.clone(),
         static_lnk: summary.lnk.clone(),
+        dynamic_profile: None,
     }
 }
 
@@ -1639,6 +1640,7 @@ mod tests {
             console_preview: Vec::new(),
             capabilities: Vec::new(),
             static_lnk: None,
+            dynamic_profile: None,
         };
         let dropper = AnalysisReport {
             case_id: "kinedex-dropper".to_string(),
@@ -1666,6 +1668,7 @@ mod tests {
             console_preview: Vec::new(),
             capabilities: Vec::new(),
             static_lnk: None,
+            dynamic_profile: None,
         };
         std::fs::write(
             run_a.join("kinedex-report.json"),
@@ -1722,6 +1725,7 @@ mod tests {
             console_preview: Vec::new(),
             capabilities: Vec::new(),
             static_lnk: None,
+            dynamic_profile: None,
         };
         let written = export_all_soc_artifacts(&rep, &dir).expect("export all");
         assert_eq!(written.len(), 9);
@@ -1828,6 +1832,7 @@ mod tests {
             console_preview: Vec::new(),
             capabilities: Vec::new(),
             static_lnk: None,
+            dynamic_profile: None,
         };
         let rep_b = AnalysisReport {
             case_id: "run-b".to_string(),
@@ -1855,6 +1860,7 @@ mod tests {
             console_preview: Vec::new(),
             capabilities: vec!["Command & Control Communications".to_string()],
             static_lnk: None,
+            dynamic_profile: None,
         };
         let diff = format_run_diff(&rep_a, &rep_b);
         assert!(diff.contains("New Tags in B: c2-network"));

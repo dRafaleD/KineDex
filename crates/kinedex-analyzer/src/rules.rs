@@ -212,7 +212,7 @@ mod tests {
     #[test]
     fn embedded_rules_parse_and_detect_ransomware_lolbins() {
         let rules = load_rules(None);
-        assert!(rules.len() >= 60);
+        assert!(rules.len() >= 65);
         let unique_ids: std::collections::BTreeSet<&str> =
             rules.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(unique_ids.len(), rules.len());
@@ -383,6 +383,36 @@ mod tests {
                 "doh-query:c2.doh.test [type=1 ua=Dropper]",
                 TelemetrySource::HostNetworkSink,
             ),
+            TelemetryEvent::new_now(
+                EventKind::RegistryWrite,
+                r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SilentProcessExit\notepad.exe\MonitorProcess = C:\Temp\evil.exe",
+                TelemetrySource::GuestAgent,
+            ),
+            TelemetryEvent::new_now(
+                EventKind::RegistryWrite,
+                r"HKCU\Software\Microsoft\Command Processor\AutoRun = C:\Temp\stage.cmd",
+                TelemetrySource::GuestAgent,
+            ),
+            TelemetryEvent::new_now(
+                EventKind::ProcessStart,
+                "amsi-scan: Invoke-Expression ([Convert]::FromBase64String('SQBFAFgA'))",
+                TelemetrySource::GuestEtw,
+            ),
+            TelemetryEvent::new_now(
+                EventKind::ProcessStart,
+                r"image-load: C:\Users\Public\Temp\stage2.dll",
+                TelemetrySource::GuestEtw,
+            ),
+            TelemetryEvent::new_now(
+                EventKind::FileWrite,
+                "ransomware-burst: 30 rapid file writes (ransom_indicators=6; samples=doc_00.locked)",
+                TelemetrySource::GuestAgent,
+            ),
+            TelemetryEvent::new_now(
+                EventKind::NetworkConnection,
+                "http POST http://c2.test/exfil ; auth=Bearer; cookie=sid=1",
+                TelemetrySource::HostNetworkSink,
+            ),
         ];
 
         let findings = evaluate_dynamic_rules(&rules, &events);
@@ -419,6 +449,12 @@ mod tests {
         assert!(ids.contains(&"KDX-DYN-056"));
         assert!(ids.contains(&"KDX-DYN-057"));
         assert!(ids.contains(&"KDX-NET-007"));
+        assert!(ids.contains(&"KDX-DYN-058"));
+        assert!(ids.contains(&"KDX-DYN-059"));
+        assert!(ids.contains(&"KDX-DYN-060"));
+        assert!(ids.contains(&"KDX-DYN-061"));
+        assert!(ids.contains(&"KDX-DYN-065"));
+        assert!(ids.contains(&"KDX-NET-008"));
         let vss = findings
             .iter()
             .find(|f| f.rule_id == "KDX-DYN-004")

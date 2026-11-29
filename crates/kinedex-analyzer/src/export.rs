@@ -1398,6 +1398,7 @@ mod tests {
             console_preview: Vec::new(),
             capabilities: vec!["System Persistence".to_string()],
             static_lnk: None,
+            dynamic_profile: None,
         }
     }
 

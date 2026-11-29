@@ -979,5 +979,100 @@
         "any": []
       }
     ]
+  },
+  {
+    "id": "KDX-DYN-058",
+    "title": "SilentProcessExit / MonitorProcess Kalıcılık Enjeksiyonu",
+    "mitreTechnique": "T1546.012 (Image File Execution Options Injection)",
+    "severity": "high",
+    "eventKinds": ["registry-write"],
+    "matchGroups": [
+      {
+        "all": ["silentprocessexit"],
+        "any": ["monitorprocess", "reportingmode", "globalflag"]
+      }
+    ]
+  },
+  {
+    "id": "KDX-DYN-059",
+    "title": "Command Processor AutoRun Kalıcılığı",
+    "mitreTechnique": "T1546 (Event Triggered Execution / AutoRun)",
+    "severity": "high",
+    "eventKinds": ["registry-write"],
+    "matchGroups": [
+      {
+        "all": ["command processor", "autorun"],
+        "any": []
+      }
+    ]
+  },
+  {
+    "id": "KDX-DYN-060",
+    "title": "AMSI Bellek İçi Şüpheli Betik veya Bypass Taraması",
+    "mitreTechnique": "T1562.001 (Disable or Modify Tools)",
+    "severity": "high",
+    "eventKinds": ["process-start"],
+    "matchGroups": [
+      {
+        "all": ["amsi-scan:"],
+        "any": [
+          "amsiutils",
+          "amsiinitfailed",
+          "amsiscanbuffer",
+          "invoke-expression",
+          "frombase64string",
+          "downloadstring",
+          "-encodedcommand",
+          "-enc"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "KDX-DYN-061",
+    "title": "ETW Kullanıcı Dizininden Şüpheli Modül / DLL Yükleme",
+    "mitreTechnique": "T1574.002 (DLL Side-Loading)",
+    "severity": "high",
+    "eventKinds": ["process-start"],
+    "matchGroups": [
+      {
+        "all": ["image-load:"],
+        "any": ["\\temp\\", "\\appdata\\", "\\programdata\\", "\\users\\public\\"]
+      }
+    ]
+  },
+  {
+    "id": "KDX-DYN-065",
+    "title": "Ani Toplu Dosya Yazma / Fidye Yazılımı Patlaması (Ransomware Burst)",
+    "mitreTechnique": "T1486 (Data Encrypted for Impact)",
+    "severity": "critical",
+    "eventKinds": ["file-write"],
+    "matchGroups": [
+      {
+        "all": ["ransomware-burst:"],
+        "any": []
+      }
+    ]
+  },
+  {
+    "id": "KDX-NET-008",
+    "title": "HTTP Kimlik/Çerez Sızdırma veya Çalışma Zamanı Proxy/RDP Sabotajı",
+    "mitreTechnique": "T1071.001 (Web Protocols)",
+    "severity": "high",
+    "eventKinds": ["network-connection", "registry-write"],
+    "matchGroups": [
+      {
+        "all": ["http "],
+        "any": ["; auth=", "; cookie=", "; hdr="]
+      },
+      {
+        "all": ["internet settings"],
+        "any": ["proxyserver", "autoconfigurl"]
+      },
+      {
+        "all": ["terminal server", "fdenytsconnections = 0"],
+        "any": []
+      }
+    ]
   }
 ]

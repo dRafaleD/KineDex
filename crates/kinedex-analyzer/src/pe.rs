@@ -126,6 +126,12 @@ pub struct PeMetadata {
     pub truncated_sections: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub masquerade_hint: Option<String>,
+    #[serde(default)]
+    pub forwarded_exports: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claimed_checksum: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub computed_checksum: Option<u32>,
 }
 
 /// Compute Shannon entropy (`0.0..=8.0`) of an arbitrary byte slice safely.
@@ -200,6 +206,9 @@ pub fn inspect_pe_bytes(bytes: &[u8]) -> PeMetadata {
         overlay_payload_type: None,
         truncated_sections: Vec::new(),
         masquerade_hint: None,
+        forwarded_exports: Vec::new(),
+        claimed_checksum: None,
+        computed_checksum: None,
     };
 
     if bytes.len() < 64 || &bytes[0..2] != b"MZ" {
@@ -376,18 +385,29 @@ pub fn inspect_pe_bytes(bytes: &[u8]) -> PeMetadata {
     };
 
     let pdb_path = parse_pdb_path(bytes, &spans, header_limit, dd_layout, opt_end);
-    let (export_dll_name, exports) = if let Some((dd_base, num_dd)) = dd_layout
+    let (export_dll_name, exports, forwarded_exports) = if let Some((dd_base, num_dd)) = dd_layout
         && num_dd >= 1
         && dd_base + 8 <= opt_end
     {
-        match read_u32_le(bytes, dd_base) {
-            Some(export_rva) if export_rva != 0 => {
-                parse_exports(bytes, &spans, header_limit, export_rva)
+        match (
+            read_u32_le(bytes, dd_base),
+            read_u32_le(bytes, dd_base + 4).unwrap_or(0),
+        ) {
+            (Some(export_rva), export_size) if export_rva != 0 => {
+                parse_exports(bytes, &spans, header_limit, export_rva, export_size)
             }
-            _ => (None, Vec::new()),
+            _ => (None, Vec::new(), Vec::new()),
         }
     } else {
-        (None, Vec::new())
+        (None, Vec::new(), Vec::new())
+    };
+    let (claimed_checksum, computed_checksum) = if is_valid_opt && opt_size >= 68 {
+        let checksum_off = opt_off + 64;
+        let claimed = read_u32_le(bytes, checksum_off).filter(|&c| c != 0);
+        let computed = claimed.and_then(|_| compute_pe_checksum(bytes, checksum_off));
+        (claimed, computed)
+    } else {
+        (None, None)
     };
     let (has_authenticode, authenticode_signer) = if let Some((dd_base, num_dd)) = dd_layout
         && num_dd >= 5
@@ -561,7 +581,38 @@ pub fn inspect_pe_bytes(bytes: &[u8]) -> PeMetadata {
         overlay_payload_type,
         truncated_sections,
         masquerade_hint,
+        forwarded_exports,
+        claimed_checksum,
+        computed_checksum,
     }
+}
+
+/// Compute Microsoft PE `IMAGEHLP` checksum over `bytes` skipping the 4-byte `CheckSum` field.
+pub fn compute_pe_checksum(bytes: &[u8], checksum_offset: usize) -> Option<u32> {
+    if bytes.is_empty() || bytes.len() > 64 * 1024 * 1024 || checksum_offset + 4 > bytes.len() {
+        return None;
+    }
+    let mut sum: u64 = 0;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if i == checksum_offset || i == checksum_offset + 2 {
+            i += 2;
+            continue;
+        }
+        let lo = bytes[i];
+        let hi = if i + 1 < bytes.len() && i + 1 != checksum_offset && i + 1 != checksum_offset + 2
+        {
+            bytes[i + 1]
+        } else {
+            0
+        };
+        let word = u64::from(u16::from_le_bytes([lo, hi]));
+        sum += word;
+        sum = (sum & 0xffff) + (sum >> 16);
+        i += 2;
+    }
+    sum = (sum & 0xffff) + (sum >> 16);
+    Some((sum as u32).wrapping_add(bytes.len() as u32))
 }
 
 fn detect_overlay_payload_type(overlay: &[u8]) -> Option<String> {
@@ -884,18 +935,19 @@ fn parse_rich_header(bytes: &[u8], pe_off: usize) -> (Option<String>, Vec<PeRich
     (rich_hash, entries)
 }
 
-/// Parse PE Data Directory `[0]` Export Address Table (EAT) safely within file bounds.
+/// Parse PE Data Directory `[0]` Export Address Table (EAT) safely, including forwarded exports.
 fn parse_exports(
     bytes: &[u8],
     spans: &[RawSectionSpan],
     header_limit: u32,
     export_rva: u32,
-) -> (Option<String>, Vec<String>) {
+    export_size: u32,
+) -> (Option<String>, Vec<String>, Vec<String>) {
     let Some(dir_off) = rva_to_offset(spans, header_limit, export_rva, bytes.len()) else {
-        return (None, Vec::new());
+        return (None, Vec::new(), Vec::new());
     };
     if dir_off + 40 > bytes.len() {
-        return (None, Vec::new());
+        return (None, Vec::new(), Vec::new());
     }
     let name_rva = read_u32_le(bytes, dir_off + 12).unwrap_or(0);
     let dll_name = if name_rva != 0 {
@@ -904,9 +956,22 @@ fn parse_exports(
     } else {
         None
     };
+    let num_funcs = read_u32_le(bytes, dir_off + 20).unwrap_or(0) as usize;
     let num_names = read_u32_le(bytes, dir_off + 24).unwrap_or(0).min(128) as usize;
+    let addr_of_funcs_rva = read_u32_le(bytes, dir_off + 28).unwrap_or(0);
     let addr_of_names_rva = read_u32_le(bytes, dir_off + 32).unwrap_or(0);
+    let addr_of_ords_rva = read_u32_le(bytes, dir_off + 36).unwrap_or(0);
+
+    let funcs_off = (addr_of_funcs_rva != 0)
+        .then(|| rva_to_offset(spans, header_limit, addr_of_funcs_rva, bytes.len()))
+        .flatten();
+    let ords_off = (addr_of_ords_rva != 0)
+        .then(|| rva_to_offset(spans, header_limit, addr_of_ords_rva, bytes.len()))
+        .flatten();
+
     let mut exports = Vec::with_capacity(num_names);
+    let mut forwarded = Vec::new();
+    let export_end = export_rva.saturating_add(export_size);
     if num_names > 0
         && addr_of_names_rva != 0
         && let Some(names_off) = rva_to_offset(spans, header_limit, addr_of_names_rva, bytes.len())
@@ -921,11 +986,26 @@ fn parse_exports(
             if let Some(fn_off) = rva_to_offset(spans, header_limit, fn_rva, bytes.len())
                 && let Some(fn_name) = read_cstr_bounded(bytes, fn_off, 128)
             {
+                if export_size > 0
+                    && let (Some(f_base), Some(o_base)) = (funcs_off, ords_off)
+                    && let Some(ord_off) = o_base.checked_add(i * 2)
+                    && let Some(ord_idx) = read_u16_le(bytes, ord_off).map(usize::from)
+                    && ord_idx < num_funcs
+                    && let Some(f_entry_off) = f_base.checked_add(ord_idx * 4)
+                    && let Some(code_rva) = read_u32_le(bytes, f_entry_off)
+                    && code_rva >= export_rva
+                    && code_rva < export_end
+                    && let Some(fwd_off) = rva_to_offset(spans, header_limit, code_rva, bytes.len())
+                    && let Some(fwd_target) = read_cstr_bounded(bytes, fwd_off, 160)
+                    && forwarded.len() < 64
+                {
+                    forwarded.push(format!("{fn_name} -> {fwd_target}"));
+                }
                 exports.push(fn_name);
             }
         }
     }
-    (dll_name, exports)
+    (dll_name, exports, forwarded)
 }
 
 /// Computes a deterministic SHA-256 import hash over normalized `dll.function` pairs.
@@ -1647,5 +1727,58 @@ mod tests {
                 .as_deref()
                 .is_some_and(|h| h.contains("Evil Fake Signer Ltd"))
         );
+    }
+
+    #[test]
+    fn parses_forwarded_exports_and_pe_checksum() {
+        let mut pe = vec![0u8; 0x600];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
+        pe[0x86..0x88].copy_from_slice(&1u16.to_le_bytes());
+        pe[0x94..0x96].copy_from_slice(&0xf0u16.to_le_bytes());
+        pe[0x98..0x9a].copy_from_slice(&0x020bu16.to_le_bytes());
+        // Export Directory RVA=0x1000, size=0x120
+        pe[0x98 + 108..0x98 + 112].copy_from_slice(&16u32.to_le_bytes());
+        pe[0x98 + 112..0x98 + 116].copy_from_slice(&0x1000u32.to_le_bytes());
+        pe[0x98 + 116..0x98 + 120].copy_from_slice(&0x120u32.to_le_bytes());
+
+        let sec_off = 0x98 + 0xf0;
+        pe[sec_off..sec_off + 6].copy_from_slice(b".edata");
+        pe[sec_off + 8..sec_off + 12].copy_from_slice(&0x200u32.to_le_bytes());
+        pe[sec_off + 12..sec_off + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+        pe[sec_off + 16..sec_off + 20].copy_from_slice(&0x200u32.to_le_bytes());
+        pe[sec_off + 20..sec_off + 24].copy_from_slice(&0x400u32.to_le_bytes());
+        pe[sec_off + 36..sec_off + 40].copy_from_slice(&0x4000_0040u32.to_le_bytes());
+
+        // Export Directory at 0x400 (RVA 0x1000)
+        pe[0x40c..0x410].copy_from_slice(&0x1080u32.to_le_bytes()); // dll name
+        pe[0x414..0x418].copy_from_slice(&1u32.to_le_bytes()); // NumberOfFunctions
+        pe[0x418..0x41c].copy_from_slice(&1u32.to_le_bytes()); // NumberOfNames
+        pe[0x41c..0x420].copy_from_slice(&0x1040u32.to_le_bytes()); // AddressOfFunctions
+        pe[0x420..0x424].copy_from_slice(&0x1050u32.to_le_bytes()); // AddressOfNames
+        pe[0x424..0x428].copy_from_slice(&0x1060u32.to_le_bytes()); // AddressOfNameOrdinals
+
+        // Funcs[0] points inside [0x1000..0x1120) -> forwarder string at RVA 0x1090
+        pe[0x440..0x444].copy_from_slice(&0x1090u32.to_le_bytes());
+        pe[0x450..0x454].copy_from_slice(&0x1070u32.to_le_bytes()); // fn name RVA
+        pe[0x460..0x462].copy_from_slice(&0u16.to_le_bytes()); // ordinal index 0
+        pe[0x470..0x47c].copy_from_slice(b"StealthInit\0");
+        pe[0x480..0x48a].copy_from_slice(b"proxy.dll\0");
+        pe[0x490..0x4ab].copy_from_slice(b"NTDLL.RtlAllocateHeap\0\0\0\0\0\0");
+
+        let real_sum = compute_pe_checksum(&pe, 0x98 + 64).unwrap();
+        pe[0x98 + 64..0x98 + 68].copy_from_slice(&real_sum.to_le_bytes());
+
+        let meta = inspect_pe_bytes(&pe);
+        assert_eq!(meta.export_dll_name.as_deref(), Some("proxy.dll"));
+        assert_eq!(meta.exports, vec!["StealthInit".to_string()]);
+        assert_eq!(
+            meta.forwarded_exports,
+            vec!["StealthInit -> NTDLL.RtlAllocateHeap".to_string()]
+        );
+        assert_eq!(meta.claimed_checksum, Some(real_sum));
+        assert_eq!(meta.computed_checksum, Some(real_sum));
     }
 }

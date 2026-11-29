@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod export;
+pub mod lnk;
 pub mod pe;
 pub mod report_html;
 pub mod rules;
@@ -10,6 +11,7 @@ pub use export::{
     render_defanged_iocs, render_iocs_json, render_markdown_summary, render_misp_event,
     render_sarif_report, render_sigma_rule, render_stix_bundle, render_yara_rule,
 };
+pub use lnk::{LnkMetadata, parse_lnk_bytes};
 pub use pe::{
     PeImportDll, PeMetadata, PeRichEntry, PeSectionInfo, PeSecurityMitigations, PeVersionInfo,
     format_pe_timestamp, inspect_pe_bytes, shannon_entropy,
@@ -859,6 +861,8 @@ pub struct AnalysisReport {
     pub console_preview: Vec<String>,
     #[serde(default)]
     pub capabilities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub static_lnk: Option<LnkMetadata>,
 }
 
 /// Host-safe, read-only static triage summary produced without starting a VM.
@@ -880,6 +884,8 @@ pub struct StaticTriageSummary {
     pub tags: Vec<String>,
     #[serde(default)]
     pub kill_chain: Vec<KillChainStage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lnk: Option<LnkMetadata>,
 }
 
 impl AnalysisReport {
@@ -999,6 +1005,7 @@ fn evaluate_static_analysis(
     sample_bytes: &[u8],
 ) -> (
     PeMetadata,
+    Option<LnkMetadata>,
     Option<StaticIndicators>,
     Vec<BehavioralFinding>,
     Vec<DecodedPayload>,
@@ -1273,20 +1280,27 @@ fn evaluate_static_analysis(
     }
 
     let mut decoded_commands = Vec::new();
-    if !pe.is_pe {
+    let lnk = if !pe.is_pe {
+        parse_lnk_bytes(sample_bytes)
+    } else {
+        None
+    };
+    if let Some(lnk_meta) = &lnk {
+        analyze_lnk_metadata(lnk_meta, &mut findings, &mut decoded_commands);
+    } else if !pe.is_pe {
         analyze_non_pe_script(sample_bytes, &mut findings, &mut decoded_commands);
     }
     if let Some(sig_finding) = scan_static_signatures(sample_bytes) {
         findings.push(sig_finding);
     }
 
-    (pe, static_ind, findings, decoded_commands)
+    (pe, lnk, static_ind, findings, decoded_commands)
 }
 
 /// Pure read-only static triage on a sample (never starts a VM or writes to disk).
 pub fn triage_sample(sample_name: &str, sample_bytes: &[u8]) -> StaticTriageSummary {
     let sample_sha256 = encode_hex(&Sha256::digest(sample_bytes));
-    let (pe, static_ind, findings, decoded_commands) = evaluate_static_analysis(sample_bytes);
+    let (pe, lnk, static_ind, findings, decoded_commands) = evaluate_static_analysis(sample_bytes);
     let indicators = static_ind.unwrap_or_default();
     let (risk_score, verdict, score_breakdown) = score_findings(&findings);
     let capabilities = classify_capabilities(&findings);
@@ -1306,6 +1320,7 @@ pub fn triage_sample(sample_name: &str, sample_bytes: &[u8]) -> StaticTriageSumm
         score_breakdown,
         tags,
         kill_chain,
+        lnk,
     }
 }
 
@@ -1316,7 +1331,7 @@ pub fn analyze_telemetry(
     sample_bytes: &[u8],
     events: &[TelemetryEvent],
 ) -> AnalysisReport {
-    let (pe, static_ind, findings, decoded_commands) = evaluate_static_analysis(sample_bytes);
+    let (pe, lnk, static_ind, findings, decoded_commands) = evaluate_static_analysis(sample_bytes);
     let static_pe = Some(pe);
     let extra_mutexes = static_ind
         .as_ref()
@@ -1328,6 +1343,7 @@ pub fn analyze_telemetry(
         sample_sha256.to_string(),
         sample_bytes.len(),
         static_pe,
+        lnk,
         findings,
         decoded_commands,
         iocs,
@@ -1349,7 +1365,9 @@ pub fn reevaluate_report(existing: &AnalysisReport, events: &[TelemetryEvent]) -
     let static_decoded: Vec<DecodedPayload> = existing
         .decoded_commands
         .iter()
-        .filter(|d| d.source == "script-static-encoded-command")
+        .filter(|d| {
+            d.source == "script-static-encoded-command" || d.source == "lnk-static-encoded-command"
+        })
         .cloned()
         .collect();
     let iocs = collect_telemetry_iocs(events, &existing.iocs.mutexes_and_pipes);
@@ -1359,6 +1377,7 @@ pub fn reevaluate_report(existing: &AnalysisReport, events: &[TelemetryEvent]) -
         existing.sample_sha256.clone(),
         existing.sample_size_bytes,
         existing.static_pe.clone(),
+        existing.static_lnk.clone(),
         static_findings,
         static_decoded,
         iocs,
@@ -1379,6 +1398,7 @@ fn finalize_analysis_report(
     sample_sha256: String,
     sample_size_bytes: usize,
     static_pe: Option<PeMetadata>,
+    static_lnk: Option<LnkMetadata>,
     mut findings: Vec<BehavioralFinding>,
     mut decoded_commands: Vec<DecodedPayload>,
     iocs: ExtractedIocs,
@@ -1551,6 +1571,7 @@ fn finalize_analysis_report(
         score_breakdown,
         console_preview: Vec::new(),
         capabilities,
+        static_lnk,
     };
     report.tags = derive_behavioral_tags(
         &report.findings,
@@ -1618,6 +1639,9 @@ fn classify_capabilities(findings: &[BehavioralFinding]) -> Vec<String> {
             "KDX-STAT-012" => {
                 caps.insert("Binary Masquerading & Impersonation".to_string());
             }
+            "KDX-STAT-013" => {
+                caps.insert("Shortcut / Initial Access Payload".to_string());
+            }
             _ => {}
         }
         let code = f.mitre_technique.split_whitespace().next().unwrap_or("");
@@ -1632,6 +1656,7 @@ fn classify_capabilities(findings: &[BehavioralFinding]) -> Vec<String> {
             || code.starts_with("T1568")
             || code.starts_with("T1572")
             || code.starts_with("T1090")
+            || code.starts_with("T1197")
         {
             caps.insert("C2 & Network Communication".to_string());
         } else if code.starts_with("T1003") || code.starts_with("T1555") {
@@ -1641,8 +1666,11 @@ fn classify_capabilities(findings: &[BehavioralFinding]) -> Vec<String> {
         } else if code.starts_with("T1218")
             || code.starts_with("T1127")
             || code.starts_with("T1202")
+            || code.starts_with("T1204")
         {
             caps.insert("Signed Binary Proxy Execution (LOLBin)".to_string());
+        } else if code.starts_with("T1560") {
+            caps.insert("Data Staging & Collection".to_string());
         }
     }
     caps.into_iter().collect()
@@ -1656,6 +1684,7 @@ pub fn classify_mitre_tactic(technique: &str) -> &'static str {
         || code.starts_with("T1047")
         || code.starts_with("T1218")
         || code.starts_with("T1127")
+        || code.starts_with("T1204")
     {
         "Execution"
     } else if code.starts_with("T1547")
@@ -1687,6 +1716,7 @@ pub fn classify_mitre_tactic(technique: &str) -> &'static str {
         || code.starts_with("T1056")
         || code.starts_with("T1113")
         || code.starts_with("T1123")
+        || code.starts_with("T1560")
     {
         "Collection"
     } else if code.starts_with("T1071")
@@ -1821,7 +1851,7 @@ fn analyze_non_pe_script(
         evidence: hits,
     });
 
-    let ind = extract_static_indicators(sample_bytes);
+    let ind = extract_static_indicators(text.as_bytes());
     let external_urls: Vec<String> = ind
         .urls
         .into_iter()
@@ -1837,37 +1867,143 @@ fn analyze_non_pe_script(
         });
     }
 
-    for lit in decode_obfuscated_literals(text) {
-        if !decoded_commands
-            .iter()
-            .any(|d| d.decoded_text == lit.decoded_text)
-        {
-            decoded_commands.push(lit);
-        }
+    inspect_command_text_payloads(
+        text,
+        "script-static-encoded-command",
+        findings,
+        decoded_commands,
+    );
+}
+
+fn inspect_command_text_payloads(
+    text: &str,
+    encoded_source: &str,
+    findings: &mut Vec<BehavioralFinding>,
+    decoded_commands: &mut Vec<DecodedPayload>,
+) {
+    let deobf = deobfuscate_command_line(text);
+    if let Some(clean) = &deobf
+        && !decoded_commands.iter().any(|d| d.decoded_text == *clean)
+    {
+        decoded_commands.push(DecodedPayload {
+            source: "command-deobfuscation".to_string(),
+            encoded_preview: text.chars().take(64).collect(),
+            decoded_text: clean.clone(),
+        });
     }
 
-    let tokens: Vec<&str> = text.split_whitespace().collect();
-    for pair in tokens.windows(2) {
-        let flag = pair[0].to_ascii_lowercase();
-        if matches!(
-            flag.as_str(),
-            "-encodedcommand" | "/encodedcommand" | "-enc" | "-ec"
-        ) {
-            let payload = pair[1].trim_matches(|c: char| matches!(c, '"' | '\'' | ';' | ')'));
-            if payload.len() >= 8
-                && let Some(raw) = decode_base64(payload)
-                && let Some(decoded_text) = decode_utf16le_or_utf8_text(&raw)
-                && !decoded_commands
-                    .iter()
-                    .any(|d| d.decoded_text == decoded_text)
+    for candidate in std::iter::once(text).chain(deobf.as_deref()) {
+        for lit in decode_obfuscated_literals(candidate) {
+            if !decoded_commands
+                .iter()
+                .any(|d| d.decoded_text == lit.decoded_text)
             {
-                decoded_commands.push(DecodedPayload {
-                    source: "script-static-encoded-command".to_string(),
-                    encoded_preview: payload.chars().take(48).collect(),
-                    decoded_text,
-                });
+                decoded_commands.push(lit);
             }
         }
+        let tokens: Vec<&str> = candidate.split_whitespace().collect();
+        for pair in tokens.windows(2) {
+            let flag = pair[0].to_ascii_lowercase();
+            if matches!(
+                flag.as_str(),
+                "-encodedcommand" | "/encodedcommand" | "-enc" | "-ec"
+            ) {
+                let payload = pair[1].trim_matches(|c: char| matches!(c, '"' | '\'' | ';' | ')'));
+                if payload.len() >= 8
+                    && let Some(raw) = decode_base64(payload)
+                    && let Some(decoded_text) = decode_utf16le_or_utf8_text(&raw)
+                    && !decoded_commands
+                        .iter()
+                        .any(|d| d.decoded_text == decoded_text)
+                {
+                    decoded_commands.push(DecodedPayload {
+                        source: encoded_source.to_string(),
+                        encoded_preview: payload.chars().take(48).collect(),
+                        decoded_text,
+                    });
+                }
+            }
+        }
+        let urls: Vec<String> = extract_static_indicators(candidate.as_bytes())
+            .urls
+            .into_iter()
+            .filter(|u| !is_benign_toolchain_url(u))
+            .collect();
+        if !urls.is_empty() && !findings.iter().any(|f| f.rule_id == "KDX-STAT-004") {
+            findings.push(BehavioralFinding {
+                rule_id: "KDX-STAT-004".to_string(),
+                title: "Komut / Betik İçinde Gömülü Harici URL'ler".to_string(),
+                mitre_technique: "T1071 (Application Layer Protocol)".to_string(),
+                severity: Severity::Low,
+                evidence: urls,
+            });
+        }
+    }
+}
+
+fn analyze_lnk_metadata(
+    lnk: &LnkMetadata,
+    findings: &mut Vec<BehavioralFinding>,
+    decoded_commands: &mut Vec<DecodedPayload>,
+) {
+    let raw_cmd = lnk.combined_command();
+    if raw_cmd.is_empty() {
+        return;
+    }
+    inspect_command_text_payloads(
+        &raw_cmd,
+        "lnk-static-encoded-command",
+        findings,
+        decoded_commands,
+    );
+
+    let normalized = deobfuscate_command_line(&raw_cmd).unwrap_or_else(|| raw_cmd.clone());
+    let lower = normalized.to_ascii_lowercase();
+    const LNK_LOLBINS: &[&str] = &[
+        "powershell",
+        "pwsh",
+        "cmd.exe",
+        "cmd /c",
+        "mshta",
+        "wscript",
+        "cscript",
+        "rundll32",
+        "regsvr32",
+        "certutil",
+        "bitsadmin",
+        "forfiles",
+        "pcalua",
+        "conhost",
+        "curl ",
+        "iex ",
+        "-encodedcommand",
+        " -enc ",
+        "http://",
+        "https://",
+    ];
+    let mut hits: Vec<String> = LNK_LOLBINS
+        .iter()
+        .filter(|kw| lower.contains(**kw))
+        .map(|kw| kw.trim().to_string())
+        .collect();
+    if let Some(show) = &lnk.show_command
+        && (show.contains("Minimized") || show.contains("Hidden"))
+        && lnk.arguments.is_some()
+    {
+        hits.push(format!("window={show}"));
+    }
+    if !hits.is_empty() {
+        hits.push(format!(
+            "command={}",
+            normalized.chars().take(180).collect::<String>()
+        ));
+        findings.push(BehavioralFinding {
+            rule_id: "KDX-STAT-013".to_string(),
+            title: "Zararlı Kısayol (LNK) Komut / LOLBin Yükü".to_string(),
+            mitre_technique: "T1204.002 (Malicious File)".to_string(),
+            severity: Severity::High,
+            evidence: hits,
+        });
     }
 }
 
@@ -2019,9 +2155,27 @@ fn derive_behavioral_tags(
             "KDX-STAT-012" => {
                 tags.insert("masquerading".to_string());
             }
-            "KDX-NET-006" => {
+            "KDX-STAT-013" => {
+                tags.insert("lnk-launcher".to_string());
+                tags.insert("lolbin".to_string());
+            }
+            "KDX-NET-006" | "KDX-NET-007" => {
                 tags.insert("tunneling".to_string());
                 tags.insert("c2-network".to_string());
+            }
+            "KDX-DYN-054" => {
+                tags.insert("persistence".to_string());
+                tags.insert("wmi".to_string());
+            }
+            "KDX-DYN-055" => {
+                tags.insert("bits-transfer".to_string());
+                tags.insert("lolbin".to_string());
+            }
+            "KDX-DYN-056" => {
+                tags.insert("credential-access".to_string());
+            }
+            "KDX-DYN-057" => {
+                tags.insert("collection".to_string());
             }
             "KDX-DYN-044" | "KDX-DYN-048" => {
                 tags.insert("persistence".to_string());
@@ -2048,7 +2202,10 @@ fn derive_behavioral_tags(
             tags.insert("tunneling".to_string());
         } else if code.starts_with("T1036") {
             tags.insert("masquerading".to_string());
-        } else if code.starts_with("T1113") || code.starts_with("T1123") {
+        } else if code.starts_with("T1113")
+            || code.starts_with("T1123")
+            || code.starts_with("T1560")
+        {
             tags.insert("collection".to_string());
         } else if code.starts_with("T1048") {
             tags.insert("exfiltration".to_string());
@@ -2982,5 +3139,45 @@ mod tests {
             d.source == "reversed-string-stager" && d.decoded_text == "https://c2.evil.test/stage2"
         }));
         assert!(rep.tags.contains(&"obfuscation".to_string()));
+    }
+
+    #[test]
+    fn triages_malicious_lnk_shortcut_and_decodes_hidden_payload() {
+        let mut lnk = vec![0u8; 0x4C];
+        lnk[0..4].copy_from_slice(&0x4Cu32.to_le_bytes());
+        lnk[0x04..0x14].copy_from_slice(&[
+            0x01, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x46,
+        ]);
+        // HasRelativePath | HasArguments | IsUnicode
+        lnk[0x14..0x18].copy_from_slice(&(0x0008u32 | 0x0020 | 0x0080).to_le_bytes());
+        lnk[0x3C..0x40].copy_from_slice(&7u32.to_le_bytes()); // Minimized
+
+        for s in [
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+            "-WindowStyle Hidden -enc SQBFAFgA",
+        ] {
+            let units: Vec<u16> = s.encode_utf16().collect();
+            lnk.extend_from_slice(&(units.len() as u16).to_le_bytes());
+            for u in units {
+                lnk.extend_from_slice(&u.to_le_bytes());
+            }
+        }
+
+        let summary = triage_sample("invoice.lnk", &lnk);
+        assert!(summary.lnk.as_ref().is_some_and(|l| l.is_lnk));
+        assert!(summary.findings.iter().any(|f| f.rule_id == "KDX-STAT-013"));
+        assert!(
+            summary
+                .decoded_commands
+                .iter()
+                .any(|d| d.source == "lnk-static-encoded-command" && d.decoded_text == "IEX")
+        );
+        assert!(summary.tags.contains(&"lnk-launcher".to_string()));
+        assert!(
+            summary
+                .capabilities
+                .contains(&"Shortcut / Initial Access Payload".to_string())
+        );
     }
 }

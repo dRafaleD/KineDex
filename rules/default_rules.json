@@ -874,5 +874,110 @@
         "any": []
       }
     ]
+  },
+  {
+    "id": "KDX-DYN-054",
+    "title": "WMI Event Subscription / Yerel Süreç Yürütme",
+    "mitreTechnique": "T1546.003 (Windows Management Instrumentation Event Subscription)",
+    "severity": "high",
+    "eventKinds": ["process-start"],
+    "matchGroups": [
+      {
+        "all": ["wmic", "process", "call", "create"],
+        "any": []
+      },
+      {
+        "all": [],
+        "any": [
+          "__eventfilter",
+          "commandlineeventconsumer",
+          "__filtertoconsumerbinding"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "KDX-DYN-055",
+    "title": "BITSAdmin / Arka Plan Dosya Aktarımı Kötüye Kullanımı",
+    "mitreTechnique": "T1197 (BITS Jobs)",
+    "severity": "high",
+    "eventKinds": ["process-start"],
+    "matchGroups": [
+      {
+        "all": ["bitsadmin"],
+        "any": ["/transfer", "/create", "/addfile"]
+      },
+      {
+        "all": ["start-bitstransfer"],
+        "any": []
+      }
+    ]
+  },
+  {
+    "id": "KDX-DYN-056",
+    "title": "LSASS Bellek Dökümü / Kimlik Bilgisi Çıkarma",
+    "mitreTechnique": "T1003.001 (LSASS Memory)",
+    "severity": "critical",
+    "eventKinds": ["process-start"],
+    "matchGroups": [
+      {
+        "all": ["comsvcs", "minidump"],
+        "any": []
+      },
+      {
+        "all": [],
+        "any": ["nanodump", "pypykatz"]
+      },
+      {
+        "all": ["procdump", "lsass"],
+        "any": []
+      }
+    ]
+  },
+  {
+    "id": "KDX-DYN-057",
+    "title": "Sızdırma Öncesi Veri Arşivleme ve Sıkıştırma",
+    "mitreTechnique": "T1560.001 (Archive via Utility)",
+    "severity": "medium",
+    "eventKinds": ["process-start"],
+    "matchGroups": [
+      {
+        "all": ["compress-archive", "-destinationpath"],
+        "any": []
+      },
+      {
+        "all": ["makecab", ".cab"],
+        "any": []
+      },
+      {
+        "all": [" a "],
+        "any": ["7z", "7za", "rar"]
+      }
+    ]
+  },
+  {
+    "id": "KDX-NET-007",
+    "title": "DNS-over-HTTPS (DoH) veya Yanal Hareket / Tünel (RDP / SMB / SSH)",
+    "mitreTechnique": "T1572 (Protocol Tunneling)",
+    "severity": "high",
+    "eventKinds": ["network-connection"],
+    "matchGroups": [
+      {
+        "all": ["doh-query:"],
+        "any": []
+      },
+      {
+        "all": ["rdp:connect"],
+        "any": []
+      },
+      {
+        "all": ["smb:negotiate"],
+        "any": []
+      },
+      {
+        "all": ["ssh:banner"],
+        "any": []
+      }
+    ]
   }
 ]

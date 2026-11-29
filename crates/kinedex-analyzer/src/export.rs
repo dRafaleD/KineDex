@@ -1364,6 +1364,7 @@ mod tests {
             }],
             console_preview: Vec::new(),
             capabilities: vec!["System Persistence".to_string()],
+            static_lnk: None,
         }
     }
 
@@ -1434,6 +1435,9 @@ mod tests {
             overlay_payload_type: None,
             truncated_sections: Vec::new(),
             masquerade_hint: None,
+            forwarded_exports: Vec::new(),
+            claimed_checksum: None,
+            computed_checksum: None,
         });
 
         let yara = render_yara_rule(&rep);

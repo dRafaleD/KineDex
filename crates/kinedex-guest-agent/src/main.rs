@@ -487,7 +487,17 @@ fn build_guest_sample_command(sample_path: &Path, extra_args: &[String]) -> (Com
                 sample_str,
             ],
         ),
-        "bat" | "cmd" => ("cmd.exe", vec!["/C".to_string(), sample_str]),
+        "bat" | "cmd" | "lnk" => ("cmd.exe", vec!["/C".to_string(), sample_str]),
+        "reg" => ("reg.exe", vec!["import".to_string(), sample_str]),
+        "inf" => (
+            "rundll32.exe",
+            vec![
+                "setupapi.dll,InstallHinfSection".to_string(),
+                "DefaultInstall".to_string(),
+                "132".to_string(),
+                sample_str,
+            ],
+        ),
         "vbs" | "vbe" | "js" | "jse" | "wsf" => (
             "wscript.exe",
             vec!["//B".to_string(), "//Nologo".to_string(), sample_str],
@@ -569,6 +579,21 @@ mod tests {
             build_guest_sample_command(Path::new(r"C:\Sandbox\applet.cpl"), &[]);
         assert_eq!(cpl_cmd.as_std().get_program(), "control.exe");
         assert!(cpl_line.contains("applet.cpl"));
+
+        let (lnk_cmd, lnk_line) =
+            build_guest_sample_command(Path::new(r"C:\Sandbox\invoice.lnk"), &[]);
+        assert_eq!(lnk_cmd.as_std().get_program(), "cmd.exe");
+        assert!(lnk_line.contains("invoice.lnk"));
+
+        let (reg_cmd, reg_line) =
+            build_guest_sample_command(Path::new(r"C:\Sandbox\persist.reg"), &[]);
+        assert_eq!(reg_cmd.as_std().get_program(), "reg.exe");
+        assert!(reg_line.contains("import"));
+
+        let (inf_cmd, inf_line) =
+            build_guest_sample_command(Path::new(r"C:\Sandbox\install.inf"), &[]);
+        assert_eq!(inf_cmd.as_std().get_program(), "rundll32.exe");
+        assert!(inf_line.contains("InstallHinfSection"));
 
         let (exe_cmd, exe_line) =
             build_guest_sample_command(Path::new(r"C:\Sandbox\app.exe"), &["--fast".to_string()]);

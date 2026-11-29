@@ -155,7 +155,7 @@ fn inspect_dropped_file(
 ) -> (String, Option<CollectedArtifact>) {
     const HASH_EXTENSIONS: &[&str] = &[
         "exe", "dll", "sys", "ps1", "bat", "vbs", "js", "jse", "wsf", "hta", "lnk", "scr", "msi",
-        "cmd", "cpl",
+        "cmd", "cpl", "reg", "inf",
     ];
     let ext = path
         .extension()
@@ -536,6 +536,34 @@ mod win32_impl {
             "HKLM",
             r"SYSTEM\CurrentControlSet\Control\Print\Monitors",
             &["driver"],
+            &mut out,
+        );
+        read_subkey_filtered_values(
+            HKEY_LOCAL_MACHINE,
+            "HKLM",
+            r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\SilentProcessExit",
+            &["monitorprocess"],
+            &mut out,
+        );
+        read_registry_values(
+            HKEY_CURRENT_USER,
+            "HKCU",
+            r"Software\Microsoft\Command Processor",
+            Some(&["autorun"]),
+            &mut out,
+        );
+        read_registry_values(
+            HKEY_LOCAL_MACHINE,
+            "HKLM",
+            r"SOFTWARE\Microsoft\Command Processor",
+            Some(&["autorun"]),
+            &mut out,
+        );
+        read_registry_values(
+            HKEY_LOCAL_MACHINE,
+            "HKLM",
+            r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Accessibility",
+            Some(&["configuration"]),
             &mut out,
         );
         read_com_clsid_inproc_values(&mut out);

@@ -360,9 +360,13 @@ pub fn launch_vespdex_gui(capture_path: &Path) -> Result<(), std::io::Error> {
 pub struct EcosystemTools {
     pub vespdex: Option<PathBuf>,
     pub banshee: Option<PathBuf>,
+    #[serde(default)]
+    pub banshee_supports_behavior: bool,
     pub banshee_stale_candidates: Vec<PathBuf>,
     pub node_bin: Option<PathBuf>,
     pub asphdex_cli: Option<PathBuf>,
+    #[serde(default)]
+    pub asphdex_supports_behavior_report: bool,
 }
 
 /// Network observable extracted by Banshee (`extract` / `behavior`).
@@ -501,20 +505,36 @@ pub fn find_asphdex_cli() -> Option<(PathBuf, PathBuf)> {
     Some((node_bin, asphdex_js))
 }
 
+/// Check whether an AsphDex checkout provides `js/behavior-report.js` (`--behavior` importer).
+pub fn asphdex_has_behavior_report(asphdex_cli: &Path) -> bool {
+    asphdex_cli
+        .parent()
+        .and_then(|bin| bin.parent())
+        .is_some_and(|root| root.join("js").join("behavior-report.js").is_file())
+}
+
 /// Probe all sibling Dex suite tools (VespDex, Banshee, AsphDex).
 pub fn discover_ecosystem_tools() -> EcosystemTools {
     let vespdex = find_vespdex_binary();
     let (banshee, banshee_stale_candidates) = find_banshee_binary_with_stale();
+    let banshee_supports_behavior = banshee
+        .as_deref()
+        .is_some_and(|b| detect_banshee_subcommand(b) == Some(BansheeSubcommand::Behavior));
     let (node_bin, asphdex_cli) = match find_asphdex_cli() {
         Some((n, a)) => (Some(n), Some(a)),
         None => (None, None),
     };
+    let asphdex_supports_behavior_report = asphdex_cli
+        .as_deref()
+        .is_some_and(asphdex_has_behavior_report);
     EcosystemTools {
         vespdex,
         banshee,
+        banshee_supports_behavior,
         banshee_stale_candidates,
         node_bin,
         asphdex_cli,
+        asphdex_supports_behavior_report,
     }
 }
 
@@ -740,10 +760,12 @@ pub fn parse_asphdex_static_summary(
     })
 }
 
-/// Run AsphDex static CLI (`node asphdex.js analyze --json --engine auto --privacy <sample>`) and save output.
-pub fn run_asphdex_static(
+/// Run AsphDex static CLI (`node asphdex.js analyze --json --engine auto --privacy`) and optionally
+/// attach a VespDex `asphdex-behavior-report` v1 JSON via `--behavior`.
+pub fn run_asphdex_static_with_behavior(
     sample_path: &Path,
     out_path: &Path,
+    behavior_path: Option<&Path>,
 ) -> Result<AsphDexStaticSummary, std::io::Error> {
     let (node_bin, asphdex_js) = find_asphdex_cli().ok_or_else(|| {
         std::io::Error::new(
@@ -751,11 +773,16 @@ pub fn run_asphdex_static(
             "AsphDex CLI or Node.js not found",
         )
     })?;
-    let output = Command::new(node_bin)
-        .arg(asphdex_js)
-        .args(["analyze", "--json", "--engine", "auto", "--privacy"])
-        .arg(sample_path)
-        .output()?;
+    let mut cmd = Command::new(node_bin);
+    cmd.arg(&asphdex_js)
+        .args(["analyze", "--json", "--engine", "auto", "--privacy"]);
+    if let Some(beh) = behavior_path
+        && beh.is_file()
+        && asphdex_has_behavior_report(&asphdex_js)
+    {
+        cmd.arg("--behavior").arg(beh);
+    }
+    let output = cmd.arg(sample_path).output()?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(std::io::Error::other(format!(
@@ -765,6 +792,14 @@ pub fn run_asphdex_static(
     let json_raw = String::from_utf8_lossy(&output.stdout).to_string();
     std::fs::write(out_path, &json_raw)?;
     parse_asphdex_static_summary(&json_raw).map_err(std::io::Error::other)
+}
+
+/// Run AsphDex static CLI (`node asphdex.js analyze --json --engine auto --privacy <sample>`) and save output.
+pub fn run_asphdex_static(
+    sample_path: &Path,
+    out_path: &Path,
+) -> Result<AsphDexStaticSummary, std::io::Error> {
+    run_asphdex_static_with_behavior(sample_path, out_path, None)
 }
 
 #[cfg(test)]
@@ -878,5 +913,22 @@ mod tests {
         let sanitized = sanitize_detail(&long_tr);
         assert!(sanitized.len() <= MAX_DETAIL_BYTES);
         assert!(std::str::from_utf8(sanitized.as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn detects_asphdex_behavior_report_capability() {
+        let root = std::env::temp_dir().join(format!("kinedex-asph-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let bin_dir = root.join("bin");
+        let js_dir = root.join("js");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&js_dir).unwrap();
+        let cli = bin_dir.join("asphdex.js");
+        std::fs::write(&cli, "// stub\n").unwrap();
+        assert!(!asphdex_has_behavior_report(&cli));
+
+        std::fs::write(js_dir.join("behavior-report.js"), "module.exports = {};\n").unwrap();
+        assert!(asphdex_has_behavior_report(&cli));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

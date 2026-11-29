@@ -5,8 +5,8 @@ use kinedex_analyzer::{
 };
 use kinedex_ecosystem::{
     AsphDexStaticSummary, BansheeSummary, VespDexCaptureV1, build_vespdex_capture,
-    generate_vespdex_behavior_report, run_asphdex_static, run_banshee_behavior, sanitize_case_id,
-    serialize_vespdex_capture,
+    generate_vespdex_behavior_report, run_asphdex_static_with_behavior, run_banshee_behavior,
+    sanitize_case_id, serialize_vespdex_capture,
 };
 use kinedex_network::{NetworkMode, SinkholeConfig, SinkholeHandle, start_sinkhole};
 use kinedex_protocol::{
@@ -641,7 +641,11 @@ impl Orchestrator {
         let (asphdex_static_path, asphdex_summary) = if req.run_asphdex_static {
             let sample = req.sample_path.clone();
             let asph_out = run_dir.join("asphdex-static.json");
-            match tokio::task::spawn_blocking(move || run_asphdex_static(&sample, &asph_out)).await
+            let behavior_ref = vespdex_behavior_path.clone();
+            match tokio::task::spawn_blocking(move || {
+                run_asphdex_static_with_behavior(&sample, &asph_out, behavior_ref.as_deref())
+            })
+            .await
             {
                 Ok(Ok(summary)) => (Some(run_dir.join("asphdex-static.json")), Some(summary)),
                 Ok(Err(err)) => {

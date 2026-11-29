@@ -1233,7 +1233,12 @@ fn print_doctor_report(report: &DoctorReport) {
         println!("[YOK    ] VespDex CLI");
     }
     if let Some(bbin) = &tools.banshee {
-        println!("[HAZIR  ] Banshee CLI        : {}", bbin.display());
+        let mode = if tools.banshee_supports_behavior {
+            "behavior v1"
+        } else {
+            "extract"
+        };
+        println!("[HAZIR  ] Banshee CLI        : {} ({mode})", bbin.display());
     } else {
         println!("[YOK    ] Banshee CLI (extract/behavior) bulunamadı");
     }
@@ -1244,8 +1249,13 @@ fn print_doctor_report(report: &DoctorReport) {
         );
     }
     if let (Some(node), Some(asph)) = (&tools.node_bin, &tools.asphdex_cli) {
+        let bh = if tools.asphdex_supports_behavior_report {
+            " + behavior-report"
+        } else {
+            ""
+        };
         println!(
-            "[HAZIR  ] AsphDex CLI        : {} {}",
+            "[HAZIR  ] AsphDex CLI        : {} {}{bh}",
             node.display(),
             asph.display()
         );

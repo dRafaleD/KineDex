@@ -1415,6 +1415,26 @@ pub fn render_iocs_jsonl(report: &AnalysisReport) -> String {
     for v in &report.iocs.registry_keys {
         push_row(&mut lines, "registry-key", v, None);
     }
+    if let Some(bin) = &report.non_pe_binary {
+        let val = format!(
+            "{} {} ({}-bit {}){}",
+            bin.format,
+            bin.arch,
+            bin.bits,
+            bin.kind,
+            if bin.notes.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", bin.notes.join(", "))
+            }
+        );
+        push_row(&mut lines, "non-pe-binary", &val, None);
+    }
+    if let Some(lnk) = &report.static_lnk
+        && let Some(target) = lnk.target_path.as_deref()
+    {
+        push_row(&mut lines, "lnk-target", target, None);
+    }
     for f in &report.findings {
         push_row(
             &mut lines,
@@ -1718,6 +1738,16 @@ mod tests {
 
         let mut iocs_ja4 = sample_report();
         iocs_ja4.iocs.ja4_hashes = vec!["t13d1516h2_8daaf6152771_e5627efa2ab1".to_string()];
+        iocs_ja4.non_pe_binary = Some(crate::NonPeBinaryMetadata {
+            format: "ELF".to_string(),
+            arch: "x86-64".to_string(),
+            bits: 64,
+            kind: "Shared/PIE".to_string(),
+            entry_point: Some("0x401000".to_string()),
+            section_count: 10,
+            notes: vec!["NX enabled".to_string()],
+        });
+        iocs_ja4.static_lnk = rep.static_lnk.clone();
         let misp_ja4: Value =
             serde_json::from_str(&render_misp_event(&iocs_ja4)).expect("misp ja4");
         assert!(
@@ -1741,5 +1771,7 @@ mod tests {
             .collect();
         assert!(rows.iter().any(|r| r["kind"] == "ja4"));
         assert!(rows.iter().any(|r| r["kind"] == "finding"));
+        assert!(rows.iter().any(|r| r["kind"] == "non-pe-binary"));
+        assert!(rows.iter().any(|r| r["kind"] == "lnk-target"));
     }
 }

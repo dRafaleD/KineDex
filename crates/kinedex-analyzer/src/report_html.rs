@@ -1,11 +1,11 @@
 #![forbid(unsafe_code)]
 
 use crate::{
-    AnalysisReport, PeImportDll, Severity, format_pe_timestamp, render_attack_navigator_layer,
-    render_defanged_iocs, render_iocs_json, render_misp_event, render_sarif_report,
-    render_sigma_rule, render_yara_rule,
+    AnalysisReport, ExtractedIocs, PeImportDll, Severity, format_pe_timestamp,
+    render_attack_navigator_layer, render_defanged_iocs, render_iocs_json, render_misp_event,
+    render_sarif_report, render_sigma_rule, render_yara_rule,
 };
-use kinedex_protocol::{EventKind, TelemetryEvent, TelemetrySource};
+use kinedex_protocol::{TelemetryEvent, TelemetrySource};
 
 fn origin_badge(origin: TelemetrySource) -> &'static str {
     match origin {
@@ -37,6 +37,80 @@ fn render_import_list(dlls: &[PeImportDll]) -> String {
         ));
     }
     items
+}
+
+fn render_protocol_breakdown_html(iocs: &ExtractedIocs) -> String {
+    let mut doh = 0usize;
+    let mut dot = 0usize;
+    let mut quic = 0usize;
+    let mut ws_h2c = 0usize;
+    let mut rdp_smb_ssh = 0usize;
+    let mut socks_raw = 0usize;
+    let mut http_auth_cookie = 0usize;
+
+    for req in &iocs.http_requests {
+        let lower = req.to_ascii_lowercase();
+        if lower.contains("; auth=") || lower.contains("; cookie=") || lower.contains("; hdr=") {
+            http_auth_cookie += 1;
+        }
+        if lower.contains("ws-upgrade:") || lower.contains("http2-preface:") {
+            ws_h2c += 1;
+        }
+    }
+    for ep in &iocs.network_endpoints {
+        let lower = ep.to_ascii_lowercase();
+        if lower.starts_with("doh-query:") {
+            doh += 1;
+        } else if lower.starts_with("dot-query:") {
+            dot += 1;
+        } else if lower.starts_with("quic-initial:") || lower.starts_with("quic:") {
+            quic += 1;
+        } else if lower.starts_with("ws-upgrade:") || lower.starts_with("http2-preface:") {
+            ws_h2c += 1;
+        } else if lower.starts_with("rdp:")
+            || lower.starts_with("smb:")
+            || lower.starts_with("ssh:")
+        {
+            rdp_smb_ssh += 1;
+        } else if lower.starts_with("socks4:")
+            || lower.starts_with("socks5:")
+            || lower.starts_with("smtp:")
+            || lower.starts_with("ftp:")
+            || lower.starts_with("irc:")
+            || lower.starts_with("bin:")
+        {
+            socks_raw += 1;
+        }
+    }
+
+    let items = [
+        ("DNS", iocs.domains.len()),
+        ("DoH", doh),
+        ("DoT", dot),
+        ("QUIC", quic),
+        ("TLS JA3", iocs.ja3_hashes.len()),
+        ("TLS JA4", iocs.ja4_hashes.len()),
+        ("HTTP", iocs.http_requests.len()),
+        ("HTTP Auth/Cookie", http_auth_cookie),
+        ("WS/h2c", ws_h2c),
+        ("RDP/SMB/SSH", rdp_smb_ssh),
+        ("SOCKS/Raw", socks_raw),
+    ];
+    let badges: String = items
+        .iter()
+        .map(|(label, count)| {
+            let cls = if *count > 0 { "sev-med" } else { "sev-low" };
+            format!(
+                "<span class='badge {cls}'>{}: {}</span>",
+                escape_html(label),
+                count
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!(
+        "<div class='card'><div class='row'><strong>Protokol Dağılımı</strong></div><div class='row' style='margin-top:8px'>{badges}</div></div>"
+    )
 }
 
 /// Render a self-contained AsphDex-themed single-file HTML report (all dynamic text HTML-escaped).
@@ -73,7 +147,7 @@ pub fn render_html_report(report: &AnalysisReport, events: &[TelemetryEvent]) ->
     }
 
     let mut proc_items = String::new();
-    for ev in events.iter().filter(|e| e.kind == EventKind::ProcessStart) {
+    for ev in events.iter().filter(|e| e.is_plain_process_start()) {
         let indent = if ev.parent_process_guid.is_some() {
             "└─ "
         } else {
@@ -498,6 +572,7 @@ pub fn render_html_report(report: &AnalysisReport, events: &[TelemetryEvent]) ->
         None => String::new(),
     };
 
+    let protocol_breakdown_html = render_protocol_breakdown_html(&report.iocs);
     let screenshots_section = if report.screenshots.is_empty() {
         String::new()
     } else {
@@ -684,6 +759,7 @@ pub fn render_html_report(report: &AnalysisReport, events: &[TelemetryEvent]) ->
   <h2>Process Ağacı</h2>
   <div class="card"><ul>{proc_items}</ul></div>
   <h2>IOC Özeti</h2>
+  {protocol_breakdown_html}
   {ioc_sections}
   <h2>Telemetri Zaman Çizelgesi ({total_events})</h2>
   <div class="row filter-row" style="margin-bottom:8px" id="kdx-kind-filters">
@@ -828,6 +904,7 @@ fn escape_html(input: &str) -> String {
 mod tests {
     use super::*;
     use crate::{BehavioralFinding, ExtractedIocs};
+    use kinedex_protocol::EventKind;
 
     #[test]
     fn html_report_uses_scoped_timeline_selector_origins_and_console_section() {
@@ -940,5 +1017,22 @@ mod tests {
         assert!(html_lnk.contains("mshta.exe"));
         assert!(html_lnk.contains("Dinamik Profil:"));
         assert!(html_lnk.contains("derinlik=<code>3</code>"));
+        assert!(html_lnk.contains("Protokol Dağılımı"));
+
+        let mut tree_events = events.clone();
+        let mut sub_ev = TelemetryEvent::new_now(
+            EventKind::ProcessStart,
+            "image-load: C:\\Temp\\injected.dll",
+            TelemetrySource::GuestEtw,
+        );
+        sub_ev.process_guid = Some("proc-1".to_string());
+        tree_events.push(sub_ev);
+        let html_tree = render_html_report(&rep_lnk, &tree_events);
+        let proc_section = html_tree
+            .split("<h2>Process Ağacı</h2>")
+            .nth(1)
+            .and_then(|s| s.split("<h2>IOC Özeti</h2>").next())
+            .unwrap();
+        assert!(!proc_section.contains("image-load:"));
     }
 }

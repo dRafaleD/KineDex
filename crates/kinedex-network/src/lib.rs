@@ -3,10 +3,10 @@ pub mod pcap;
 use kinedex_protocol::{EventKind, TelemetryEvent, TelemetrySource};
 use pcap::PcapWriter;
 pub use pcap::{
-    DohQueryInfo, HttpRequestInfo, RawProtocolProbe, TlsClientHelloInfo, build_doh_http_response,
-    build_synthetic_http_response, build_synthetic_http_response_for_ip,
+    DohQueryInfo, HttpRequestInfo, QuicInitialInfo, RawProtocolProbe, TlsClientHelloInfo,
+    build_doh_http_response, build_synthetic_http_response, build_synthetic_http_response_for_ip,
     build_tls_handshake_failure_alert, inspect_raw_tcp_protocol, md5_hex, parse_doh_request,
-    parse_http_request, parse_socks5_connect, parse_tls_client_hello,
+    parse_http_request, parse_quic_initial_packet, parse_socks5_connect, parse_tls_client_hello,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -41,6 +41,8 @@ pub struct SinkholeConfig {
     pub tls_bind_addr: Option<SocketAddr>,
     #[serde(default)]
     pub dot_bind_addr: Option<SocketAddr>,
+    #[serde(default)]
+    pub udp_quic_bind_addr: Option<SocketAddr>,
     pub sinkhole_ip: Ipv4Addr,
     #[serde(default)]
     pub pcap_path: Option<PathBuf>,
@@ -54,6 +56,7 @@ impl Default for SinkholeConfig {
             http_bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
             tls_bind_addr: None,
             dot_bind_addr: None,
+            udp_quic_bind_addr: None,
             sinkhole_ip: Ipv4Addr::new(127, 0, 0, 1),
             pcap_path: None,
         }
@@ -66,6 +69,7 @@ pub struct SinkholeHandle {
     pub http_addr: Option<SocketAddr>,
     pub tls_addr: Option<SocketAddr>,
     pub dot_addr: Option<SocketAddr>,
+    pub udp_quic_addr: Option<SocketAddr>,
     pub pcap_path: Option<PathBuf>,
     shutdown_tx: watch::Sender<bool>,
 }
@@ -95,6 +99,7 @@ pub async fn start_sinkhole(
             http_addr: None,
             tls_addr: None,
             dot_addr: None,
+            udp_quic_addr: None,
             pcap_path: None,
             shutdown_tx,
         });
@@ -209,11 +214,54 @@ pub async fn start_sinkhole(
             listener,
             local_addr,
             sink_ip,
-            event_tx,
-            shutdown_rx,
-            pcap_writer,
+            event_tx.clone(),
+            shutdown_rx.clone(),
+            pcap_writer.clone(),
             sweep_tracker,
         );
+    }
+
+    let udp_quic_socket = match config.udp_quic_bind_addr {
+        Some(addr) => Some(UdpSocket::bind(addr).await?),
+        None => None,
+    };
+    let udp_quic_addr = match &udp_quic_socket {
+        Some(s) => Some(s.local_addr()?),
+        None => None,
+    };
+    if let (Some(sock), Some(local_addr)) = (udp_quic_socket, udp_quic_addr) {
+        let q_tx = event_tx;
+        let mut q_shutdown = shutdown_rx;
+        tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            loop {
+                tokio::select! {
+                    _ = q_shutdown.changed() => break,
+                    recv = sock.recv_from(&mut buf) => {
+                        let Ok((len, peer)) = recv else { break; };
+                        let packet = &buf[..len];
+                        if let Some(w) = &pcap_writer {
+                            w.write_udp_packet(peer, local_addr, packet);
+                        }
+                        let detail = if let Some(q) = parse_quic_initial_packet(packet) {
+                            format!(
+                                "quic-initial:{} dcid={} ({}B) ({peer})",
+                                q.version_label, q.dcid_hex, q.packet_len
+                            )
+                        } else {
+                            format!("udp:{}B ({peer})", packet.len())
+                        };
+                        let _ = q_tx
+                            .send(TelemetryEvent::new_now(
+                                EventKind::NetworkConnection,
+                                detail,
+                                TelemetrySource::HostNetworkSink,
+                            ))
+                            .await;
+                    }
+                }
+            }
+        });
     }
 
     Ok(SinkholeHandle {
@@ -221,6 +269,7 @@ pub async fn start_sinkhole(
         http_addr: Some(http_addr),
         tls_addr,
         dot_addr,
+        udp_quic_addr,
         pcap_path: config.pcap_path,
         shutdown_tx,
     })

@@ -112,6 +112,19 @@ impl TelemetryEvent {
             origin,
         }
     }
+
+    /// True only when this event represents an actual process creation record rather than
+    /// overloaded sub-telemetry (`image-load:`, `amsi-scan:`, `ps-scriptblock:`, etc.).
+    pub fn is_plain_process_start(&self) -> bool {
+        self.kind == EventKind::ProcessStart
+            && !self.detail.starts_with("image-load: ")
+            && !self.detail.starts_with("amsi-scan: ")
+            && !self.detail.starts_with("ps-scriptblock: ")
+            && !self.detail.starts_with("ps-module: ")
+            && !self.detail.starts_with("process-stop: ")
+            && !self.detail.starts_with("task-scheduler: ")
+            && !self.detail.starts_with("wmi-activity: ")
+    }
 }
 
 /// Execution constraints sent from Host to Guest Agent.

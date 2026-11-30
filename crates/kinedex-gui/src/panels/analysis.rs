@@ -14,6 +14,7 @@ struct ProtocolBreakdown {
     dns: usize,
     doh: usize,
     dot: usize,
+    quic: usize,
     tls_ja3: usize,
     tls_ja4: usize,
     http: usize,
@@ -46,6 +47,8 @@ fn summarize_network_protocols(iocs: &ExtractedIocs) -> ProtocolBreakdown {
             pb.doh += 1;
         } else if lower.starts_with("dot-query:") {
             pb.dot += 1;
+        } else if lower.starts_with("quic-initial:") || lower.starts_with("quic:") {
+            pb.quic += 1;
         } else if lower.starts_with("ws-upgrade:") || lower.starts_with("http2-preface:") {
             pb.ws_h2c += 1;
         } else if lower.starts_with("rdp:")
@@ -492,6 +495,7 @@ pub fn render_iocs(app: &mut KineDexApp, ui: &mut egui::Ui) {
     if pb.dns > 0
         || pb.doh > 0
         || pb.dot > 0
+        || pb.quic > 0
         || pb.tls_ja3 > 0
         || pb.tls_ja4 > 0
         || pb.http > 0
@@ -511,6 +515,7 @@ pub fn render_iocs(app: &mut KineDexApp, ui: &mut egui::Ui) {
                     ("DNS", pb.dns, pal.info),
                     ("DoH", pb.doh, pal.warn),
                     ("DoT", pb.dot, pal.warn),
+                    ("QUIC", pb.quic, pal.warn),
                     ("TLS JA3", pb.tls_ja3, pal.accent_soft),
                     ("TLS JA4", pb.tls_ja4, pal.accent),
                     ("HTTP", pb.http, pal.info),

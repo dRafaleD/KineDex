@@ -48,13 +48,27 @@ fn build_tree(events: &[TelemetryEvent]) -> ProcessTreeData {
                 EventKind::DnsQuery => kc.dns += 1,
             }
         }
-        if ev.kind == EventKind::ProcessStart
+        if ev.is_plain_process_start()
             && let Some(guid) = &ev.process_guid
         {
             nodes.entry(guid.clone()).or_insert_with(|| ProcessNode {
                 guid: guid.clone(),
                 parent_guid: ev.parent_process_guid.clone(),
                 command: ev.detail.clone(),
+                pid: ev.pid,
+                event_count: 0,
+                kinds: KindCounters::default(),
+            });
+        }
+    }
+
+    // Create fallback process nodes only for GUIDs whose actual process-start event was missed.
+    for ev in events {
+        if let Some(guid) = &ev.process_guid {
+            nodes.entry(guid.clone()).or_insert_with(|| ProcessNode {
+                guid: guid.clone(),
+                parent_guid: ev.parent_process_guid.clone(),
+                command: format!("(unrecorded start) {guid}"),
                 pid: ev.pid,
                 event_count: 0,
                 kinds: KindCounters::default(),
@@ -301,12 +315,20 @@ mod tests {
             TelemetryEvent::new_now(EventKind::FileWrite, "out.txt", TelemetrySource::Simulator);
         write.process_guid = Some("g-child".into());
 
+        let mut img_load = TelemetryEvent::new_now(
+            EventKind::ProcessStart,
+            "image-load: C:\\Temp\\evil.dll",
+            TelemetrySource::GuestEtw,
+        );
+        img_load.process_guid = Some("g-root".into());
+
         let ProcessTreeData {
             roots,
             children,
             nodes,
-        } = build_tree(&[root, child, grandchild, write]);
+        } = build_tree(&[img_load, root, child, grandchild, write]);
         assert_eq!(roots, vec!["g-root".to_string()]);
+        assert_eq!(nodes.get("g-root").unwrap().command, "sample.exe");
         assert_eq!(
             children.get("g-root").unwrap(),
             &vec!["g-child".to_string()]

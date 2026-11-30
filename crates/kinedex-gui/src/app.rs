@@ -597,6 +597,7 @@ impl KineDexApp {
                 },
                 tls_bind_addr: (!ip.is_loopback()).then(|| SocketAddr::from((ip, 443))),
                 dot_bind_addr: None,
+                udp_quic_bind_addr: (!ip.is_loopback()).then(|| SocketAddr::from((ip, 443))),
                 sinkhole_ip: ip,
                 pcap_path: None,
             });

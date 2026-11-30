@@ -21,12 +21,7 @@ pub struct DynamicProfile {
 }
 
 pub(crate) fn is_plain_process_start(ev: &TelemetryEvent) -> bool {
-    ev.kind == EventKind::ProcessStart
-        && !ev.detail.starts_with("image-load: ")
-        && !ev.detail.starts_with("amsi-scan: ")
-        && !ev.detail.starts_with("ps-scriptblock: ")
-        && !ev.detail.starts_with("ps-module: ")
-        && !ev.detail.starts_with("process-stop: ")
+    ev.is_plain_process_start()
 }
 
 fn compute_tree_depth(guid: &str, parents: &BTreeMap<&str, Option<&str>>) -> usize {

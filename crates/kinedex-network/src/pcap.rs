@@ -770,6 +770,49 @@ pub fn build_tls_handshake_failure_alert(tls_version: u16) -> [u8; 7] {
     [0x15, 0x03, minor, 0x00, 0x02, 0x02, 0x28]
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuicInitialInfo {
+    pub version_label: &'static str,
+    pub dcid_hex: String,
+    pub packet_len: usize,
+}
+
+/// Detect a QUIC v1/v2 Initial long-header UDP datagram safely.
+pub fn parse_quic_initial_packet(buf: &[u8]) -> Option<QuicInitialInfo> {
+    if buf.len() < 16 {
+        return None;
+    }
+    let first = buf[0];
+    // Long header bit (0x80) and QUIC fixed bit (0x40) must both be set.
+    if (first & 0xC0) != 0xC0 {
+        return None;
+    }
+    let version = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]);
+    let version_label = match version {
+        0x0000_0001 if (first & 0x30) == 0x00 => "QUICv1",
+        0x6B33_43CF if (first & 0x30) == 0x10 => "QUICv2",
+        _ => return None,
+    };
+    let dcid_len = usize::from(buf[5]);
+    if dcid_len > 20 || 6 + dcid_len > buf.len() {
+        return None;
+    }
+    let mut dcid_hex = String::with_capacity(dcid_len * 2);
+    for &b in &buf[6..6 + dcid_len] {
+        use std::fmt::Write;
+        let _ = write!(dcid_hex, "{b:02x}");
+    }
+    Some(QuicInitialInfo {
+        version_label,
+        dcid_hex: if dcid_hex.is_empty() {
+            "-".to_string()
+        } else {
+            dcid_hex
+        },
+        packet_len: buf.len(),
+    })
+}
+
 /// Parse a SOCKS5 CONNECT/UDP request following a `05 00` method selection reply.
 pub fn parse_socks5_connect(buf: &[u8]) -> Option<(String, Option<String>)> {
     if buf.len() < 7 || buf[0] != 0x05 || !matches!(buf[1], 1..=3) {
@@ -1288,5 +1331,22 @@ mod tests {
         let bytes = std::fs::read(&pcap_path).unwrap();
         assert!(bytes.len() > 24 + 16 + 42);
         assert_eq!(&bytes[0..4], &0xa1b2c3d4u32.to_le_bytes());
+    }
+
+    #[test]
+    fn parses_quic_v1_and_v2_initial_packets() {
+        let mut v1 = vec![0xC0, 0x00, 0x00, 0x00, 0x01, 0x04, 0xde, 0xad, 0xbe, 0xef];
+        v1.extend_from_slice(&[0u8; 16]);
+        let q1 = parse_quic_initial_packet(&v1).expect("QUIC v1 initial");
+        assert_eq!(q1.version_label, "QUICv1");
+        assert_eq!(q1.dcid_hex, "deadbeef");
+
+        let mut v2 = vec![0xD0, 0x6B, 0x33, 0x43, 0xCF, 0x00];
+        v2.extend_from_slice(&[0u8; 16]);
+        let q2 = parse_quic_initial_packet(&v2).expect("QUIC v2 initial");
+        assert_eq!(q2.version_label, "QUICv2");
+        assert_eq!(q2.dcid_hex, "-");
+
+        assert!(parse_quic_initial_packet(b"GET / HTTP/1.1\r\n").is_none());
     }
 }

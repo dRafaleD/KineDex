@@ -7,6 +7,8 @@ pub const GUID_KERNEL_NETWORK: &str = "7dd42a49-5329-4832-8dfd-43d979153a88";
 pub const GUID_DNS_CLIENT: &str = "1c95126e-7eea-49a9-a3fe-a378b03ddb4d";
 pub const GUID_AMSI: &str = "2a576b87-09a7-520e-c21a-4942f0271d67";
 pub const GUID_POWERSHELL: &str = "a0c1853b-5c40-4b15-8766-3cf1c58f985a";
+pub const GUID_TASK_SCHEDULER: &str = "de7b24ea-73c8-4a09-985d-5bdadcfa9017";
+pub const GUID_WMI_ACTIVITY: &str = "1418ef04-b0b4-4623-bf7e-d74ab47bbdaa";
 
 fn is_baseline_system_dll(summary: &str) -> bool {
     const BASELINE_DLLS: &[&str] = &[
@@ -141,6 +143,22 @@ pub fn classify_etw_event(
             ),
             _ => return None,
         },
+        GUID_TASK_SCHEDULER => match event_id {
+            // Task Registered (106), Task Updated (140), Action Started (200)
+            106 | 140 | 200 if !strings.is_empty() => (
+                EventKind::ProcessStart,
+                format!("task-scheduler: id={event_id} {summary}"),
+            ),
+            _ => return None,
+        },
+        GUID_WMI_ACTIVITY => match event_id {
+            // Provider Load (5857), Query/Operation (5858), Permanent Event Consumer Binding (5861)
+            5857 | 5858 | 5861 if !strings.is_empty() => (
+                EventKind::ProcessStart,
+                format!("wmi-activity: id={event_id} {summary}"),
+            ),
+            _ => return None,
+        },
         _ => return None,
     };
 
@@ -154,7 +172,8 @@ pub fn classify_etw_event(
 mod win_etw {
     use super::{
         GUID_AMSI, GUID_DNS_CLIENT, GUID_KERNEL_FILE, GUID_KERNEL_NETWORK, GUID_KERNEL_PROCESS,
-        GUID_KERNEL_REGISTRY, GUID_POWERSHELL, classify_etw_event,
+        GUID_KERNEL_REGISTRY, GUID_POWERSHELL, GUID_TASK_SCHEDULER, GUID_WMI_ACTIVITY,
+        classify_etw_event,
     };
     use kinedex_protocol::TelemetryEvent;
     use std::collections::HashSet;
@@ -355,6 +374,8 @@ mod win_etw {
                 GUID_DNS_CLIENT,
                 GUID_AMSI,
                 GUID_POWERSHELL,
+                GUID_TASK_SCHEDULER,
+                GUID_WMI_ACTIVITY,
             ] {
                 let guid = guid_from_str(guid_str);
                 let _ = EnableTraceEx2(
@@ -555,6 +576,28 @@ mod tests {
             classify_etw_event(GUID_KERNEL_PROCESS, 2, 1234, &utf16_bytes("sample.exe")).unwrap();
         assert_eq!(stop_ev.kind, EventKind::ProcessStart);
         assert!(stop_ev.detail.starts_with("process-stop: pid=1234"));
+
+        let task_ev = classify_etw_event(
+            GUID_TASK_SCHEDULER,
+            106,
+            1234,
+            &utf16_bytes("\\Microsoft\\Windows\\UpdateTask | powershell.exe"),
+        )
+        .unwrap();
+        assert_eq!(task_ev.kind, EventKind::ProcessStart);
+        assert!(task_ev.detail.starts_with("task-scheduler: id=106"));
+        assert!(!task_ev.is_plain_process_start());
+
+        let wmi_ev = classify_etw_event(
+            GUID_WMI_ACTIVITY,
+            5861,
+            1234,
+            &utf16_bytes("CommandLineEventConsumer=EvilConsumer"),
+        )
+        .unwrap();
+        assert_eq!(wmi_ev.kind, EventKind::ProcessStart);
+        assert!(wmi_ev.detail.starts_with("wmi-activity: id=5861"));
+        assert!(!wmi_ev.is_plain_process_start());
     }
 
     #[test]

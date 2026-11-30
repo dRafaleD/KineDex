@@ -1030,6 +1030,8 @@ fn build_sinkhole_override(
             .or_else(|| (!default_ip.is_loopback()).then(|| SocketAddr::from((default_ip, 443)))),
         dot_bind_addr: dot_listen
             .or_else(|| (!default_ip.is_loopback()).then(|| SocketAddr::from((default_ip, 853)))),
+        udp_quic_bind_addr: (!default_ip.is_loopback())
+            .then(|| SocketAddr::from((default_ip, 443))),
         sinkhole_ip: resolved_sink_ip,
         pcap_path: None,
     })

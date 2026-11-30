@@ -245,6 +245,7 @@ pub fn resolve_sinkhole_config(
             http_bind_addr: SocketAddr::from((v4, 80)),
             tls_bind_addr: Some(SocketAddr::from((v4, 443))),
             dot_bind_addr: Some(SocketAddr::from((v4, 853))),
+            udp_quic_bind_addr: Some(SocketAddr::from((v4, 443))),
             sinkhole_ip: v4,
             pcap_path,
         };

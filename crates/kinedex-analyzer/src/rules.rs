@@ -212,7 +212,7 @@ mod tests {
     #[test]
     fn embedded_rules_parse_and_detect_ransomware_lolbins() {
         let rules = load_rules(None);
-        assert!(rules.len() >= 75);
+        assert!(rules.len() >= 78);
         let unique_ids: std::collections::BTreeSet<&str> =
             rules.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(unique_ids.len(), rules.len());
@@ -458,6 +458,21 @@ mod tests {
                 "ws-upgrade: ws.c2.invalid/channel (127.0.0.1:80)",
                 TelemetrySource::HostNetworkSink,
             ),
+            TelemetryEvent::new_now(
+                EventKind::ProcessStart,
+                "task-scheduler: id=106 \\UpdateTask | cmd.exe",
+                TelemetrySource::GuestEtw,
+            ),
+            TelemetryEvent::new_now(
+                EventKind::ProcessStart,
+                "wmi-activity: id=5861 CommandLineEventConsumer=Persist",
+                TelemetrySource::GuestEtw,
+            ),
+            TelemetryEvent::new_now(
+                EventKind::NetworkConnection,
+                "quic-initial:QUICv1 dcid=deadbeef (1200B) (127.0.0.1:443)",
+                TelemetrySource::HostNetworkSink,
+            ),
         ];
 
         let findings = evaluate_dynamic_rules(&rules, &events);
@@ -509,6 +524,9 @@ mod tests {
         assert!(ids.contains(&"KDX-DYN-071"));
         assert!(ids.contains(&"KDX-DYN-072"));
         assert!(ids.contains(&"KDX-NET-011"));
+        assert!(ids.contains(&"KDX-DYN-073"));
+        assert!(ids.contains(&"KDX-DYN-074"));
+        assert!(ids.contains(&"KDX-NET-012"));
         let vss = findings
             .iter()
             .find(|f| f.rule_id == "KDX-DYN-004")

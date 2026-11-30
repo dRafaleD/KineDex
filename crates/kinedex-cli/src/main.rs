@@ -1440,7 +1440,25 @@ fn format_run_diff(rep_a: &AnalysisReport, rep_b: &AnalysisReport) -> String {
             "New Mutexes/Pipes in B",
             added_strings(&rep_a.iocs.mutexes_and_pipes, &rep_b.iocs.mutexes_and_pipes),
         ),
+        (
+            "New Commands in B",
+            added_strings(&rep_a.iocs.commands, &rep_b.iocs.commands),
+        ),
     ];
+    if let (Some(dp_a), Some(dp_b)) = (&rep_a.dynamic_profile, &rep_b.dynamic_profile) {
+        let _ = writeln!(
+            out,
+            "\nDynamic Profile: span={}s->{}s children={}->{} depth={}->{} etw={}->{}",
+            dp_a.observed_span_secs,
+            dp_b.observed_span_secs,
+            dp_a.child_process_count,
+            dp_b.child_process_count,
+            dp_a.max_process_tree_depth,
+            dp_b.max_process_tree_depth,
+            dp_a.etw_events,
+            dp_b.etw_events
+        );
+    }
     let mut need_spacer = true;
     for (label, items) in sections {
         if !items.is_empty() {

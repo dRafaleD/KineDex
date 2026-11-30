@@ -1247,5 +1247,49 @@
         "any": []
       }
     ]
+  },
+  {
+    "id": "KDX-DYN-073",
+    "title": "Zamanlanmış Görev Kaydı / Eylemi (ETW TaskScheduler Kalıcılığı)",
+    "mitreTechnique": "T1053.005 (Scheduled Task)",
+    "severity": "high",
+    "eventKinds": ["process-start"],
+    "matchGroups": [
+      {
+        "all": ["task-scheduler:"],
+        "any": []
+      }
+    ]
+  },
+  {
+    "id": "KDX-DYN-074",
+    "title": "WMI Kalıcı Olay Tüketici Aboneliği / Sağlayıcı Etkinliği (ETW WMI)",
+    "mitreTechnique": "T1546.003 (WMI Event Subscription)",
+    "severity": "high",
+    "eventKinds": ["process-start"],
+    "matchGroups": [
+      {
+        "all": ["wmi-activity:"],
+        "any": [
+          "id=5861",
+          "commandlineeventconsumer",
+          "activescripteventconsumer",
+          "filtertoconsumerbinding"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "KDX-NET-012",
+    "title": "QUIC Initial (UDP/443 Şifreli C2 Başlatma Probu)",
+    "mitreTechnique": "T1573 (Encrypted Channel)",
+    "severity": "medium",
+    "eventKinds": ["network-connection"],
+    "matchGroups": [
+      {
+        "all": ["quic-initial:"],
+        "any": []
+      }
+    ]
   }
 ]

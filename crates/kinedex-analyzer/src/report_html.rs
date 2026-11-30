@@ -154,8 +154,16 @@ pub fn render_html_report(report: &AnalysisReport, events: &[TelemetryEvent]) ->
             "● "
         };
         let guid = ev.process_guid.as_deref().unwrap_or("-");
+        let filter_btn = if let Some(g) = ev.process_guid.as_deref() {
+            format!(
+                " <button class='btn' style='margin-left:6px;padding:1px 6px;font-size:11px' data-guid='{}' onclick='filterProc(this.dataset.guid)'>Filtrele</button>",
+                escape_html(g)
+            )
+        } else {
+            String::new()
+        };
         proc_items.push_str(&format!(
-            "<li><code>{indent}{}</code> <span class='muted'>[{}]</span></li>",
+            "<li><code>{indent}{}</code> <span class='muted'>[{}]</span>{filter_btn}</li>",
             escape_html(&ev.detail),
             escape_html(guid)
         ));
@@ -197,10 +205,12 @@ pub fn render_html_report(report: &AnalysisReport, events: &[TelemetryEvent]) ->
     for ev in events {
         let kind_str = ev.kind.as_str();
         let src_str = origin_badge(ev.origin);
+        let guid_str = ev.process_guid.as_deref().unwrap_or("");
         rows_html.push_str(&format!(
-            "<tr data-kind='{}' data-origin='{}'><td><code>{}</code></td><td><span class='badge sev-low'>{}</span></td><td><span class='tag'>{}</span></td><td><code>{}</code></td></tr>\n",
+            "<tr data-kind='{}' data-origin='{}' data-guid='{}'><td><code>{}</code></td><td><span class='badge sev-low'>{}</span></td><td><span class='tag'>{}</span></td><td><code>{}</code></td></tr>\n",
             escape_html(kind_str),
             escape_html(src_str),
+            escape_html(guid_str),
             escape_html(&ev.timestamp),
             escape_html(src_str),
             escape_html(kind_str),
@@ -778,6 +788,7 @@ pub fn render_html_report(report: &AnalysisReport, events: &[TelemetryEvent]) ->
     <button class="btn" onclick="filterOrigin('AGENT', this)">AGENT</button>
     <button class="btn" onclick="filterOrigin('NET', this)">NET</button>
     <button class="btn" onclick="filterOrigin('SIM', this)">SIM</button>
+    <span id="kdx-proc-badge" style="margin-left:8px"></span>
   </div>
   <table>
     <thead><tr><th>Zaman</th><th>Kaynak</th><th>Tür</th><th>Detay</th></tr></thead>
@@ -795,6 +806,7 @@ pub fn render_html_report(report: &AnalysisReport, events: &[TelemetryEvent]) ->
 <script>
 let activeKind = 'all';
 let activeOrigin = 'all';
+let activeProc = '';
 function filterSev(sev, btn) {{
   btn.parentElement.querySelectorAll('.btn').forEach(b => b.classList.remove('active'));
   btn.classList.add('active');
@@ -808,9 +820,32 @@ function applyTimelineFilter() {{
   document.querySelectorAll('#kdx-timeline-body tr').forEach(r => {{
     const kindOk = activeKind === 'all' || r.dataset.kind === activeKind;
     const originOk = activeOrigin === 'all' || r.dataset.origin === activeOrigin;
+    const procOk = !activeProc || r.dataset.guid === activeProc;
     const textOk = !q || (r.textContent || '').toLowerCase().includes(q);
-    r.style.display = (kindOk && originOk && textOk) ? '' : 'none';
+    r.style.display = (kindOk && originOk && procOk && textOk) ? '' : 'none';
   }});
+}}
+function filterProc(guid) {{
+  activeProc = guid || '';
+  const badge = document.getElementById('kdx-proc-badge');
+  if (badge) {{
+    badge.innerHTML = '';
+    if (activeProc) {{
+      const span = document.createElement('span');
+      span.className = 'tag';
+      span.textContent = 'Süreç: ' + activeProc.slice(0, 8) + ' ';
+      const clearBtn = document.createElement('button');
+      clearBtn.className = 'btn';
+      clearBtn.style.padding = '1px 6px';
+      clearBtn.textContent = 'Temizle';
+      clearBtn.onclick = () => filterProc('');
+      badge.appendChild(span);
+      badge.appendChild(clearBtn);
+      const tl = document.getElementById('kdx-timeline-body');
+      if (tl) tl.scrollIntoView({{ behavior: 'smooth', block: 'start' }});
+    }}
+  }}
+  applyTimelineFilter();
 }}
 function filterKind(kind, btn) {{
   activeKind = kind;
@@ -1034,5 +1069,7 @@ mod tests {
             .and_then(|s| s.split("<h2>IOC Özeti</h2>").next())
             .unwrap();
         assert!(!proc_section.contains("image-load:"));
+        assert!(html_tree.contains("filterProc("));
+        assert!(html_tree.contains("data-guid='proc-1'"));
     }
 }

@@ -196,9 +196,14 @@ pub fn render_markdown_summary(report: &AnalysisReport) -> String {
     }
     if let Some(bin) = &report.non_pe_binary {
         let ep = bin.entry_point.as_deref().unwrap_or("-");
+        let notes_str = if bin.notes.is_empty() {
+            String::new()
+        } else {
+            format!(", notes=`{}`", bin.notes.join(", "))
+        };
         let _ = writeln!(
             out,
-            "- **Statik İkili Başlık ({}):** arch=`{}` ({}-bit {}), entry=`{}`, sections/cmds=`{}`",
+            "- **Statik İkili Başlık ({}):** arch=`{}` ({}-bit {}), entry=`{}`, sections/cmds=`{}`{notes_str}",
             bin.format, bin.arch, bin.bits, bin.kind, ep, bin.section_count
         );
     }

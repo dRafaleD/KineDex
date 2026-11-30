@@ -1880,8 +1880,9 @@ mod tests {
             dynamic_profile: None,
         };
         let written = export_all_soc_artifacts(&rep, &dir).expect("export all");
-        assert_eq!(written.len(), 9);
+        assert_eq!(written.len(), 10);
         assert!(written.iter().all(|p| p.is_file()));
+        assert!(dir.join("iocs.jsonl").is_file());
         assert!(dir.join("sarif-report.json").is_file());
         let _ = std::fs::remove_dir_all(&dir);
     }

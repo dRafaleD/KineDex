@@ -688,6 +688,62 @@ pub(crate) fn detect_network_correlations(
         });
     }
 
+    let mut staging_hits = Vec::new();
+    let mut outbound_hits = Vec::new();
+    for ev in events {
+        let lower = ev.detail.to_ascii_lowercase();
+        let is_staging = matches!(ev.kind, EventKind::ProcessStart | EventKind::FileWrite)
+            && ([
+                "compress-archive",
+                "7z.exe",
+                "7za.exe",
+                "rar.exe",
+                "makecab",
+                "tar.exe",
+                "clipboard-capture",
+                "get-clipboard",
+                "clip.exe",
+            ]
+            .iter()
+            .any(|p| lower.contains(p))
+                || ([".zip", ".7z", ".rar", ".tar.gz", ".cab"]
+                    .iter()
+                    .any(|ext| lower.contains(ext))
+                    && (lower.contains("\\temp\\")
+                        || lower.contains("\\appdata\\")
+                        || lower.contains("\\public\\")
+                        || lower.contains("stage")
+                        || lower.contains("exfil"))));
+        if is_staging && !staging_hits.contains(&ev.detail) {
+            staging_hits.push(ev.detail.clone());
+        } else if ev.kind == EventKind::NetworkConnection && !outbound_hits.contains(&ev.detail) {
+            outbound_hits.push(ev.detail.clone());
+        }
+    }
+    if !staging_hits.is_empty() && !outbound_hits.is_empty() {
+        let mut evidence = Vec::new();
+        evidence.extend(
+            staging_hits
+                .into_iter()
+                .take(4)
+                .map(|s| format!("Stage/Collection: {s}")),
+        );
+        evidence.extend(
+            outbound_hits
+                .into_iter()
+                .take(4)
+                .map(|n| format!("Outbound channel: {n}")),
+        );
+        findings.push(BehavioralFinding {
+            rule_id: "KDX-NET-013".to_string(),
+            title: "Veri Arşivleme / Pano Toplama + Ağ Dışa Aktarım Korelasyonu".to_string(),
+            mitre_technique:
+                "T1560 (Archive Collected Data) / T1041 (Exfiltration Over C2 Channel)".to_string(),
+            severity: Severity::High,
+            evidence,
+        });
+    }
+
     findings
 }
 
@@ -830,5 +886,34 @@ mod tests {
                 .iter()
                 .any(|f| f.rule_id == "KDX-DYN-076")
         );
+    }
+
+    #[test]
+    fn data_staging_and_exfil_correlation_requires_staging_plus_network() {
+        let staged_only = vec![TelemetryEvent::new_now(
+            EventKind::FileWrite,
+            "C:\\Temp\\stage_dump.zip",
+            TelemetrySource::GuestAgent,
+        )];
+        assert!(
+            !detect_network_correlations(&ExtractedIocs::default(), &staged_only)
+                .iter()
+                .any(|f| f.rule_id == "KDX-NET-013")
+        );
+
+        let exfil = vec![
+            staged_only[0].clone(),
+            net_event(
+                "2026-11-30T10:00:05Z",
+                "http POST http://drop.invalid/upload",
+            ),
+        ];
+        let findings = detect_network_correlations(&ExtractedIocs::default(), &exfil);
+        let hit = findings
+            .iter()
+            .find(|f| f.rule_id == "KDX-NET-013")
+            .expect("expected KDX-NET-013");
+        assert!(hit.evidence.iter().any(|e| e.contains("stage_dump.zip")));
+        assert!(hit.evidence.iter().any(|e| e.contains("drop.invalid")));
     }
 }

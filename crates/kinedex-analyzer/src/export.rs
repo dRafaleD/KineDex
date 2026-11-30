@@ -1361,8 +1361,8 @@ pub fn merge_sarif_reports(reports: &[&AnalysisReport], mode: &str) -> String {
     serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string()) + "\n"
 }
 
-/// Render all 9 SOC/Threat-Intel & DevSecOps export formats together for one-click CLI `--format all` and GUI export.
-pub fn render_all_soc_artifacts(report: &AnalysisReport) -> [(&'static str, String); 9] {
+/// Render all 10 SOC/Threat-Intel & DevSecOps export formats together for one-click CLI `--format all` and GUI export.
+pub fn render_all_soc_artifacts(report: &AnalysisReport) -> [(&'static str, String); 10] {
     [
         ("stix-bundle.json", render_stix_bundle(report)),
         ("iocs-defanged.txt", render_defanged_iocs(report)),
@@ -1372,6 +1372,7 @@ pub fn render_all_soc_artifacts(report: &AnalysisReport) -> [(&'static str, Stri
         ("attack-layer.json", render_attack_navigator_layer(report)),
         ("misp-event.json", render_misp_event(report)),
         ("iocs.json", render_iocs_json(report)),
+        ("iocs.jsonl", render_iocs_jsonl(report)),
         ("sarif-report.json", render_sarif_report(report)),
     ]
 }
@@ -1649,7 +1650,9 @@ mod tests {
         assert_eq!(runs[0]["tool"]["driver"]["name"], "KineDex");
         assert_eq!(runs[0]["results"][0]["ruleId"], "KDX-DYN-001");
         assert_eq!(runs[0]["results"][0]["level"], "error");
-        assert_eq!(render_all_soc_artifacts(&rep).len(), 9);
+        let all = render_all_soc_artifacts(&rep);
+        assert_eq!(all.len(), 10);
+        assert!(all.iter().any(|(name, _)| *name == "iocs.jsonl"));
     }
 
     #[test]

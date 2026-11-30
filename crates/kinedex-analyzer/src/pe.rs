@@ -80,6 +80,133 @@ pub struct NonPeBinaryMetadata {
     pub notes: Vec<String>,
 }
 
+fn read_u16_endian(bytes: &[u8], offset: usize, le: bool) -> Option<u16> {
+    let slice: [u8; 2] = bytes.get(offset..offset + 2)?.try_into().ok()?;
+    Some(if le {
+        u16::from_le_bytes(slice)
+    } else {
+        u16::from_be_bytes(slice)
+    })
+}
+
+fn read_u32_endian(bytes: &[u8], offset: usize, le: bool) -> Option<u32> {
+    let slice: [u8; 4] = bytes.get(offset..offset + 4)?.try_into().ok()?;
+    Some(if le {
+        u32::from_le_bytes(slice)
+    } else {
+        u32::from_be_bytes(slice)
+    })
+}
+
+fn read_u64_endian(bytes: &[u8], offset: usize, le: bool) -> Option<u64> {
+    let slice: [u8; 8] = bytes.get(offset..offset + 8)?.try_into().ok()?;
+    Some(if le {
+        u64::from_le_bytes(slice)
+    } else {
+        u64::from_be_bytes(slice)
+    })
+}
+
+fn collect_elf_notes(bytes: &[u8], bits: u8, le: bool, shnum: usize) -> Vec<String> {
+    let mut notes = Vec::new();
+    if shnum == 0 {
+        notes.push("No section headers (stripped/packed hint)".to_string());
+    }
+    let upx_window = &bytes[..bytes.len().min(8192)];
+    if upx_window.windows(4).any(|w| w == b"UPX!") {
+        notes.push("UPX packed marker".to_string());
+    }
+
+    let (phoff, phentsize, phnum) = if bits == 64 {
+        (
+            read_u64_endian(bytes, 32, le).unwrap_or(0) as usize,
+            usize::from(read_u16_endian(bytes, 54, le).unwrap_or(0)),
+            usize::from(read_u16_endian(bytes, 56, le).unwrap_or(0)),
+        )
+    } else {
+        (
+            read_u32_endian(bytes, 28, le).unwrap_or(0) as usize,
+            usize::from(read_u16_endian(bytes, 42, le).unwrap_or(0)),
+            usize::from(read_u16_endian(bytes, 44, le).unwrap_or(0)),
+        )
+    };
+    let min_phent = if bits == 64 { 56 } else { 32 };
+    if phoff > 0 && phentsize >= min_phent && phnum > 0 {
+        let mut saw_relro = false;
+        for idx in 0..phnum.min(64) {
+            let Some(off) = phoff.checked_add(idx * phentsize) else {
+                break;
+            };
+            if off + phentsize > bytes.len() {
+                break;
+            }
+            let Some(p_type) = read_u32_endian(bytes, off, le) else {
+                break;
+            };
+            if p_type == 0x6474_e551 {
+                // PT_GNU_STACK
+                let flags_off = if bits == 64 { off + 4 } else { off + 24 };
+                if let Some(p_flags) = read_u32_endian(bytes, flags_off, le) {
+                    if (p_flags & 1) != 0 {
+                        notes.push("NX disabled (executable stack)".to_string());
+                    } else {
+                        notes.push("NX enabled".to_string());
+                    }
+                }
+            } else if p_type == 0x6474_e552 {
+                saw_relro = true;
+            }
+        }
+        if saw_relro {
+            notes.push("RELRO".to_string());
+        }
+    }
+    notes
+}
+
+fn collect_macho_notes(bytes: &[u8], bits: u8, le: bool, ncmds: usize, flags: u32) -> Vec<String> {
+    let mut notes = Vec::new();
+    if (flags & 0x0020_0000) != 0 {
+        notes.push("PIE".to_string());
+    }
+    if (flags & 0x0002_0000) != 0 {
+        notes.push("ALLOW_STACK_EXECUTION".to_string());
+    }
+    let hdr_size = if bits == 64 { 32 } else { 28 };
+    let mut cursor = hdr_size;
+    let mut parsed_cmds = 0usize;
+    let mut has_code_sig = false;
+    while parsed_cmds < ncmds.min(64) && cursor + 8 <= bytes.len() {
+        let Some(cmd) = read_u32_endian(bytes, cursor, le) else {
+            break;
+        };
+        let Some(cmdsize) = read_u32_endian(bytes, cursor + 4, le).map(|v| v as usize) else {
+            break;
+        };
+        if cmdsize < 8 || cursor + cmdsize > bytes.len() {
+            break;
+        }
+        if cmd == 0x1d {
+            // LC_CODE_SIGNATURE
+            has_code_sig = true;
+        } else if (cmd == 0x21 || cmd == 0x2c)
+            && cmdsize >= 20
+            && read_u32_endian(bytes, cursor + 16, le).unwrap_or(0) != 0
+        {
+            // LC_ENCRYPTION_INFO / LC_ENCRYPTION_INFO_64 with non-zero cryptid
+            notes.push("Encrypted FairPlay segment".to_string());
+        }
+        cursor += cmdsize;
+        parsed_cmds += 1;
+    }
+    if has_code_sig {
+        notes.push("LC_CODE_SIGNATURE".to_string());
+    } else if parsed_cmds > 0 && parsed_cmds == ncmds {
+        notes.push("Unsigned (no LC_CODE_SIGNATURE)".to_string());
+    }
+    notes
+}
+
 /// Safe `#![forbid(unsafe_code)]` header inspection for ELF and Thin/Fat Mach-O samples.
 pub fn inspect_non_pe_binary_header(bytes: &[u8]) -> Option<NonPeBinaryMetadata> {
     if bytes.starts_with(b"\x7fELF") && bytes.len() >= 52 {
@@ -93,38 +220,18 @@ pub fn inspect_non_pe_binary_header(bytes: &[u8]) -> Option<NonPeBinaryMetadata>
             2 => false,
             _ => return None,
         };
-        let r16 = |o: usize| -> u16 {
-            let b: [u8; 2] = bytes[o..o + 2].try_into().unwrap_or([0, 0]);
-            if le {
-                u16::from_le_bytes(b)
-            } else {
-                u16::from_be_bytes(b)
-            }
-        };
-        let r32 = |o: usize| -> u32 {
-            let b: [u8; 4] = bytes[o..o + 4].try_into().unwrap_or([0; 4]);
-            if le {
-                u32::from_le_bytes(b)
-            } else {
-                u32::from_be_bytes(b)
-            }
-        };
-        let r64 = |o: usize| -> u64 {
-            let b: [u8; 8] = bytes[o..o + 8].try_into().unwrap_or([0; 8]);
-            if le {
-                u64::from_le_bytes(b)
-            } else {
-                u64::from_be_bytes(b)
-            }
-        };
-        let e_type = r16(16);
-        let e_machine = r16(18);
+        let e_type = read_u16_endian(bytes, 16, le)?;
+        let e_machine = read_u16_endian(bytes, 18, le)?;
         let entry = if bits == 64 {
-            r64(24)
+            read_u64_endian(bytes, 24, le)?
         } else {
-            u64::from(r32(24))
+            u64::from(read_u32_endian(bytes, 24, le)?)
         };
-        let shnum = usize::from(if bits == 64 { r16(60) } else { r16(48) });
+        let shnum = usize::from(if bits == 64 {
+            read_u16_endian(bytes, 60, le)?
+        } else {
+            read_u16_endian(bytes, 48, le)?
+        });
         let kind = match e_type {
             1 => "Relocatable",
             2 => "Executable",
@@ -134,31 +241,16 @@ pub fn inspect_non_pe_binary_header(bytes: &[u8]) -> Option<NonPeBinaryMetadata>
         }
         .to_string();
         let arch = match e_machine {
-            0x03 => "x86",
-            0x08 => "MIPS",
-            0x14 => "PowerPC",
-            0x28 => "ARM",
-            0x3E => "x86-64",
-            0xB7 => "AArch64",
-            0xF3 => "RISC-V",
-            other => {
-                return Some(NonPeBinaryMetadata {
-                    format: "ELF".to_string(),
-                    arch: format!("0x{other:04x}"),
-                    bits,
-                    kind,
-                    entry_point: Some(format!("0x{entry:x}")),
-                    section_count: shnum,
-                    notes: Vec::new(),
-                });
-            }
-        }
-        .to_string();
-        let notes = if shnum == 0 {
-            vec!["No section headers (stripped/packed hint)".to_string()]
-        } else {
-            Vec::new()
+            0x03 => "x86".to_string(),
+            0x08 => "MIPS".to_string(),
+            0x14 => "PowerPC".to_string(),
+            0x28 => "ARM".to_string(),
+            0x3E => "x86-64".to_string(),
+            0xB7 => "AArch64".to_string(),
+            0xF3 => "RISC-V".to_string(),
+            other => format!("0x{other:04x}"),
         };
+        let notes = collect_elf_notes(bytes, bits, le, shnum);
         return Some(NonPeBinaryMetadata {
             format: "ELF".to_string(),
             arch,
@@ -201,51 +293,25 @@ pub fn inspect_non_pe_binary_header(bytes: &[u8]) -> Option<NonPeBinaryMetadata>
             0xcffa_edfe if bytes.len() >= 32 => (64u8, false),
             _ => return None,
         };
-        let r32 = |o: usize| -> u32 {
-            let b: [u8; 4] = bytes[o..o + 4].try_into().unwrap_or([0; 4]);
-            if le {
-                u32::from_le_bytes(b)
-            } else {
-                u32::from_be_bytes(b)
-            }
-        };
-        let cputype = r32(4);
-        let filetype = r32(12);
-        let ncmds = r32(16) as usize;
-        let flags = r32(24);
+        let cputype = read_u32_endian(bytes, 4, le)?;
+        let filetype = read_u32_endian(bytes, 12, le)?;
+        let ncmds = read_u32_endian(bytes, 16, le)? as usize;
+        let flags = read_u32_endian(bytes, 24, le)?;
         let arch = match cputype {
-            0x0000_0007 => "x86",
-            0x0100_0007 => "x86_64",
-            0x0000_000c => "arm",
-            0x0100_000c => "arm64",
-            other => {
-                return Some(NonPeBinaryMetadata {
-                    format: "Mach-O".to_string(),
-                    arch: format!("0x{other:x}"),
-                    bits,
-                    kind: format!("TYPE_{filetype}"),
-                    entry_point: None,
-                    section_count: ncmds,
-                    notes: Vec::new(),
-                });
-            }
-        }
-        .to_string();
+            0x0000_0007 => "x86".to_string(),
+            0x0100_0007 => "x86_64".to_string(),
+            0x0000_000c => "arm".to_string(),
+            0x0100_000c => "arm64".to_string(),
+            other => format!("0x{other:x}"),
+        };
         let kind = match filetype {
-            1 => "OBJECT",
-            2 => "EXECUTE",
-            6 => "DYLIB",
-            8 => "BUNDLE",
-            _ => "OTHER",
-        }
-        .to_string();
-        let mut notes = Vec::new();
-        if (flags & 0x0020_0000) != 0 {
-            notes.push("PIE".to_string());
-        }
-        if (flags & 0x0002_0000) != 0 {
-            notes.push("ALLOW_STACK_EXECUTION".to_string());
-        }
+            1 => "OBJECT".to_string(),
+            2 => "EXECUTE".to_string(),
+            6 => "DYLIB".to_string(),
+            8 => "BUNDLE".to_string(),
+            other => format!("TYPE_{other}"),
+        };
+        let notes = collect_macho_notes(bytes, bits, le, ncmds, flags);
         return Some(NonPeBinaryMetadata {
             format: "Mach-O".to_string(),
             arch,
@@ -2010,5 +2076,52 @@ mod tests {
         java[..4].copy_from_slice(&0xcafe_babeu32.to_be_bytes());
         java[6..8].copy_from_slice(&55u16.to_be_bytes());
         assert!(inspect_non_pe_binary_header(&java).is_none());
+    }
+
+    #[test]
+    fn extracts_elf_security_mitigations_and_macho_load_commands() {
+        let mut elf = vec![0u8; 256];
+        elf[..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 2; // 64-bit
+        elf[5] = 1; // LE
+        elf[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+        elf[18..20].copy_from_slice(&0x3Eu16.to_le_bytes()); // x86-64
+        elf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff = 64
+        elf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize = 56
+        elf[56..58].copy_from_slice(&2u16.to_le_bytes()); // e_phnum = 2
+        elf[60..62].copy_from_slice(&0u16.to_le_bytes()); // stripped shnum=0
+        // Phdr[0]: PT_GNU_STACK (RW, NX enabled)
+        elf[64..68].copy_from_slice(&0x6474_e551u32.to_le_bytes());
+        elf[68..72].copy_from_slice(&6u32.to_le_bytes());
+        // Phdr[1]: PT_GNU_RELRO
+        elf[120..124].copy_from_slice(&0x6474_e552u32.to_le_bytes());
+        elf[200..204].copy_from_slice(b"UPX!");
+
+        let elf_meta = inspect_non_pe_binary_header(&elf).expect("elf mitigations");
+        assert!(elf_meta.notes.iter().any(|n| n == "NX enabled"));
+        assert!(elf_meta.notes.iter().any(|n| n == "RELRO"));
+        assert!(elf_meta.notes.iter().any(|n| n == "UPX packed marker"));
+
+        let mut macho = vec![0u8; 72];
+        macho[..4].copy_from_slice(&0xfeed_facfu32.to_le_bytes());
+        macho[4..8].copy_from_slice(&0x0100_000cu32.to_le_bytes()); // arm64
+        macho[12..16].copy_from_slice(&2u32.to_le_bytes()); // EXECUTE
+        macho[16..20].copy_from_slice(&2u32.to_le_bytes()); // ncmds = 2
+        // LC_ENCRYPTION_INFO_64 (cmd=0x2c, cmdsize=24, cryptid=1 at +16)
+        macho[32..36].copy_from_slice(&0x2cu32.to_le_bytes());
+        macho[36..40].copy_from_slice(&24u32.to_le_bytes());
+        macho[48..52].copy_from_slice(&1u32.to_le_bytes());
+        // LC_CODE_SIGNATURE (cmd=0x1d, cmdsize=16)
+        macho[56..60].copy_from_slice(&0x1du32.to_le_bytes());
+        macho[60..64].copy_from_slice(&16u32.to_le_bytes());
+
+        let macho_meta = inspect_non_pe_binary_header(&macho).expect("macho load cmds");
+        assert!(
+            macho_meta
+                .notes
+                .iter()
+                .any(|n| n == "Encrypted FairPlay segment")
+        );
+        assert!(macho_meta.notes.iter().any(|n| n == "LC_CODE_SIGNATURE"));
     }
 }

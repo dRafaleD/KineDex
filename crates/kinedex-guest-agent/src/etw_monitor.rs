@@ -9,6 +9,7 @@ pub const GUID_AMSI: &str = "2a576b87-09a7-520e-c21a-4942f0271d67";
 pub const GUID_POWERSHELL: &str = "a0c1853b-5c40-4b15-8766-3cf1c58f985a";
 pub const GUID_TASK_SCHEDULER: &str = "de7b24ea-73c8-4a09-985d-5bdadcfa9017";
 pub const GUID_WMI_ACTIVITY: &str = "1418ef04-b0b4-4623-bf7e-d74ab47bbdaa";
+pub const GUID_DOTNET_RUNTIME: &str = "e13c0d23-ccbc-4e12-931b-d9cc2eee27e4";
 
 fn is_baseline_system_dll(summary: &str) -> bool {
     const BASELINE_DLLS: &[&str] = &[
@@ -159,6 +160,14 @@ pub fn classify_etw_event(
             ),
             _ => return None,
         },
+        GUID_DOTNET_RUNTIME => match event_id {
+            // MethodLoad (143), LoaderModuleLoad (152), LoaderAssemblyLoad (154)
+            143 | 152 | 154 if !strings.is_empty() => (
+                EventKind::ProcessStart,
+                format!("dotnet-etw: id={event_id} {summary}"),
+            ),
+            _ => return None,
+        },
         _ => return None,
     };
 
@@ -171,9 +180,9 @@ pub fn classify_etw_event(
 #[allow(unsafe_code)]
 mod win_etw {
     use super::{
-        GUID_AMSI, GUID_DNS_CLIENT, GUID_KERNEL_FILE, GUID_KERNEL_NETWORK, GUID_KERNEL_PROCESS,
-        GUID_KERNEL_REGISTRY, GUID_POWERSHELL, GUID_TASK_SCHEDULER, GUID_WMI_ACTIVITY,
-        classify_etw_event,
+        GUID_AMSI, GUID_DNS_CLIENT, GUID_DOTNET_RUNTIME, GUID_KERNEL_FILE, GUID_KERNEL_NETWORK,
+        GUID_KERNEL_PROCESS, GUID_KERNEL_REGISTRY, GUID_POWERSHELL, GUID_TASK_SCHEDULER,
+        GUID_WMI_ACTIVITY, classify_etw_event,
     };
     use kinedex_protocol::TelemetryEvent;
     use std::collections::HashSet;
@@ -376,6 +385,7 @@ mod win_etw {
                 GUID_POWERSHELL,
                 GUID_TASK_SCHEDULER,
                 GUID_WMI_ACTIVITY,
+                GUID_DOTNET_RUNTIME,
             ] {
                 let guid = guid_from_str(guid_str);
                 let _ = EnableTraceEx2(
@@ -598,6 +608,17 @@ mod tests {
         assert_eq!(wmi_ev.kind, EventKind::ProcessStart);
         assert!(wmi_ev.detail.starts_with("wmi-activity: id=5861"));
         assert!(!wmi_ev.is_plain_process_start());
+
+        let clr_ev = classify_etw_event(
+            GUID_DOTNET_RUNTIME,
+            154,
+            1234,
+            &utf16_bytes("InMemoryPayload, Version=1.0.0.0"),
+        )
+        .unwrap();
+        assert_eq!(clr_ev.kind, EventKind::ProcessStart);
+        assert!(clr_ev.detail.starts_with("dotnet-etw: id=154"));
+        assert!(!clr_ev.is_plain_process_start());
     }
 
     #[test]

@@ -473,6 +473,11 @@ mod tests {
                 "quic-initial:QUICv1 dcid=deadbeef (1200B) (127.0.0.1:443)",
                 TelemetrySource::HostNetworkSink,
             ),
+            TelemetryEvent::new_now(
+                EventKind::ProcessStart,
+                "dotnet-etw: id=154 InMemoryStage, Version=1.0.0.0",
+                TelemetrySource::GuestEtw,
+            ),
         ];
 
         let findings = evaluate_dynamic_rules(&rules, &events);
@@ -527,6 +532,7 @@ mod tests {
         assert!(ids.contains(&"KDX-DYN-073"));
         assert!(ids.contains(&"KDX-DYN-074"));
         assert!(ids.contains(&"KDX-NET-012"));
+        assert!(ids.contains(&"KDX-DYN-078"));
         let vss = findings
             .iter()
             .find(|f| f.rule_id == "KDX-DYN-004")

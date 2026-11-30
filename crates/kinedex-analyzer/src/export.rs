@@ -1376,6 +1376,59 @@ pub fn render_all_soc_artifacts(report: &AnalysisReport) -> [(&'static str, Stri
     ]
 }
 
+/// Export flat NDJSON/JSONL records for all IOCs and findings suitable for SIEM ingestion (`--format iocs-jsonl`).
+pub fn render_iocs_jsonl(report: &AnalysisReport) -> String {
+    let mut lines = Vec::new();
+    let push_row = |lines: &mut Vec<String>, kind: &str, value: &str, mitre: Option<&str>| {
+        if let Ok(line) = serde_json::to_string(&serde_json::json!({
+            "caseId": report.case_id,
+            "sha256": report.sample_sha256,
+            "kind": kind,
+            "value": value,
+            "mitre": mitre,
+        })) {
+            lines.push(line);
+        }
+    };
+    for v in &report.iocs.domains {
+        push_row(&mut lines, "domain", v, None);
+    }
+    for v in &report.iocs.network_endpoints {
+        push_row(&mut lines, "network-endpoint", v, None);
+    }
+    for v in &report.iocs.http_requests {
+        push_row(&mut lines, "http-request", v, None);
+    }
+    for v in &report.iocs.ja3_hashes {
+        push_row(&mut lines, "ja3", v, None);
+    }
+    for v in &report.iocs.ja4_hashes {
+        push_row(&mut lines, "ja4", v, None);
+    }
+    for v in &report.iocs.mutexes_and_pipes {
+        push_row(&mut lines, "mutex-or-pipe", v, None);
+    }
+    for v in &report.iocs.dropped_files {
+        push_row(&mut lines, "dropped-file", v, None);
+    }
+    for v in &report.iocs.registry_keys {
+        push_row(&mut lines, "registry-key", v, None);
+    }
+    for f in &report.findings {
+        push_row(
+            &mut lines,
+            "finding",
+            &format!("{}: {}", f.rule_id, f.title),
+            Some(&f.mitre_technique),
+        );
+    }
+    if lines.is_empty() {
+        String::new()
+    } else {
+        lines.join("\n") + "\n"
+    }
+}
+
 fn sanitize_yara_ident(raw: &str) -> String {
     let cleaned: String = raw
         .chars()
@@ -1677,5 +1730,13 @@ mod tests {
             ioc_ja4["iocs"]["ja4Hashes"][0],
             "t13d1516h2_8daaf6152771_e5627efa2ab1"
         );
+
+        let jsonl = render_iocs_jsonl(&iocs_ja4);
+        let rows: Vec<Value> = jsonl
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("valid jsonl row"))
+            .collect();
+        assert!(rows.iter().any(|r| r["kind"] == "ja4"));
+        assert!(rows.iter().any(|r| r["kind"] == "finding"));
     }
 }

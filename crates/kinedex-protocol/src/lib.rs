@@ -124,6 +124,7 @@ impl TelemetryEvent {
             && !self.detail.starts_with("process-stop: ")
             && !self.detail.starts_with("task-scheduler: ")
             && !self.detail.starts_with("wmi-activity: ")
+            && !self.detail.starts_with("dotnet-etw: ")
     }
 }
 

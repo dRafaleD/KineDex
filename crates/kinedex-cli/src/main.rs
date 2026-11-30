@@ -3,8 +3,9 @@ use clap::{Parser, Subcommand, ValueEnum};
 use kinedex_analyzer::{
     AnalysisReport, ExtractedIocs, Severity, StaticTriageSummary, classify_mitre_tactic,
     merge_sarif_reports, render_all_soc_artifacts, render_attack_navigator_layer,
-    render_defanged_iocs, render_iocs_json, render_markdown_summary, render_misp_event,
-    render_sarif_report, render_sigma_rule, render_stix_bundle, render_yara_rule,
+    render_defanged_iocs, render_iocs_json, render_iocs_jsonl, render_markdown_summary,
+    render_misp_event, render_sarif_report, render_sigma_rule, render_stix_bundle,
+    render_yara_rule,
     rules::{RuleDefinition, load_rules},
     triage_sample,
 };
@@ -287,6 +288,7 @@ enum ExportFormat {
     Navigator,
     Misp,
     Iocs,
+    IocsJsonl,
     Sarif,
     All,
 }
@@ -639,6 +641,7 @@ async fn main() -> Result<()> {
                     }
                     ExportFormat::Misp => ("misp-event.json", render_misp_event(&report)),
                     ExportFormat::Iocs => ("iocs.json", render_iocs_json(&report)),
+                    ExportFormat::IocsJsonl => ("iocs.jsonl", render_iocs_jsonl(&report)),
                     ExportFormat::Sarif => ("sarif-report.json", render_sarif_report(&report)),
                     ExportFormat::All => unreachable!(),
                 };
@@ -1386,6 +1389,20 @@ fn format_run_diff(rep_a: &AnalysisReport, rep_b: &AnalysisReport) -> String {
     ) {
         let state = if ha == hb { "MATCH" } else { "MISMATCH" };
         let _ = writeln!(out, "Import Hash: [{state}] A={ha} | B={hb}");
+    }
+    if rep_a.non_pe_binary.is_some() || rep_b.non_pe_binary.is_some() {
+        let fmt_bin = |b: Option<&kinedex_analyzer::NonPeBinaryMetadata>| {
+            b.map_or_else(
+                || "none".to_string(),
+                |m| format!("{} {} ({}-bit {})", m.format, m.arch, m.bits, m.kind),
+            )
+        };
+        let _ = writeln!(
+            out,
+            "Non-PE Binary: A={} | B={}",
+            fmt_bin(rep_a.non_pe_binary.as_ref()),
+            fmt_bin(rep_b.non_pe_binary.as_ref())
+        );
     }
 
     let rules_a: BTreeSet<String> = rep_a

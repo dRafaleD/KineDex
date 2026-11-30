@@ -156,8 +156,9 @@ pub fn render_html_report(report: &AnalysisReport, events: &[TelemetryEvent]) ->
         let guid = ev.process_guid.as_deref().unwrap_or("-");
         let filter_btn = if let Some(g) = ev.process_guid.as_deref() {
             format!(
-                " <button class='btn' style='margin-left:6px;padding:1px 6px;font-size:11px' data-guid='{}' onclick='filterProc(this.dataset.guid)'>Filtrele</button>",
-                escape_html(g)
+                " <button class='btn' style='margin-left:6px;padding:1px 6px;font-size:11px' data-guid='{}' data-pguid='{}' onclick='filterProc(this.dataset.guid)'>Filtrele</button>",
+                escape_html(g),
+                escape_html(ev.parent_process_guid.as_deref().unwrap_or(""))
             )
         } else {
             String::new()
@@ -401,6 +402,17 @@ pub fn render_html_report(report: &AnalysisReport, events: &[TelemetryEvent]) ->
                     ),
                     escape_html(lnk.arguments.as_deref().unwrap_or("-")),
                     escape_html(lnk.show_command.as_deref().unwrap_or("-"))
+                )
+            } else if let Some(bin) = &report.non_pe_binary {
+                format!(
+                    "{} {} ({}-bit {}) | Entry: <code>{}</code> | Sections/Cmds: {} | Entropy: {:.2}",
+                    escape_html(&bin.format),
+                    escape_html(&bin.arch),
+                    bin.bits,
+                    escape_html(&bin.kind),
+                    escape_html(bin.entry_point.as_deref().unwrap_or("-")),
+                    bin.section_count,
+                    pe.file_entropy
                 )
             } else {
                 format!("Non-PE | Entropy: {:.2}", pe.file_entropy)
@@ -807,6 +819,24 @@ pub fn render_html_report(report: &AnalysisReport, events: &[TelemetryEvent]) ->
 let activeKind = 'all';
 let activeOrigin = 'all';
 let activeProc = '';
+let activeSubtree = false;
+function collectProcSubtree(root) {{
+  const children = {{}};
+  document.querySelectorAll('button[data-guid][data-pguid]').forEach(btn => {{
+    const g = btn.dataset.guid || '';
+    const pg = btn.dataset.pguid || '';
+    if (g && pg) (children[pg] = children[pg] || []).push(g);
+  }});
+  const set = new Set();
+  const stack = [root];
+  while (stack.length) {{
+    const cur = stack.pop();
+    if (!cur || set.has(cur)) continue;
+    set.add(cur);
+    for (const kid of (children[cur] || [])) stack.push(kid);
+  }}
+  return set;
+}}
 function filterSev(sev, btn) {{
   btn.parentElement.querySelectorAll('.btn').forEach(b => b.classList.remove('active'));
   btn.classList.add('active');
@@ -817,16 +847,18 @@ function filterSev(sev, btn) {{
 function applyTimelineFilter() {{
   const input = document.getElementById('kdx-search');
   const q = input ? input.value.trim().toLowerCase() : '';
+  const procSet = activeProc ? (activeSubtree ? collectProcSubtree(activeProc) : new Set([activeProc])) : null;
   document.querySelectorAll('#kdx-timeline-body tr').forEach(r => {{
     const kindOk = activeKind === 'all' || r.dataset.kind === activeKind;
     const originOk = activeOrigin === 'all' || r.dataset.origin === activeOrigin;
-    const procOk = !activeProc || r.dataset.guid === activeProc;
+    const procOk = !procSet || procSet.has(r.dataset.guid || '');
     const textOk = !q || (r.textContent || '').toLowerCase().includes(q);
     r.style.display = (kindOk && originOk && procOk && textOk) ? '' : 'none';
   }});
 }}
 function filterProc(guid) {{
   activeProc = guid || '';
+  if (!activeProc) activeSubtree = false;
   const badge = document.getElementById('kdx-proc-badge');
   if (badge) {{
     badge.innerHTML = '';
@@ -834,12 +866,22 @@ function filterProc(guid) {{
       const span = document.createElement('span');
       span.className = 'tag';
       span.textContent = 'Süreç: ' + activeProc.slice(0, 8) + ' ';
+      const lbl = document.createElement('label');
+      lbl.style.margin = '0 6px';
+      lbl.style.fontSize = '12px';
+      const cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.checked = activeSubtree;
+      cb.onchange = () => {{ activeSubtree = cb.checked; applyTimelineFilter(); }};
+      lbl.appendChild(cb);
+      lbl.appendChild(document.createTextNode(' Alt ağaç'));
       const clearBtn = document.createElement('button');
       clearBtn.className = 'btn';
       clearBtn.style.padding = '1px 6px';
       clearBtn.textContent = 'Temizle';
       clearBtn.onclick = () => filterProc('');
       badge.appendChild(span);
+      badge.appendChild(lbl);
       badge.appendChild(clearBtn);
       const tl = document.getElementById('kdx-timeline-body');
       if (tl) tl.scrollIntoView({{ behavior: 'smooth', block: 'start' }});
@@ -969,6 +1011,7 @@ mod tests {
             console_preview: vec!["[stdout] beacon ok".to_string()],
             capabilities: vec!["Process Injection & Native API".to_string()],
             static_lnk: None,
+            non_pe_binary: None,
             dynamic_profile: None,
         };
         let events = vec![TelemetryEvent::new_now(

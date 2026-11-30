@@ -981,6 +981,7 @@ fn triage_summary_to_report(summary: &StaticTriageSummary) -> AnalysisReport {
         console_preview: Vec::new(),
         capabilities: summary.capabilities.clone(),
         static_lnk: summary.lnk.clone(),
+        non_pe_binary: summary.non_pe_binary.clone(),
         dynamic_profile: None,
     }
 }
@@ -1771,6 +1772,7 @@ mod tests {
             console_preview: Vec::new(),
             capabilities: Vec::new(),
             static_lnk: None,
+            non_pe_binary: None,
             dynamic_profile: None,
         };
         let dropper = AnalysisReport {
@@ -1799,6 +1801,7 @@ mod tests {
             console_preview: Vec::new(),
             capabilities: Vec::new(),
             static_lnk: None,
+            non_pe_binary: None,
             dynamic_profile: None,
         };
         std::fs::write(
@@ -1856,6 +1859,7 @@ mod tests {
             console_preview: Vec::new(),
             capabilities: Vec::new(),
             static_lnk: None,
+            non_pe_binary: None,
             dynamic_profile: None,
         };
         let written = export_all_soc_artifacts(&rep, &dir).expect("export all");
@@ -1963,6 +1967,7 @@ mod tests {
             console_preview: Vec::new(),
             capabilities: Vec::new(),
             static_lnk: None,
+            non_pe_binary: None,
             dynamic_profile: None,
         };
         let rep_b = AnalysisReport {
@@ -1991,6 +1996,7 @@ mod tests {
             console_preview: Vec::new(),
             capabilities: vec!["Command & Control Communications".to_string()],
             static_lnk: None,
+            non_pe_binary: None,
             dynamic_profile: None,
         };
         let diff = format_run_diff(&rep_a, &rep_b);

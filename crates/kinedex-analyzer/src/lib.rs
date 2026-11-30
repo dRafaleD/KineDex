@@ -22,8 +22,9 @@ pub use ioc::{
 };
 pub use lnk::{LnkMetadata, parse_lnk_bytes};
 pub use pe::{
-    PeImportDll, PeMetadata, PeRichEntry, PeSectionInfo, PeSecurityMitigations, PeVersionInfo,
-    format_pe_timestamp, inspect_pe_bytes, shannon_entropy,
+    NonPeBinaryMetadata, PeImportDll, PeMetadata, PeRichEntry, PeSectionInfo,
+    PeSecurityMitigations, PeVersionInfo, format_pe_timestamp, inspect_non_pe_binary_header,
+    inspect_pe_bytes, shannon_entropy,
 };
 pub use report_html::render_html_report;
 pub use rules::deobfuscate_command_line;
@@ -109,6 +110,8 @@ pub struct AnalysisReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub static_lnk: Option<LnkMetadata>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub non_pe_binary: Option<NonPeBinaryMetadata>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dynamic_profile: Option<DynamicProfile>,
 }
 
@@ -133,6 +136,8 @@ pub struct StaticTriageSummary {
     pub kill_chain: Vec<KillChainStage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lnk: Option<LnkMetadata>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub non_pe_binary: Option<NonPeBinaryMetadata>,
 }
 
 impl AnalysisReport {
@@ -147,15 +152,16 @@ impl AnalysisReport {
     }
 }
 
-fn evaluate_static_analysis(
-    sample_bytes: &[u8],
-) -> (
-    PeMetadata,
-    Option<LnkMetadata>,
-    Option<StaticIndicators>,
-    Vec<BehavioralFinding>,
-    Vec<DecodedPayload>,
-) {
+struct StaticEvaluation {
+    pe: PeMetadata,
+    lnk: Option<LnkMetadata>,
+    non_pe_binary: Option<NonPeBinaryMetadata>,
+    static_ind: Option<StaticIndicators>,
+    findings: Vec<BehavioralFinding>,
+    decoded_commands: Vec<DecodedPayload>,
+}
+
+fn evaluate_static_analysis(sample_bytes: &[u8]) -> StaticEvaluation {
     let pe = inspect_pe_bytes(sample_bytes);
     let mut findings = Vec::new();
     let static_ind = if sample_bytes.starts_with(b"Microsoft C/C++ MSF") {
@@ -431,6 +437,11 @@ fn evaluate_static_analysis(
     } else {
         None
     };
+    let non_pe_binary = if !pe.is_pe && lnk.is_none() {
+        inspect_non_pe_binary_header(sample_bytes)
+    } else {
+        None
+    };
     if let Some(lnk_meta) = &lnk {
         analyze_lnk_metadata(lnk_meta, &mut findings, &mut decoded_commands);
     } else if !pe.is_pe {
@@ -440,13 +451,27 @@ fn evaluate_static_analysis(
         findings.push(sig_finding);
     }
 
-    (pe, lnk, static_ind, findings, decoded_commands)
+    StaticEvaluation {
+        pe,
+        lnk,
+        non_pe_binary,
+        static_ind,
+        findings,
+        decoded_commands,
+    }
 }
 
 /// Pure read-only static triage on a sample (never starts a VM or writes to disk).
 pub fn triage_sample(sample_name: &str, sample_bytes: &[u8]) -> StaticTriageSummary {
     let sample_sha256 = encode_hex(&Sha256::digest(sample_bytes));
-    let (pe, lnk, static_ind, findings, decoded_commands) = evaluate_static_analysis(sample_bytes);
+    let StaticEvaluation {
+        pe,
+        lnk,
+        non_pe_binary,
+        static_ind,
+        findings,
+        decoded_commands,
+    } = evaluate_static_analysis(sample_bytes);
     let indicators = static_ind.unwrap_or_default();
     let (risk_score, verdict, score_breakdown) = score_findings(&findings);
     let capabilities = classify_capabilities(&findings);
@@ -467,6 +492,7 @@ pub fn triage_sample(sample_name: &str, sample_bytes: &[u8]) -> StaticTriageSumm
         tags,
         kill_chain,
         lnk,
+        non_pe_binary,
     }
 }
 
@@ -477,7 +503,14 @@ pub fn analyze_telemetry(
     sample_bytes: &[u8],
     events: &[TelemetryEvent],
 ) -> AnalysisReport {
-    let (pe, lnk, static_ind, findings, decoded_commands) = evaluate_static_analysis(sample_bytes);
+    let StaticEvaluation {
+        pe,
+        lnk,
+        non_pe_binary,
+        static_ind,
+        findings,
+        decoded_commands,
+    } = evaluate_static_analysis(sample_bytes);
     let static_pe = Some(pe);
     let extra_mutexes = static_ind
         .as_ref()
@@ -490,6 +523,7 @@ pub fn analyze_telemetry(
         sample_bytes.len(),
         static_pe,
         lnk,
+        non_pe_binary,
         findings,
         decoded_commands,
         iocs,
@@ -524,6 +558,7 @@ pub fn reevaluate_report(existing: &AnalysisReport, events: &[TelemetryEvent]) -
         existing.sample_size_bytes,
         existing.static_pe.clone(),
         existing.static_lnk.clone(),
+        existing.non_pe_binary.clone(),
         static_findings,
         static_decoded,
         iocs,
@@ -545,6 +580,7 @@ fn finalize_analysis_report(
     sample_size_bytes: usize,
     static_pe: Option<PeMetadata>,
     static_lnk: Option<LnkMetadata>,
+    non_pe_binary: Option<NonPeBinaryMetadata>,
     mut findings: Vec<BehavioralFinding>,
     mut decoded_commands: Vec<DecodedPayload>,
     iocs: ExtractedIocs,
@@ -623,6 +659,7 @@ fn finalize_analysis_report(
         console_preview: Vec::new(),
         capabilities,
         static_lnk,
+        non_pe_binary,
         dynamic_profile,
     };
     report.tags = derive_behavioral_tags(

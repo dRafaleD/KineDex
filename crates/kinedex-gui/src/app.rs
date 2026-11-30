@@ -160,6 +160,7 @@ pub struct KineDexApp {
     pub filter_kind: Option<EventKind>,
     pub filter_origin: Option<TelemetrySource>,
     pub filter_process_guid: Option<String>,
+    pub filter_process_subtree: bool,
 
     cancel_handle: Option<CancellationHandle>,
     rx: Option<broadcast::Receiver<OrchestratorEvent>>,
@@ -264,6 +265,7 @@ impl KineDexApp {
             filter_kind: None,
             filter_origin: None,
             filter_process_guid: None,
+            filter_process_subtree: false,
             cancel_handle: None,
             rx: None,
             hypervisor_rx: Some(hv_rx),

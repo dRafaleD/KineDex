@@ -17,11 +17,48 @@ fn origin_badge(
     }
 }
 
+use std::collections::{BTreeMap, HashSet};
+
+fn collect_subtree_guids(
+    events: &[kinedex_protocol::TelemetryEvent],
+    root_guid: &str,
+) -> HashSet<String> {
+    let mut children: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for ev in events.iter().filter(|e| e.is_plain_process_start()) {
+        if let (Some(g), Some(pg)) = (
+            ev.process_guid.as_deref(),
+            ev.parent_process_guid.as_deref(),
+        ) {
+            children.entry(pg).or_default().push(g);
+        }
+    }
+    let mut tree = HashSet::new();
+    let mut stack = vec![root_guid];
+    while let Some(curr) = stack.pop() {
+        if !tree.insert(curr.to_string()) {
+            continue;
+        }
+        if let Some(kids) = children.get(curr) {
+            for &kid in kids {
+                if !tree.contains(kid) {
+                    stack.push(kid);
+                }
+            }
+        }
+    }
+    tree
+}
+
 pub fn render(app: &mut KineDexApp, ui: &mut egui::Ui) {
     let pal = app.palette;
     let lang = app.lang;
 
     let query = app.filter_text.to_ascii_lowercase();
+    let subtree_guids = app
+        .filter_process_guid
+        .as_deref()
+        .filter(|_| app.filter_process_subtree)
+        .map(|root| collect_subtree_guids(&app.events, root));
     let filtered_indices: Vec<usize> = app
         .events
         .iter()
@@ -37,10 +74,18 @@ pub fn render(app: &mut KineDexApp, ui: &mut egui::Ui) {
             {
                 return false;
             }
-            if let Some(pguid) = &app.filter_process_guid
-                && ev.process_guid.as_deref() != Some(pguid.as_str())
-            {
-                return false;
+            match (&subtree_guids, &app.filter_process_guid) {
+                (Some(tree), _) => {
+                    if !ev.process_guid.as_deref().is_some_and(|g| tree.contains(g)) {
+                        return false;
+                    }
+                }
+                (None, Some(pguid)) => {
+                    if ev.process_guid.as_deref() != Some(pguid.as_str()) {
+                        return false;
+                    }
+                }
+                (None, None) => {}
             }
             if !query.is_empty() && !ev.detail.to_ascii_lowercase().contains(&query) {
                 return false;
@@ -146,11 +191,16 @@ pub fn render(app: &mut KineDexApp, ui: &mut egui::Ui) {
                     pal.line_hot,
                     pal.active,
                 );
+                ui.checkbox(
+                    &mut app.filter_process_subtree,
+                    t(lang, "Alt ağaç", "Subtree"),
+                );
                 if ui
                     .button(t(lang, "× Filtreyi Kaldır", "× Clear Filter"))
                     .clicked()
                 {
                     app.filter_process_guid = None;
+                    app.filter_process_subtree = false;
                 }
             });
         }

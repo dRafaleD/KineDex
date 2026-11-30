@@ -194,6 +194,14 @@ pub fn render_markdown_summary(report: &AnalysisReport) -> String {
             corr.banshee_behavior_mode
         );
     }
+    if let Some(bin) = &report.non_pe_binary {
+        let ep = bin.entry_point.as_deref().unwrap_or("-");
+        let _ = writeln!(
+            out,
+            "- **Statik İkili Başlık ({}):** arch=`{}` ({}-bit {}), entry=`{}`, sections/cmds=`{}`",
+            bin.format, bin.arch, bin.bits, bin.kind, ep, bin.section_count
+        );
+    }
     if let Some(pe) = &report.static_pe {
         let total_fns: usize = pe.imports.iter().map(|d| d.functions.len()).sum();
         let delay_fns: usize = pe.delay_imports.iter().map(|d| d.functions.len()).sum();
@@ -1450,6 +1458,7 @@ mod tests {
             console_preview: Vec::new(),
             capabilities: vec!["System Persistence".to_string()],
             static_lnk: None,
+            non_pe_binary: None,
             dynamic_profile: None,
         }
     }

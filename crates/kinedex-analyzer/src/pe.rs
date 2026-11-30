@@ -66,6 +66,199 @@ pub struct PeSecurityMitigations {
     pub raw_dll_characteristics: u16,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NonPeBinaryMetadata {
+    pub format: String,
+    pub arch: String,
+    pub bits: u8,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_point: Option<String>,
+    pub section_count: usize,
+    #[serde(default)]
+    pub notes: Vec<String>,
+}
+
+/// Safe `#![forbid(unsafe_code)]` header inspection for ELF and Thin/Fat Mach-O samples.
+pub fn inspect_non_pe_binary_header(bytes: &[u8]) -> Option<NonPeBinaryMetadata> {
+    if bytes.starts_with(b"\x7fELF") && bytes.len() >= 52 {
+        let bits = match bytes[4] {
+            1 => 32u8,
+            2 if bytes.len() >= 64 => 64u8,
+            _ => return None,
+        };
+        let le = match bytes[5] {
+            1 => true,
+            2 => false,
+            _ => return None,
+        };
+        let r16 = |o: usize| -> u16 {
+            let b: [u8; 2] = bytes[o..o + 2].try_into().unwrap_or([0, 0]);
+            if le {
+                u16::from_le_bytes(b)
+            } else {
+                u16::from_be_bytes(b)
+            }
+        };
+        let r32 = |o: usize| -> u32 {
+            let b: [u8; 4] = bytes[o..o + 4].try_into().unwrap_or([0; 4]);
+            if le {
+                u32::from_le_bytes(b)
+            } else {
+                u32::from_be_bytes(b)
+            }
+        };
+        let r64 = |o: usize| -> u64 {
+            let b: [u8; 8] = bytes[o..o + 8].try_into().unwrap_or([0; 8]);
+            if le {
+                u64::from_le_bytes(b)
+            } else {
+                u64::from_be_bytes(b)
+            }
+        };
+        let e_type = r16(16);
+        let e_machine = r16(18);
+        let entry = if bits == 64 {
+            r64(24)
+        } else {
+            u64::from(r32(24))
+        };
+        let shnum = usize::from(if bits == 64 { r16(60) } else { r16(48) });
+        let kind = match e_type {
+            1 => "Relocatable",
+            2 => "Executable",
+            3 => "Shared/PIE",
+            4 => "Core",
+            _ => "Unknown",
+        }
+        .to_string();
+        let arch = match e_machine {
+            0x03 => "x86",
+            0x08 => "MIPS",
+            0x14 => "PowerPC",
+            0x28 => "ARM",
+            0x3E => "x86-64",
+            0xB7 => "AArch64",
+            0xF3 => "RISC-V",
+            other => {
+                return Some(NonPeBinaryMetadata {
+                    format: "ELF".to_string(),
+                    arch: format!("0x{other:04x}"),
+                    bits,
+                    kind,
+                    entry_point: Some(format!("0x{entry:x}")),
+                    section_count: shnum,
+                    notes: Vec::new(),
+                });
+            }
+        }
+        .to_string();
+        let notes = if shnum == 0 {
+            vec!["No section headers (stripped/packed hint)".to_string()]
+        } else {
+            Vec::new()
+        };
+        return Some(NonPeBinaryMetadata {
+            format: "ELF".to_string(),
+            arch,
+            bits,
+            kind,
+            entry_point: Some(format!("0x{entry:x}")),
+            section_count: shnum,
+            notes,
+        });
+    }
+
+    if bytes.len() >= 28 {
+        let magic_be = u32::from_be_bytes(bytes[0..4].try_into().unwrap_or([0; 4]));
+        if magic_be == 0xcafe_babe || magic_be == 0xbeba_feca {
+            let fat_le = magic_be == 0xbeba_feca;
+            let raw_cnt: [u8; 4] = bytes[4..8].try_into().unwrap_or([0; 4]);
+            let nfat = if fat_le {
+                u32::from_le_bytes(raw_cnt)
+            } else {
+                u32::from_be_bytes(raw_cnt)
+            };
+            if (1..=20).contains(&nfat) && bytes.len() >= 8 + (nfat as usize) * 20 {
+                return Some(NonPeBinaryMetadata {
+                    format: "Mach-O Fat".to_string(),
+                    arch: format!("{nfat} slice(s)"),
+                    bits: 64,
+                    kind: "Universal".to_string(),
+                    entry_point: None,
+                    section_count: nfat as usize,
+                    notes: Vec::new(),
+                });
+            }
+            return None;
+        }
+        let magic_le = u32::from_le_bytes(bytes[0..4].try_into().unwrap_or([0; 4]));
+        let (bits, le) = match magic_le {
+            0xfeed_face => (32u8, true),
+            0xcefa_edfe => (32u8, false),
+            0xfeed_facf if bytes.len() >= 32 => (64u8, true),
+            0xcffa_edfe if bytes.len() >= 32 => (64u8, false),
+            _ => return None,
+        };
+        let r32 = |o: usize| -> u32 {
+            let b: [u8; 4] = bytes[o..o + 4].try_into().unwrap_or([0; 4]);
+            if le {
+                u32::from_le_bytes(b)
+            } else {
+                u32::from_be_bytes(b)
+            }
+        };
+        let cputype = r32(4);
+        let filetype = r32(12);
+        let ncmds = r32(16) as usize;
+        let flags = r32(24);
+        let arch = match cputype {
+            0x0000_0007 => "x86",
+            0x0100_0007 => "x86_64",
+            0x0000_000c => "arm",
+            0x0100_000c => "arm64",
+            other => {
+                return Some(NonPeBinaryMetadata {
+                    format: "Mach-O".to_string(),
+                    arch: format!("0x{other:x}"),
+                    bits,
+                    kind: format!("TYPE_{filetype}"),
+                    entry_point: None,
+                    section_count: ncmds,
+                    notes: Vec::new(),
+                });
+            }
+        }
+        .to_string();
+        let kind = match filetype {
+            1 => "OBJECT",
+            2 => "EXECUTE",
+            6 => "DYLIB",
+            8 => "BUNDLE",
+            _ => "OTHER",
+        }
+        .to_string();
+        let mut notes = Vec::new();
+        if (flags & 0x0020_0000) != 0 {
+            notes.push("PIE".to_string());
+        }
+        if (flags & 0x0002_0000) != 0 {
+            notes.push("ALLOW_STACK_EXECUTION".to_string());
+        }
+        return Some(NonPeBinaryMetadata {
+            format: "Mach-O".to_string(),
+            arch,
+            bits,
+            kind,
+            entry_point: None,
+            section_count: ncmds,
+            notes,
+        });
+    }
+    None
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PeMetadata {
@@ -1780,5 +1973,42 @@ mod tests {
         );
         assert_eq!(meta.claimed_checksum, Some(real_sum));
         assert_eq!(meta.computed_checksum, Some(real_sum));
+    }
+
+    #[test]
+    fn extracts_elf64_and_macho_arm64_non_pe_headers() {
+        let mut elf = vec![0u8; 64];
+        elf[..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 2; // 64-bit
+        elf[5] = 1; // LE
+        elf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+        elf[18..20].copy_from_slice(&0x3Eu16.to_le_bytes()); // x86-64
+        elf[24..32].copy_from_slice(&0x40_1000u64.to_le_bytes());
+        elf[60..62].copy_from_slice(&28u16.to_le_bytes());
+
+        let elf_meta = inspect_non_pe_binary_header(&elf).expect("elf header");
+        assert_eq!(elf_meta.format, "ELF");
+        assert_eq!(elf_meta.arch, "x86-64");
+        assert_eq!(elf_meta.bits, 64);
+        assert_eq!(elf_meta.kind, "Executable");
+        assert_eq!(elf_meta.entry_point.as_deref(), Some("0x401000"));
+        assert_eq!(elf_meta.section_count, 28);
+
+        let mut macho = vec![0u8; 32];
+        macho[..4].copy_from_slice(&0xfeed_facfu32.to_le_bytes());
+        macho[4..8].copy_from_slice(&0x0100_000cu32.to_le_bytes()); // arm64
+        macho[12..16].copy_from_slice(&2u32.to_le_bytes()); // EXECUTE
+        macho[16..20].copy_from_slice(&12u32.to_le_bytes()); // ncmds
+        macho[24..28].copy_from_slice(&0x0020_0000u32.to_le_bytes()); // MH_PIE
+        let macho_meta = inspect_non_pe_binary_header(&macho).expect("macho header");
+        assert_eq!(macho_meta.format, "Mach-O");
+        assert_eq!(macho_meta.arch, "arm64");
+        assert!(macho_meta.notes.iter().any(|n| n == "PIE"));
+
+        // Java .class (CAFEBABE + major=55) must not be misclassified as Fat Mach-O.
+        let mut java = vec![0u8; 32];
+        java[..4].copy_from_slice(&0xcafe_babeu32.to_be_bytes());
+        java[6..8].copy_from_slice(&55u16.to_be_bytes());
+        assert!(inspect_non_pe_binary_header(&java).is_none());
     }
 }

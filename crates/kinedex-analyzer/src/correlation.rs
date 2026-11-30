@@ -268,6 +268,10 @@ pub(crate) fn correlate_dynamic_sequences(
     let mut shadow_inhibit_hits = Vec::new();
     let mut stage_hits = Vec::new();
     let mut persistence_hits = Vec::new();
+    let mut cred_hits = Vec::new();
+    let mut lateral_hits = Vec::new();
+    let mut driver_hits = Vec::new();
+    let mut svc_hits = Vec::new();
 
     if let Some(p) = profile
         && p.max_idle_gap_secs >= 15
@@ -369,6 +373,31 @@ pub(crate) fn correlate_dynamic_sequences(
             {
                 persistence_hits.push(ev.detail.clone());
             }
+
+            let is_cred = (lower.starts_with("process-access:") && lower.contains("lsass"))
+                || lower.contains("mimikatz")
+                || lower.contains("sekurlsa")
+                || lower.contains("procdump")
+                || (lower.contains("comsvcs.dll") && lower.contains("minidump"));
+            if is_cred && cred_hits.len() < 6 && !cred_hits.contains(&ev.detail) {
+                cred_hits.push(ev.detail.clone());
+            }
+
+            let is_recon = lower.contains("nltest")
+                || lower.contains("whoami /priv")
+                || lower.contains("domain admins");
+            if is_recon && lateral_hits.len() < 6 && !lateral_hits.contains(&ev.detail) {
+                lateral_hits.push(ev.detail.clone());
+            }
+
+            if (lower.contains("sc create")
+                || lower.contains("sc.exe create")
+                || lower.contains("new-service"))
+                && svc_hits.len() < 6
+                && !svc_hits.contains(&ev.detail)
+            {
+                svc_hits.push(ev.detail.clone());
+            }
         } else if ev.kind == EventKind::RegistryWrite {
             let is_reg_persist = lower.starts_with("service-create:")
                 || lower.starts_with("task-create:")
@@ -380,6 +409,36 @@ pub(crate) fn correlate_dynamic_sequences(
             {
                 persistence_hits.push(ev.detail.clone());
             }
+            if lower.starts_with("service-create:")
+                && svc_hits.len() < 6
+                && !svc_hits.contains(&ev.detail)
+            {
+                svc_hits.push(ev.detail.clone());
+            }
+        } else if ev.kind == EventKind::FileWrite {
+            let raw_path = ev
+                .detail
+                .split(" [sha256=")
+                .next()
+                .unwrap_or(&ev.detail)
+                .trim()
+                .trim_matches('"')
+                .to_ascii_lowercase();
+            if (lower.starts_with("driver-load:") || raw_path.ends_with(".sys"))
+                && driver_hits.len() < 6
+                && !driver_hits.contains(&ev.detail)
+            {
+                driver_hits.push(ev.detail.clone());
+            }
+        } else if ev.kind == EventKind::NetworkConnection
+            && (lower.starts_with("smb:")
+                || lower.starts_with("rdp:")
+                || lower.starts_with("ssh:")
+                || lower.starts_with("net-cred-exfil:"))
+            && lateral_hits.len() < 6
+            && !lateral_hits.contains(&ev.detail)
+        {
+            lateral_hits.push(ev.detail.clone());
         }
     }
 
@@ -447,6 +506,38 @@ pub(crate) fn correlate_dynamic_sequences(
             title: "Çok Aşamalı Yürütme + Kalıcılık Korelasyonu (Drop/Betik + Servis/Görev/WMI)"
                 .to_string(),
             mitre_technique: "T1547 (Boot or Logon Autostart Execution)".to_string(),
+            severity: Severity::High,
+            evidence: combined_ev,
+        });
+    }
+
+    if !cred_hits.is_empty() && !lateral_hits.is_empty() {
+        let mut combined_ev = cred_hits;
+        for item in lateral_hits {
+            if !combined_ev.contains(&item) {
+                combined_ev.push(item);
+            }
+        }
+        findings.push(BehavioralFinding {
+            rule_id: "KDX-DYN-076".to_string(),
+            title: "Kimlik Bilgisi Erişimi (LSASS) + Yanal Hareket / Keşif Korelasyonu".to_string(),
+            mitre_technique: "T1003 / T1021 (Credential Access & Lateral Movement)".to_string(),
+            severity: Severity::Critical,
+            evidence: combined_ev,
+        });
+    }
+
+    if !driver_hits.is_empty() && !svc_hits.is_empty() {
+        let mut combined_ev = driver_hits;
+        for item in svc_hits {
+            if !combined_ev.contains(&item) {
+                combined_ev.push(item);
+            }
+        }
+        findings.push(BehavioralFinding {
+            rule_id: "KDX-DYN-077".to_string(),
+            title: "BYOVD / Çekirdek Sürücü (.sys) Bırakma + Servis Kaydı Korelasyonu".to_string(),
+            mitre_technique: "T1068 / T1543.003 (Kernel Driver Service)".to_string(),
             severity: Severity::High,
             evidence: combined_ev,
         });
@@ -696,6 +787,48 @@ mod tests {
         assert!(
             !isolated_findings.iter().any(|f| f.rule_id == "KDX-DYN-075"),
             "persistence without staging should not trigger KDX-DYN-075"
+        );
+    }
+
+    #[test]
+    fn credential_lateral_and_byovd_correlators_require_both_stages() {
+        let cred_events = vec![
+            TelemetryEvent::new_now(
+                EventKind::ProcessStart,
+                "process-access: src=abcd target=C:\\Windows\\System32\\lsass.exe access=0x1010",
+                TelemetrySource::GuestEtw,
+            ),
+            TelemetryEvent::new_now(
+                EventKind::NetworkConnection,
+                "smb:SMB2/3 (192.168.56.20:445)",
+                TelemetrySource::HostNetworkSink,
+            ),
+        ];
+        let cred_findings = correlate_dynamic_sequences(&cred_events, None);
+        assert!(cred_findings.iter().any(|f| f.rule_id == "KDX-DYN-076"));
+        assert!(!cred_findings.iter().any(|f| f.rule_id == "KDX-DYN-077"));
+
+        let byovd_events = vec![
+            TelemetryEvent::new_now(
+                EventKind::FileWrite,
+                "C:\\Temp\\vuln_drv.sys [sha256=aaaa]",
+                TelemetrySource::GuestAgent,
+            ),
+            TelemetryEvent::new_now(
+                EventKind::RegistryWrite,
+                "service-create: VulnDrvSvc",
+                TelemetrySource::GuestAgent,
+            ),
+        ];
+        let byovd_findings = correlate_dynamic_sequences(&byovd_events, None);
+        assert!(byovd_findings.iter().any(|f| f.rule_id == "KDX-DYN-077"));
+        assert!(!byovd_findings.iter().any(|f| f.rule_id == "KDX-DYN-076"));
+
+        let isolated_cred = vec![cred_events[0].clone()];
+        assert!(
+            !correlate_dynamic_sequences(&isolated_cred, None)
+                .iter()
+                .any(|f| f.rule_id == "KDX-DYN-076")
         );
     }
 }

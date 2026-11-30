@@ -808,6 +808,44 @@ pub(crate) fn detect_network_correlations(
         });
     }
 
+    let has_dga = findings.iter().any(|f| f.rule_id == "KDX-NET-002");
+    let has_beacon = findings.iter().any(|f| f.rule_id == "KDX-NET-003");
+    let has_proxy_or_raw = findings.iter().any(|f| f.rule_id == "KDX-NET-006");
+    let has_encrypted_tunnel = events.iter().any(|ev| {
+        ev.kind == EventKind::NetworkConnection
+            && (ev.detail.starts_with("doh-query:") || ev.detail.starts_with("quic-initial:"))
+    });
+    if (has_dga && has_beacon) || (has_proxy_or_raw && has_encrypted_tunnel) {
+        let mut evidence = Vec::new();
+        for f in &findings {
+            if matches!(
+                f.rule_id.as_str(),
+                "KDX-NET-002" | "KDX-NET-003" | "KDX-NET-006"
+            ) {
+                evidence.push(format!("{}: {}", f.rule_id, f.title));
+            }
+        }
+        if has_encrypted_tunnel {
+            for ev in events {
+                if ev.kind == EventKind::NetworkConnection
+                    && (ev.detail.starts_with("doh-query:")
+                        || ev.detail.starts_with("quic-initial:"))
+                {
+                    evidence.push(ev.detail.clone());
+                    break;
+                }
+            }
+        }
+        findings.push(BehavioralFinding {
+            rule_id: "KDX-NET-014".to_string(),
+            title: "Çoklu C2 / Tünel Kanalı Korelasyonu (DGA+Beacon veya Proxy+DoH/QUIC)"
+                .to_string(),
+            mitre_technique: "T1071 / T1572 (Multi-Channel C2 & Protocol Tunneling)".to_string(),
+            severity: Severity::Critical,
+            evidence,
+        });
+    }
+
     findings
 }
 
@@ -1034,5 +1072,21 @@ mod tests {
         assert_eq!(hit.severity, Severity::Critical);
         assert!(hit.evidence.iter().any(|e| e.contains("MsMpEng.exe")));
         assert!(hit.evidence.iter().any(|e| e.contains("vssadmin.exe")));
+    }
+
+    #[test]
+    fn multi_channel_c2_triggers_kdx_net_014() {
+        let events = vec![
+            net_event("2026-11-30T10:00:00Z", "socks5:127.0.0.1:1080"),
+            net_event("2026-11-30T10:00:02Z", "doh-query:c2.example.invalid"),
+        ];
+        let findings = detect_network_correlations(&ExtractedIocs::default(), &events);
+        let hit = findings
+            .iter()
+            .find(|f| f.rule_id == "KDX-NET-014")
+            .expect("expected KDX-NET-014");
+        assert_eq!(hit.severity, Severity::Critical);
+        assert!(hit.evidence.iter().any(|e| e.contains("KDX-NET-006")));
+        assert!(hit.evidence.iter().any(|e| e.contains("doh-query:")));
     }
 }

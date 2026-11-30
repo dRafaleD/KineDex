@@ -133,6 +133,7 @@ fn collect_elf_notes(bytes: &[u8], bits: u8, le: bool, shnum: usize) -> Vec<Stri
     let min_phent = if bits == 64 { 56 } else { 32 };
     if phoff > 0 && phentsize >= min_phent && phnum > 0 {
         let mut saw_relro = false;
+        let mut saw_interp = false;
         for idx in 0..phnum.min(64) {
             let Some(off) = phoff.checked_add(idx * phentsize) else {
                 break;
@@ -143,7 +144,32 @@ fn collect_elf_notes(bytes: &[u8], bits: u8, le: bool, shnum: usize) -> Vec<Stri
             let Some(p_type) = read_u32_endian(bytes, off, le) else {
                 break;
             };
-            if p_type == 0x6474_e551 {
+            if p_type == 3 {
+                // PT_INTERP
+                saw_interp = true;
+                let (p_offset, p_filesz) = if bits == 64 {
+                    (
+                        read_u64_endian(bytes, off + 8, le).unwrap_or(0) as usize,
+                        read_u64_endian(bytes, off + 32, le).unwrap_or(0) as usize,
+                    )
+                } else {
+                    (
+                        read_u32_endian(bytes, off + 4, le).unwrap_or(0) as usize,
+                        read_u32_endian(bytes, off + 16, le).unwrap_or(0) as usize,
+                    )
+                };
+                if p_filesz > 1 && p_offset < bytes.len() {
+                    let end = (p_offset.saturating_add(p_filesz.min(256))).min(bytes.len());
+                    let raw = &bytes[p_offset..end];
+                    let nul = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+                    if let Ok(interp) = std::str::from_utf8(&raw[..nul]) {
+                        let trimmed = interp.trim();
+                        if !trimmed.is_empty() {
+                            notes.push(format!("PT_INTERP: {trimmed}"));
+                        }
+                    }
+                }
+            } else if p_type == 0x6474_e551 {
                 // PT_GNU_STACK
                 let flags_off = if bits == 64 { off + 4 } else { off + 24 };
                 if let Some(p_flags) = read_u32_endian(bytes, flags_off, le) {
@@ -156,6 +182,9 @@ fn collect_elf_notes(bytes: &[u8], bits: u8, le: bool, shnum: usize) -> Vec<Stri
             } else if p_type == 0x6474_e552 {
                 saw_relro = true;
             }
+        }
+        if !saw_interp {
+            notes.push("Static binary (no PT_INTERP)".to_string());
         }
         if saw_relro {
             notes.push("RELRO".to_string());
@@ -2101,6 +2130,12 @@ mod tests {
         assert!(elf_meta.notes.iter().any(|n| n == "NX enabled"));
         assert!(elf_meta.notes.iter().any(|n| n == "RELRO"));
         assert!(elf_meta.notes.iter().any(|n| n == "UPX packed marker"));
+        assert!(
+            elf_meta
+                .notes
+                .iter()
+                .any(|n| n == "Static binary (no PT_INTERP)")
+        );
 
         let mut macho = vec![0u8; 72];
         macho[..4].copy_from_slice(&0xfeed_facfu32.to_le_bytes());

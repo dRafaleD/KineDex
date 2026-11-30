@@ -543,6 +543,43 @@ pub(crate) fn correlate_dynamic_sequences(
         });
     }
 
+    let mut inmem_hits = Vec::new();
+    let mut c2_channel_hits = Vec::new();
+    for ev in events {
+        let lower = ev.detail.to_ascii_lowercase();
+        if ev.kind == EventKind::ProcessStart
+            && (lower.starts_with("dotnet-etw:")
+                || lower.starts_with("amsi-scan:")
+                || lower.starts_with("ps-scriptblock:"))
+        {
+            if inmem_hits.len() < 4 && !inmem_hits.contains(&ev.detail) {
+                inmem_hits.push(ev.detail.clone());
+            }
+        } else if ((ev.kind == EventKind::ProcessStart && lower.starts_with("named-pipe:"))
+            || ev.kind == EventKind::NetworkConnection)
+            && c2_channel_hits.len() < 4
+            && !c2_channel_hits.contains(&ev.detail)
+        {
+            c2_channel_hits.push(ev.detail.clone());
+        }
+    }
+    if !inmem_hits.is_empty() && !c2_channel_hits.is_empty() {
+        let mut combined_ev = inmem_hits;
+        for item in c2_channel_hits {
+            if !combined_ev.contains(&item) {
+                combined_ev.push(item);
+            }
+        }
+        findings.push(BehavioralFinding {
+            rule_id: "KDX-DYN-079".to_string(),
+            title: "Bellek İçi .NET / AMSI / ScriptBlock + Harici C2 / Named Pipe Korelasyonu"
+                .to_string(),
+            mitre_technique: "T1620 / T1562.001 (Reflective Loading & Defense Evasion)".to_string(),
+            severity: Severity::Critical,
+            evidence: combined_ev,
+        });
+    }
+
     findings
 }
 
@@ -915,5 +952,36 @@ mod tests {
             .expect("expected KDX-NET-013");
         assert!(hit.evidence.iter().any(|e| e.contains("stage_dump.zip")));
         assert!(hit.evidence.iter().any(|e| e.contains("drop.invalid")));
+    }
+
+    #[test]
+    fn in_memory_dotnet_or_amsi_plus_c2_triggers_kdx_dyn_079() {
+        let isolated = vec![TelemetryEvent::new_now(
+            EventKind::ProcessStart,
+            "dotnet-etw: AssemblyLoad MemoryAssembly",
+            TelemetrySource::GuestEtw,
+        )];
+        assert!(
+            !correlate_dynamic_sequences(&isolated, None)
+                .iter()
+                .any(|f| f.rule_id == "KDX-DYN-079")
+        );
+
+        let chain = vec![
+            isolated[0].clone(),
+            TelemetryEvent::new_now(
+                EventKind::ProcessStart,
+                "named-pipe: \\\\.\\pipe\\mojo.c2",
+                TelemetrySource::GuestAgent,
+            ),
+        ];
+        let findings = correlate_dynamic_sequences(&chain, None);
+        let hit = findings
+            .iter()
+            .find(|f| f.rule_id == "KDX-DYN-079")
+            .expect("expected KDX-DYN-079");
+        assert_eq!(hit.severity, Severity::Critical);
+        assert!(hit.evidence.iter().any(|e| e.contains("MemoryAssembly")));
+        assert!(hit.evidence.iter().any(|e| e.contains("mojo.c2")));
     }
 }

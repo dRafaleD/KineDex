@@ -777,6 +777,12 @@ pub fn render_settings(app: &mut KineDexApp, ui: &mut egui::Ui) {
             .add(egui::Slider::new(&mut app.timeout_secs, 5..=300).text("Timeout (sn)"))
             .changed();
         changed |= ui
+            .add(
+                egui::Slider::new(&mut app.smart_idle_secs, 0..=30)
+                    .text("Smart Idle (sn, 0=kapalı)"),
+            )
+            .changed();
+        changed |= ui
             .checkbox(
                 &mut app.network_isolated,
                 t(

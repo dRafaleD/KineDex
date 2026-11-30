@@ -96,6 +96,7 @@ pub fn render_html_report(report: &AnalysisReport, events: &[TelemetryEvent]) ->
         ("Ağ Bağlantıları", &report.iocs.network_endpoints),
         ("HTTP İstekleri", &report.iocs.http_requests),
         ("TLS JA3 Parmak İzleri", &report.iocs.ja3_hashes),
+        ("TLS JA4 Parmak İzleri", &report.iocs.ja4_hashes),
         ("Mutex / Named Pipes", &report.iocs.mutexes_and_pipes),
         ("Bırakılan Dosyalar", &report.iocs.dropped_files),
         ("Registry Anahtarları", &report.iocs.registry_keys),

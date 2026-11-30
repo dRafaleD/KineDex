@@ -1180,5 +1180,72 @@
         "any": []
       }
     ]
+  },
+  {
+    "id": "KDX-DYN-070",
+    "title": "PowerShell Modül Telemetrisi ile Şüpheli Komut / Ağ Çağrısı (ETW 4103)",
+    "mitreTechnique": "T1059.001 (PowerShell)",
+    "severity": "high",
+    "eventKinds": ["process-start"],
+    "matchGroups": [
+      {
+        "all": ["ps-module:"],
+        "any": [
+          "invoke-webrequest",
+          "invoke-restmethod",
+          "invoke-expression",
+          "downloadstring",
+          "downloadfile",
+          "net.webclient",
+          "add-type",
+          "virtualalloc",
+          "frombase64string",
+          "start-bitstransfer"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "KDX-DYN-071",
+    "title": "Çalışma Zamanında Yeni Windows Servisi Oluşturma (Kalıcılık / Yükseltme)",
+    "mitreTechnique": "T1543.003 (Windows Service)",
+    "severity": "high",
+    "eventKinds": ["registry-write", "process-start"],
+    "matchGroups": [
+      {
+        "all": ["service-create:"],
+        "any": []
+      }
+    ]
+  },
+  {
+    "id": "KDX-DYN-072",
+    "title": "Doğrudan Ham IP / TCP Soket Bağlantısı (DNS'siz C2 veya Tarama)",
+    "mitreTechnique": "T1095 (Non-Application Layer Protocol)",
+    "severity": "medium",
+    "eventKinds": ["network-connection"],
+    "matchGroups": [
+      {
+        "all": ["raw-ip-socket:"],
+        "any": []
+      }
+    ]
+  },
+  {
+    "id": "KDX-NET-011",
+    "title": "WebSocket Yükseltmesi veya Açık HTTP/2 C2 Akış Başlatma (h2c)",
+    "mitreTechnique": "T1071.001 (Web Protocols)",
+    "severity": "medium",
+    "eventKinds": ["network-connection"],
+    "matchGroups": [
+      {
+        "all": ["ws-upgrade:"],
+        "any": []
+      },
+      {
+        "all": ["http2-preface:"],
+        "any": []
+      }
+    ]
   }
 ]

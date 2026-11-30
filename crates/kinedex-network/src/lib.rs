@@ -39,6 +39,8 @@ pub struct SinkholeConfig {
     pub http_bind_addr: SocketAddr,
     #[serde(default)]
     pub tls_bind_addr: Option<SocketAddr>,
+    #[serde(default)]
+    pub dot_bind_addr: Option<SocketAddr>,
     pub sinkhole_ip: Ipv4Addr,
     #[serde(default)]
     pub pcap_path: Option<PathBuf>,
@@ -51,6 +53,7 @@ impl Default for SinkholeConfig {
             dns_bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
             http_bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
             tls_bind_addr: None,
+            dot_bind_addr: None,
             sinkhole_ip: Ipv4Addr::new(127, 0, 0, 1),
             pcap_path: None,
         }
@@ -62,6 +65,7 @@ pub struct SinkholeHandle {
     pub dns_addr: Option<SocketAddr>,
     pub http_addr: Option<SocketAddr>,
     pub tls_addr: Option<SocketAddr>,
+    pub dot_addr: Option<SocketAddr>,
     pub pcap_path: Option<PathBuf>,
     shutdown_tx: watch::Sender<bool>,
 }
@@ -90,6 +94,7 @@ pub async fn start_sinkhole(
             dns_addr: None,
             http_addr: None,
             tls_addr: None,
+            dot_addr: None,
             pcap_path: None,
             shutdown_tx,
         });
@@ -111,6 +116,14 @@ pub async fn start_sinkhole(
         None => None,
     };
     let tls_addr = match &tls_listener {
+        Some(l) => Some(l.local_addr()?),
+        None => None,
+    };
+    let dot_listener = match config.dot_bind_addr {
+        Some(addr) => Some(TcpListener::bind(addr).await?),
+        None => None,
+    };
+    let dot_addr = match &dot_listener {
         Some(l) => Some(l.local_addr()?),
         None => None,
     };
@@ -185,6 +198,17 @@ pub async fn start_sinkhole(
             listener,
             local_addr,
             sink_ip,
+            event_tx.clone(),
+            shutdown_rx.clone(),
+            pcap_writer.clone(),
+            Arc::clone(&sweep_tracker),
+        );
+    }
+    if let (Some(listener), Some(local_addr)) = (dot_listener, dot_addr) {
+        spawn_tcp_sinkhole_loop(
+            listener,
+            local_addr,
+            sink_ip,
             event_tx,
             shutdown_rx,
             pcap_writer,
@@ -196,6 +220,7 @@ pub async fn start_sinkhole(
         dns_addr: Some(dns_addr),
         http_addr: Some(http_addr),
         tls_addr,
+        dot_addr,
         pcap_path: config.pcap_path,
         shutdown_tx,
     })
@@ -330,12 +355,13 @@ async fn handle_tcp_sinkhole_connection(
         let conn_ev = TelemetryEvent::new_now(
             EventKind::NetworkConnection,
             format!(
-                "tls-sni:{} [ver=0x{:04x} ciphers={}{} ja3_hash={} ja3={}] ({peer})",
+                "tls-sni:{} [ver=0x{:04x} ciphers={}{} ja3_hash={} ja4_hash={} ja3={}] ({peer})",
                 tls.sni.as_deref().unwrap_or("unknown"),
                 tls.tls_version,
                 tls.cipher_count,
                 alpn_part,
                 tls.ja3_hash,
+                tls.ja4_hash,
                 tls.ja3_string
             ),
             TelemetrySource::HostNetworkSink,
@@ -396,6 +422,17 @@ async fn handle_tcp_sinkhole_connection(
             TelemetrySource::HostNetworkSink,
         );
         let _ = tx.send(ev).await;
+        if let Some(upgrade) = &http.upgrade
+            && upgrade.eq_ignore_ascii_case("websocket")
+        {
+            let _ = tx
+                .send(TelemetryEvent::new_now(
+                    EventKind::NetworkConnection,
+                    format!("ws-upgrade: {host}{} ({peer})", http.path),
+                    TelemetrySource::HostNetworkSink,
+                ))
+                .await;
+        }
         if let Some(auth) = &http.authorization {
             let _ = tx
                 .send(TelemetryEvent::new_now(
@@ -914,5 +951,49 @@ mod tests {
         assert!(saw_dns_exfil);
         assert!(saw_cred_exfil);
         assert!(saw_sweep);
+    }
+
+    #[tokio::test]
+    async fn dot_listener_websocket_and_ja4_emit_telemetry() {
+        let (tx, mut rx) = mpsc::channel(16);
+        let cfg = SinkholeConfig {
+            dot_bind_addr: Some(SocketAddr::from(([127, 0, 0, 1], 0))),
+            ..Default::default()
+        };
+        let handle = start_sinkhole(cfg, tx).await.unwrap();
+        let dot_addr = handle.dot_addr.unwrap();
+        let http_addr = handle.http_addr.unwrap();
+
+        let mut dot_stream = tokio::net::TcpStream::connect(dot_addr).await.unwrap();
+        let mut ch = vec![0x16, 0x03, 0x01, 0x00, 45, 0x01, 0x00, 0x00, 41, 0x03, 0x03];
+        ch.extend_from_slice(&[0x33; 32]);
+        ch.extend_from_slice(&[0x00, 0x00, 0x02, 0x13, 0x01, 0x01, 0x00]);
+        dot_stream.write_all(&ch).await.unwrap();
+        let mut alert = [0u8; 7];
+        dot_stream.read_exact(&mut alert).await.unwrap();
+        assert_eq!(alert[0], 0x15);
+
+        let mut ws_stream = tokio::net::TcpStream::connect(http_addr).await.unwrap();
+        ws_stream
+            .write_all(b"GET /beacon HTTP/1.1\r\nHost: ws.evil.invalid\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+            .await
+            .unwrap();
+
+        let mut saw_ja4 = false;
+        let mut saw_ws = false;
+        for _ in 0..10 {
+            if let Ok(Some(ev)) =
+                tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv()).await
+            {
+                if ev.detail.contains("ja4_hash=t12i010000_") {
+                    saw_ja4 = true;
+                }
+                if ev.detail.contains("ws-upgrade: ws.evil.invalid/beacon") {
+                    saw_ws = true;
+                }
+            }
+        }
+        assert!(saw_ja4);
+        assert!(saw_ws);
     }
 }

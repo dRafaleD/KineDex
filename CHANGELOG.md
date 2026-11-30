@@ -2,6 +2,20 @@
 
 Tüm önemli KineDex değişiklikleri bu dosyada belgelenir.
 
+## [2.0.0] - 2026-11-30
+### Added & Changed
+- **Modüler `kinedex-analyzer` Mimarisi (`#![forbid(unsafe_code)]`):**
+  - `lib.rs` içinde toplanan çekirdek mantık `scoring.rs`, `ioc.rs` ve `correlation.rs` alt modüllerine bölündü; tüm genel API re-export'ları ve `#![forbid(unsafe_code)]` korundu.
+  - `ExtractedIocs::ja4_hashes` eklendi ve `correlation.rs` içindeki **C2 Beaconing (`KDX-NET-003`)** dedektörü ortalama aralık (`mean_interval_secs`) ve `jitter_pct <= 35.0` tabanlı istatistiksel beacon + hızlı ani patlama (rapid-burst) analizine yükseltildi.
+- **FoxIO TLS JA4, DoT Sinkhole, HTTP/2 & WebSocket Algılama (`kinedex-network`):**
+  - `pcap.rs` içinde `sha2::Sha256` kullanan tam **FoxIO TLS JA4** parmak izi (`TlsClientHelloInfo::ja4_hash`), HTTP/2 `h2c` bağlantı ön sözü (`http2-preface:`), `.xml`/`.ini` sentetik HTTP payload yanıtları, WebSocket `Upgrade` (`ws-upgrade:`) çıkarımı ve opsiyonel **DNS-over-TLS (DoT)** TCP sinkhole dinleyicisi (`SinkholeConfig::dot_bind_addr` / `SinkholeHandle::dot_addr`) eklendi.
+- **ETW PowerShell 4103 Modül Günlüğü, IP Helper Soket & Servis İzleme (`kinedex-guest-agent`):**
+  - `etw_monitor.rs` içine `GUID_POWERSHELL` Event ID `4103` (`ps-module:`) eklendi (`is_plain_process_start` ve `kinedex-ecosystem` içinde `non_plain_start` olarak işaretlenir).
+  - `win_monitor.rs` içine `Win32_NetworkManagement_IpHelper` (`GetExtendedTcpTable`) kullanan **`SocketTracker`** (`raw-ip-socket:`) ve **`ServiceTracker`** (`service-create:`) eklenip `guest-agent/src/main.rs` içinde `GuestMonitors` yapısıyla birleştirildi.
+- **75 JSON + 4 Korelasyonlu MITRE Kuralı, `--smart-idle` & VM-Siz `replay` (`rules`, `kinedex-orchestrator`, `kinedex-cli`, `kinedex-gui`):**
+  - `rules/default_rules.json` **75 gömülü JSON kuralına** çıkarıldı (`KDX-DYN-070`, `KDX-DYN-071`, `KDX-DYN-072`, `KDX-NET-011`).
+  - Orkestratöre VM gerektirmeyen çevrimdışı **`replay_capture_file`** (`kinedex replay <capture.json> [--output <dir>] [--case-id <id>] [--json]`) ve analiz sonrası ek telemetri beklemesi sağlayan **`--smart-idle <SECS>`** (`Analyze` & `Batch`) + kalıcı GUI `Smart Idle (sn, 0=kapalı)` ayarı eklendi.
+
 ## [1.9.0] - 2026-11-29
 ### Added
 - **ETW PowerShell ScriptBlock / ProcessStop & İsimlendirilmiş Kanal (Named Pipe) İzleme (`kinedex-guest-agent`):**

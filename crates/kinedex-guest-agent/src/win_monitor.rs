@@ -481,12 +481,116 @@ impl NamedPipeTracker {
     }
 }
 
+/// Tracks newly observed non-loopback remote TCP endpoints inside the guest VM via IP Helper.
+pub struct SocketTracker {
+    known: BTreeSet<(u32, String, u16)>,
+}
+
+impl Default for SocketTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SocketTracker {
+    pub fn new() -> Self {
+        Self {
+            known: snapshot_tcp_endpoints().into_iter().collect(),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn from_baseline(baseline: BTreeSet<(u32, String, u16)>) -> Self {
+        Self { known: baseline }
+    }
+
+    pub fn poll_changes(&mut self) -> Vec<TelemetryEvent> {
+        let current: BTreeSet<(u32, String, u16)> = snapshot_tcp_endpoints().into_iter().collect();
+        self.diff_endpoints(&current)
+    }
+
+    pub fn diff_endpoints(
+        &mut self,
+        current: &BTreeSet<(u32, String, u16)>,
+    ) -> Vec<TelemetryEvent> {
+        const MAX_SOCKET_EVENTS_PER_POLL: usize = 32;
+        let mut events = Vec::new();
+        for entry in current {
+            if !self.known.insert(entry.clone()) {
+                continue;
+            }
+            if events.len() < MAX_SOCKET_EVENTS_PER_POLL {
+                let (pid, ip, port) = entry;
+                events.push(TelemetryEvent::new_now(
+                    EventKind::NetworkConnection,
+                    format!("raw-ip-socket: {ip}:{port} pid={pid}"),
+                    TelemetrySource::GuestAgent,
+                ));
+            }
+        }
+        events
+    }
+}
+
+/// Tracks newly registered Windows services under `HKLM\SYSTEM\CurrentControlSet\Services`.
+pub struct ServiceTracker {
+    known: BTreeSet<String>,
+}
+
+impl Default for ServiceTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ServiceTracker {
+    pub fn new() -> Self {
+        Self {
+            known: snapshot_service_names(),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn from_baseline(baseline: BTreeSet<String>) -> Self {
+        Self { known: baseline }
+    }
+
+    pub fn poll_changes(&mut self) -> Vec<TelemetryEvent> {
+        let current = snapshot_service_names();
+        self.diff_services(&current)
+    }
+
+    pub fn diff_services(&mut self, current: &BTreeSet<String>) -> Vec<TelemetryEvent> {
+        const MAX_SERVICE_EVENTS_PER_POLL: usize = 24;
+        let mut events = Vec::new();
+        for name in current {
+            if !self.known.insert(name.clone()) {
+                continue;
+            }
+            if events.len() < MAX_SERVICE_EVENTS_PER_POLL {
+                events.push(TelemetryEvent::new_now(
+                    EventKind::RegistryWrite,
+                    format!("service-create: {name}"),
+                    TelemetrySource::GuestAgent,
+                ));
+            }
+        }
+        events
+    }
+}
+
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod win32_impl {
     use super::ProcessSnapshotEntry;
-    use std::collections::BTreeMap;
-    use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::net::Ipv4Addr;
+    use windows::Win32::Foundation::{
+        CloseHandle, ERROR_INSUFFICIENT_BUFFER, HANDLE, INVALID_HANDLE_VALUE,
+    };
+    use windows::Win32::NetworkManagement::IpHelper::{
+        GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_ALL,
+    };
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
         TH32CS_SNAPPROCESS,
@@ -912,12 +1016,112 @@ mod win32_impl {
             );
         }
     }
+
+    pub fn snapshot_service_names() -> BTreeSet<String> {
+        let mut names = BTreeSet::new();
+        let wide_base: Vec<u16> = r"SYSTEM\CurrentControlSet\Services"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: Read-only enumeration of HKLM service subkey names bounded to 2,048 entries.
+        unsafe {
+            let mut hkey = HKEY::default();
+            if RegOpenKeyExW(
+                HKEY_LOCAL_MACHINE,
+                PCWSTR(wide_base.as_ptr()),
+                0,
+                KEY_READ,
+                &raw mut hkey,
+            )
+            .is_err()
+            {
+                return names;
+            }
+            for idx in 0..2048u32 {
+                let mut sub_buf = [0u16; 256];
+                let mut sub_len = sub_buf.len() as u32;
+                let res = RegEnumKeyExW(
+                    hkey,
+                    idx,
+                    windows::core::PWSTR(sub_buf.as_mut_ptr()),
+                    &raw mut sub_len,
+                    None,
+                    windows::core::PWSTR::null(),
+                    None,
+                    None,
+                );
+                if res.is_err() {
+                    break;
+                }
+                let name = String::from_utf16_lossy(&sub_buf[..sub_len as usize])
+                    .trim()
+                    .to_string();
+                if !name.is_empty() {
+                    names.insert(name);
+                }
+            }
+            let _ = RegCloseKey(hkey);
+        }
+        names
+    }
+
+    pub fn snapshot_tcp_endpoints() -> Vec<(u32, String, u16)> {
+        let mut out = Vec::new();
+        let mut size: u32 = 0;
+        // AF_INET = 2
+        const AF_INET_FAMILY: u32 = 2;
+        // SAFETY: Two-step Win32 GetExtendedTcpTable size query + bounded read inside aligned buffer.
+        unsafe {
+            let first = GetExtendedTcpTable(
+                None,
+                &raw mut size,
+                false,
+                AF_INET_FAMILY,
+                TCP_TABLE_OWNER_PID_ALL,
+                0,
+            );
+            if first != ERROR_INSUFFICIENT_BUFFER.0 || size < std::mem::size_of::<u32>() as u32 {
+                return out;
+            }
+            let capped_bytes = (size as usize).min(1024 * 1024);
+            let word_len = capped_bytes.div_ceil(std::mem::size_of::<MIB_TCPTABLE_OWNER_PID>());
+            let mut buf = vec![MIB_TCPTABLE_OWNER_PID::default(); word_len.max(1)];
+            let mut buf_size = (buf.len() * std::mem::size_of::<MIB_TCPTABLE_OWNER_PID>()) as u32;
+            let rc = GetExtendedTcpTable(
+                Some(buf.as_mut_ptr().cast()),
+                &raw mut buf_size,
+                false,
+                AF_INET_FAMILY,
+                TCP_TABLE_OWNER_PID_ALL,
+                0,
+            );
+            if rc != 0 {
+                return out;
+            }
+            let table_ptr = buf.as_ptr();
+            let count = (*table_ptr).dwNumEntries as usize;
+            let header_bytes = std::mem::size_of::<u32>();
+            let row_bytes = std::mem::size_of::<MIB_TCPROW_OWNER_PID>();
+            let max_rows = (buf_size as usize).saturating_sub(header_bytes) / row_bytes;
+            let rows_ptr = (&raw const (*table_ptr).table).cast::<MIB_TCPROW_OWNER_PID>();
+            let rows = std::slice::from_raw_parts(rows_ptr, count.min(max_rows).min(2048));
+            for row in rows {
+                let ip = Ipv4Addr::from(row.dwRemoteAddr.to_ne_bytes());
+                let port = u16::from_be(row.dwRemotePort as u16);
+                if ip.is_unspecified() || ip.is_loopback() || port == 0 {
+                    continue;
+                }
+                out.push((row.dwOwningPid, ip.to_string(), port));
+            }
+        }
+        out
+    }
 }
 
 #[cfg(not(windows))]
 mod win32_impl {
     use super::ProcessSnapshotEntry;
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
     pub struct JobContainment;
     impl JobContainment {
@@ -934,9 +1138,20 @@ mod win32_impl {
     pub fn read_run_persistence_values() -> BTreeMap<String, String> {
         BTreeMap::new()
     }
+
+    pub fn snapshot_service_names() -> BTreeSet<String> {
+        BTreeSet::new()
+    }
+
+    pub fn snapshot_tcp_endpoints() -> Vec<(u32, String, u16)> {
+        Vec::new()
+    }
 }
 
-pub use win32_impl::{JobContainment, read_run_persistence_values, snapshot_processes};
+pub use win32_impl::{
+    JobContainment, read_run_persistence_values, snapshot_processes, snapshot_service_names,
+    snapshot_tcp_endpoints,
+};
 
 #[cfg(test)]
 mod tests {
@@ -1080,5 +1295,33 @@ mod tests {
 
         // Second poll with unchanged pipe set emits nothing new.
         assert!(tracker.diff_pipes(&next).is_empty());
+    }
+
+    #[test]
+    fn socket_and_service_trackers_emit_new_entries_once() {
+        let mut sock_base = BTreeSet::new();
+        sock_base.insert((100, "192.0.2.1".to_string(), 80));
+        let mut sock_tracker = SocketTracker::from_baseline(sock_base.clone());
+
+        let mut sock_next = sock_base;
+        sock_next.insert((4242, "203.0.113.50".to_string(), 4444));
+        let sock_evs = sock_tracker.diff_endpoints(&sock_next);
+        assert_eq!(sock_evs.len(), 1);
+        assert_eq!(sock_evs[0].kind, EventKind::NetworkConnection);
+        assert_eq!(
+            sock_evs[0].detail,
+            "raw-ip-socket: 203.0.113.50:4444 pid=4242"
+        );
+        assert!(sock_tracker.diff_endpoints(&sock_next).is_empty());
+
+        let svc_base = BTreeSet::from(["RpcSs".to_string()]);
+        let mut svc_tracker = ServiceTracker::from_baseline(svc_base.clone());
+        let mut svc_next = svc_base;
+        svc_next.insert("EvilDropSvc".to_string());
+        let svc_evs = svc_tracker.diff_services(&svc_next);
+        assert_eq!(svc_evs.len(), 1);
+        assert_eq!(svc_evs[0].kind, EventKind::RegistryWrite);
+        assert_eq!(svc_evs[0].detail, "service-create: EvilDropSvc");
+        assert!(svc_tracker.diff_services(&svc_next).is_empty());
     }
 }

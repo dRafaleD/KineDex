@@ -10,7 +10,7 @@ use kinedex_analyzer::{
 };
 use kinedex_ecosystem::{VespDexCaptureV1, discover_ecosystem_tools, validate_vespdex_capture};
 use kinedex_network::{NetworkMode, SinkholeConfig};
-use kinedex_orchestrator::{AnalysisRequest, Orchestrator, OrchestratorEvent};
+use kinedex_orchestrator::{AnalysisRequest, Orchestrator, OrchestratorEvent, replay_capture_file};
 use kinedex_protocol::ExecutionPolicy;
 use kinedex_vm::{
     SandboxPreset, VmBackendKind, VmConfig, probe_hypervisors, verify_vm_prerequisites,
@@ -117,6 +117,8 @@ enum Commands {
         qemu_overlay: bool,
         #[arg(long)]
         timeout: Option<u64>,
+        #[arg(long, value_name = "SECS")]
+        smart_idle: Option<u64>,
         #[arg(long, default_value = "./runs")]
         out: PathBuf,
         #[arg(long)]
@@ -206,6 +208,8 @@ enum Commands {
         qemu_overlay: bool,
         #[arg(long)]
         timeout: Option<u64>,
+        #[arg(long, value_name = "SECS")]
+        smart_idle: Option<u64>,
         #[arg(long, default_value = "./runs")]
         out: PathBuf,
         #[arg(long, default_value = "127.0.0.1:0")]
@@ -250,6 +254,20 @@ enum Commands {
         imphash: Option<String>,
         #[arg(long, default_value_t = 0)]
         min_risk: u8,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Replay and re-analyze an existing standalone capture.json file without a VM
+    Replay {
+        /// Path to an existing capture.json file
+        capture_file: PathBuf,
+        /// Optional output directory for updated reports (defaults to capture parent dir)
+        #[arg(long, short)]
+        output: Option<PathBuf>,
+        /// Optional case identifier override
+        #[arg(long)]
+        case_id: Option<String>,
+        /// Print full analysis report as JSON
         #[arg(long)]
         json: bool,
     },
@@ -323,6 +341,7 @@ async fn main() -> Result<()> {
             qemu_qmp,
             qemu_overlay,
             timeout,
+            smart_idle,
             out,
             case_id,
             listen,
@@ -368,6 +387,7 @@ async fn main() -> Result<()> {
                 },
                 output_dir: out,
                 sinkhole_config,
+                smart_idle_secs: smart_idle.filter(|&s| s > 0),
                 run_vespdex: vespdex || suite,
                 run_banshee: suite,
                 run_asphdex_static: suite,
@@ -637,6 +657,7 @@ async fn main() -> Result<()> {
             qemu_qmp,
             qemu_overlay,
             timeout,
+            smart_idle,
             out,
             listen,
             dns_listen,
@@ -711,6 +732,7 @@ async fn main() -> Result<()> {
                     },
                     output_dir: out.clone(),
                     sinkhole_config: batch_sinkhole.clone(),
+                    smart_idle_secs: smart_idle.filter(|&s| s > 0),
                     run_vespdex: suite,
                     run_banshee: suite,
                     run_asphdex_static: suite,
@@ -848,6 +870,35 @@ async fn main() -> Result<()> {
                 print_search_results(&matches);
             }
         }
+        Commands::Replay {
+            capture_file,
+            output,
+            case_id,
+            json,
+        } => {
+            let report = replay_capture_file(&capture_file, output.as_deref(), case_id.as_deref())?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "[REPLAY] case={} events={} risk={}/100 ({}) findings={}",
+                    report.case_id,
+                    report.total_events,
+                    report.risk_score,
+                    report.verdict,
+                    report.findings.len()
+                );
+                if let Some(dest) = &output {
+                    println!("[REPLAY] report={}", dest.join("report.html").display());
+                }
+                for f in &report.findings {
+                    println!(
+                        "  - [{:?}] {} ({}) — {}",
+                        f.severity, f.rule_id, f.mitre_technique, f.title
+                    );
+                }
+            }
+        }
     }
 
     Ok(())
@@ -967,6 +1018,7 @@ fn build_sinkhole_override(
         }),
         tls_bind_addr: tls_listen
             .or_else(|| (!default_ip.is_loopback()).then(|| SocketAddr::from((default_ip, 443)))),
+        dot_bind_addr: None,
         sinkhole_ip: resolved_sink_ip,
         pcap_path: None,
     })
@@ -1967,5 +2019,56 @@ mod tests {
         assert_eq!(ov.dns_bind_addr, SocketAddr::from(([192, 168, 56, 1], 53)));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_parses_smart_idle_and_replay_flags() {
+        let analyzed = Cli::try_parse_from([
+            "kinedex",
+            "analyze",
+            "Cargo.toml",
+            "--smart-idle",
+            "5",
+            "--timeout",
+            "15",
+        ])
+        .expect("analyze --smart-idle should parse");
+        match analyzed.command {
+            Some(Commands::Analyze {
+                smart_idle,
+                timeout,
+                ..
+            }) => {
+                assert_eq!(smart_idle, Some(5));
+                assert_eq!(timeout, Some(15));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let replayed = Cli::try_parse_from([
+            "kinedex",
+            "replay",
+            "runs/sample/capture.json",
+            "--output",
+            "runs/replayed",
+            "--case-id",
+            "replay_case_1",
+            "--json",
+        ])
+        .expect("replay subcommand should parse");
+        match replayed.command {
+            Some(Commands::Replay {
+                capture_file,
+                output,
+                case_id,
+                json,
+            }) => {
+                assert_eq!(capture_file, PathBuf::from("runs/sample/capture.json"));
+                assert_eq!(output, Some(PathBuf::from("runs/replayed")));
+                assert_eq!(case_id.as_deref(), Some("replay_case_1"));
+                assert!(json);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 }

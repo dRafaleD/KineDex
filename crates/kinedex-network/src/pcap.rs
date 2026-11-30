@@ -1,3 +1,4 @@
+use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -147,6 +148,7 @@ pub struct TlsClientHelloInfo {
     pub alpn_protocols: Vec<String>,
     pub ja3_string: String,
     pub ja3_hash: String,
+    pub ja4_hash: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -167,6 +169,7 @@ pub struct HttpRequestInfo {
     pub content_type: Option<String>,
     pub cookie: Option<String>,
     pub authorization: Option<String>,
+    pub upgrade: Option<String>,
     pub custom_headers: Vec<String>,
     pub body_preview: Option<String>,
 }
@@ -232,6 +235,8 @@ pub fn parse_tls_client_hello(buf: &[u8]) -> Option<TlsClientHelloInfo> {
     let mut curves = Vec::new();
     let mut ec_points = Vec::new();
     let mut alpn_protocols = Vec::new();
+    let mut sig_algs = Vec::new();
+    let mut supported_version: Option<u16> = None;
 
     if let (Some(&ext_hi), Some(&ext_lo)) = (record.get(idx), record.get(idx + 1)) {
         let ext_total = ((ext_hi as usize) << 8) | (ext_lo as usize);
@@ -275,6 +280,13 @@ pub fn parse_tls_client_hello(buf: &[u8]) -> Option<TlsClientHelloInfo> {
                         ec_points.push(u16::from(pt));
                     }
                 }
+            } else if ext_type == 0x000d && ext_len >= 2 {
+                let sig_len = u16::from_be_bytes([ext_body[0], ext_body[1]]) as usize;
+                if let Some(sigs) = ext_body.get(2..2 + sig_len.min(ext_len - 2)) {
+                    for pair in sigs.as_chunks::<2>().0 {
+                        sig_algs.push(u16::from_be_bytes([pair[0], pair[1]]));
+                    }
+                }
             } else if ext_type == 0x0010 && ext_len >= 2 {
                 let list_len = u16::from_be_bytes([ext_body[0], ext_body[1]]) as usize;
                 let mut pos = 2usize;
@@ -293,6 +305,16 @@ pub fn parse_tls_client_hello(buf: &[u8]) -> Option<TlsClientHelloInfo> {
                     }
                     pos += proto_len;
                 }
+            } else if ext_type == 0x002b && ext_len >= 1 {
+                let list_len = ext_body[0] as usize;
+                if let Some(vers) = ext_body.get(1..1 + list_len.min(ext_len - 1)) {
+                    for pair in vers.as_chunks::<2>().0 {
+                        let ver = u16::from_be_bytes([pair[0], pair[1]]);
+                        if !is_tls_grease(ver) && supported_version.is_none_or(|cur| ver > cur) {
+                            supported_version = Some(ver);
+                        }
+                    }
+                }
             }
             idx += ext_len;
         }
@@ -306,6 +328,14 @@ pub fn parse_tls_client_hello(buf: &[u8]) -> Option<TlsClientHelloInfo> {
         join_u16_dash(&ec_points),
     );
     let ja3_hash = md5_hex(ja3_string.as_bytes());
+    let ja4_hash = compute_ja4_hash(
+        supported_version.unwrap_or(tls_version),
+        sni.is_some(),
+        &ciphers,
+        &extension_ids,
+        &sig_algs,
+        alpn_protocols.first().map(String::as_str),
+    );
 
     Some(TlsClientHelloInfo {
         sni,
@@ -315,7 +345,96 @@ pub fn parse_tls_client_hello(buf: &[u8]) -> Option<TlsClientHelloInfo> {
         alpn_protocols,
         ja3_string,
         ja3_hash,
+        ja4_hash,
     })
+}
+
+fn sha256_prefix_12(input: &str) -> String {
+    let digest = Sha256::digest(input.as_bytes());
+    let mut out = String::with_capacity(12);
+    for byte in &digest[..6] {
+        use std::fmt::Write;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+fn compute_ja4_hash(
+    effective_version: u16,
+    has_sni: bool,
+    ciphers: &[u16],
+    extensions: &[u16],
+    sig_algs: &[u16],
+    first_alpn: Option<&str>,
+) -> String {
+    let ver_code = match effective_version {
+        0x0304 => "13",
+        0x0303 => "12",
+        0x0302 => "11",
+        0x0301 => "10",
+        0x0300 => "s3",
+        _ => "00",
+    };
+    let sni_flag = if has_sni { 'd' } else { 'i' };
+    let cipher_cnt = ciphers.len().min(99);
+    let ext_cnt = extensions.len().min(99);
+    let alpn_code = first_alpn
+        .and_then(|proto| {
+            let bytes = proto.as_bytes();
+            let first = *bytes.first()?;
+            let last = *bytes.last()?;
+            (first.is_ascii_alphanumeric() && last.is_ascii_alphanumeric())
+                .then(|| format!("{}{}", first as char, last as char))
+        })
+        .unwrap_or_else(|| "00".to_string());
+
+    let mut sorted_ciphers = ciphers.to_vec();
+    sorted_ciphers.sort_unstable();
+    let ja4_b = if sorted_ciphers.is_empty() {
+        "000000000000".to_string()
+    } else {
+        let csv = sorted_ciphers
+            .iter()
+            .map(|c| format!("{c:04x}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        sha256_prefix_12(&csv)
+    };
+
+    let mut sorted_exts: Vec<u16> = extensions
+        .iter()
+        .copied()
+        .filter(|ext| !matches!(*ext, 0x0000 | 0x0010))
+        .collect();
+    sorted_exts.sort_unstable();
+    let exts_csv = sorted_exts
+        .iter()
+        .map(|ext| format!("{ext:04x}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let ja4_c_input = if exts_csv.is_empty() && sig_algs.is_empty() {
+        String::new()
+    } else if sig_algs.is_empty() {
+        exts_csv
+    } else {
+        let sigs_csv = sig_algs
+            .iter()
+            .map(|sig| format!("{sig:04x}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        if exts_csv.is_empty() {
+            sigs_csv
+        } else {
+            format!("{exts_csv}_{sigs_csv}")
+        }
+    };
+    let ja4_c = if ja4_c_input.is_empty() {
+        "000000000000".to_string()
+    } else {
+        sha256_prefix_12(&ja4_c_input)
+    };
+
+    format!("t{ver_code}{sni_flag}{cipher_cnt:02}{ext_cnt:02}{alpn_code}_{ja4_b}_{ja4_c}")
 }
 
 /// Pure-Rust RFC 1321 MD5 hex digest used for standard JA3 TLS fingerprints.
@@ -422,6 +541,7 @@ pub fn parse_http_request(buf: &[u8]) -> Option<HttpRequestInfo> {
     let mut content_type = None;
     let mut cookie = None;
     let mut authorization = None;
+    let mut upgrade = None;
     let mut custom_headers = Vec::new();
     for line in lines {
         let trimmed = line.trim();
@@ -445,6 +565,8 @@ pub fn parse_http_request(buf: &[u8]) -> Option<HttpRequestInfo> {
                 cookie = Some(clean_http_field(&cleaned, 128));
             } else if lower == "authorization" && authorization.is_none() {
                 authorization = Some(clean_http_field(&cleaned, 128));
+            } else if lower == "upgrade" && upgrade.is_none() {
+                upgrade = Some(clean_http_field(&cleaned, 64));
             } else if lower.starts_with("x-") && custom_headers.len() < 4 && header_name.len() <= 40
             {
                 let safe_name = clean_http_field(header_name, 40);
@@ -471,6 +593,7 @@ pub fn parse_http_request(buf: &[u8]) -> Option<HttpRequestInfo> {
         content_type,
         cookie,
         authorization,
+        upgrade,
         custom_headers,
         body_preview,
     })
@@ -687,6 +810,15 @@ pub fn inspect_raw_tcp_protocol(buf: &[u8]) -> Option<RawProtocolProbe> {
     if buf.is_empty() {
         return None;
     }
+    if buf.starts_with(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n") {
+        return Some(RawProtocolProbe {
+            protocol: "http2",
+            detail: "http2-preface: cleartext h2c client preface".to_string(),
+            target_domain: None,
+            needs_socks5_connect: false,
+            response: b"\x00\x00\x00\x04\x00\x00\x00\x00\x00".to_vec(),
+        });
+    }
     if buf.len() >= 3 && buf[0] == 0x05 && buf[1] >= 1 && usize::from(buf[1]) + 2 <= buf.len() {
         return Some(RawProtocolProbe {
             protocol: "socks5",
@@ -892,6 +1024,23 @@ pub fn build_synthetic_http_response_for_ip(
         )
         .into_bytes();
     }
+    if lower_path.ends_with(".xml") || lower_path.ends_with(".config") {
+        let body = r#"<?xml version="1.0" encoding="utf-8"?><config><status>ok</status></config>"#;
+        return format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes();
+    }
+    if lower_path.ends_with(".ini") || lower_path.ends_with(".inf") || lower_path.ends_with(".cfg")
+    {
+        let body = "[settings]\r\nstatus=ok\r\n";
+        return format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes();
+    }
     b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec()
 }
 
@@ -969,10 +1118,52 @@ mod tests {
         assert_eq!(md5_hex(b"abc"), "900150983cd24fb0d6963f7d28e17f72");
         assert_eq!(info.ja3_hash.len(), 32);
         assert!(info.ja3_hash.chars().all(|c| c.is_ascii_hexdigit()));
+        assert!(
+            info.ja4_hash.starts_with("t12d0104h2_"),
+            "{}",
+            info.ja4_hash
+        );
+        let ja4_parts: Vec<&str> = info.ja4_hash.split('_').collect();
+        assert_eq!(ja4_parts.len(), 3);
+        assert_eq!(ja4_parts[1].len(), 12);
+        assert_eq!(ja4_parts[2].len(), 12);
         assert_eq!(
             build_tls_handshake_failure_alert(info.tls_version),
             [0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28]
         );
+
+        let h2 = inspect_raw_tcp_protocol(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00")
+            .expect("http2 preface probe");
+        assert_eq!(h2.protocol, "http2");
+        assert!(h2.detail.starts_with("http2-preface:"));
+
+        let ws = parse_http_request(
+            b"GET /ws HTTP/1.1\r\nHost: ws.c2.invalid\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+        )
+        .expect("ws http request");
+        assert_eq!(ws.upgrade.as_deref(), Some("websocket"));
+
+        for (path, marker) in [
+            ("/stage.ps1", "sinkhole stub"),
+            ("/cfg.json", "\"status\":\"ok\""),
+            ("/manifest.xml", "<status>ok</status>"),
+            ("/agent.ini", "[settings]"),
+        ] {
+            let reply = build_synthetic_http_response(&HttpRequestInfo {
+                method: "GET".to_string(),
+                path: path.to_string(),
+                host: Some("c2.invalid".to_string()),
+                user_agent: None,
+                content_type: None,
+                cookie: None,
+                authorization: None,
+                upgrade: None,
+                custom_headers: Vec::new(),
+                body_preview: None,
+            });
+            let text = String::from_utf8_lossy(&reply);
+            assert!(text.contains(marker), "{path}: {text}");
+        }
     }
 
     #[test]

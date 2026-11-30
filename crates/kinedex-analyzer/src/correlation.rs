@@ -1,0 +1,592 @@
+use crate::ioc::{ExtractedIocs, is_likely_dga_domain};
+use crate::pe::shannon_entropy;
+use crate::scoring::{BehavioralFinding, Severity};
+use kinedex_protocol::{EventKind, TelemetryEvent, TelemetrySource};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Dynamic execution telemetry profile derived from live sandbox runtime events.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DynamicProfile {
+    pub observed_span_secs: u64,
+    pub max_idle_gap_secs: u64,
+    pub child_process_count: usize,
+    pub max_process_tree_depth: usize,
+    pub etw_events: usize,
+    pub agent_events: usize,
+    pub hook_events: usize,
+    pub net_sink_events: usize,
+    pub sim_events: usize,
+}
+
+pub(crate) fn is_plain_process_start(ev: &TelemetryEvent) -> bool {
+    ev.kind == EventKind::ProcessStart
+        && !ev.detail.starts_with("image-load: ")
+        && !ev.detail.starts_with("amsi-scan: ")
+        && !ev.detail.starts_with("ps-scriptblock: ")
+        && !ev.detail.starts_with("ps-module: ")
+        && !ev.detail.starts_with("process-stop: ")
+}
+
+fn compute_tree_depth(guid: &str, parents: &BTreeMap<&str, Option<&str>>) -> usize {
+    let mut depth = 1usize;
+    let mut cur = guid;
+    let mut seen = BTreeSet::new();
+    seen.insert(cur);
+    while let Some(Some(parent)) = parents.get(cur) {
+        if !parents.contains_key(parent) || !seen.insert(*parent) {
+            break;
+        }
+        depth += 1;
+        cur = *parent;
+    }
+    depth
+}
+
+/// Compute live runtime telemetry statistics (`DynamicProfile`) purely from sandbox events.
+pub fn build_dynamic_profile(events: &[TelemetryEvent]) -> Option<DynamicProfile> {
+    if events.is_empty() {
+        return None;
+    }
+
+    let mut timestamps = Vec::with_capacity(events.len());
+    let mut etw_events = 0usize;
+    let mut agent_events = 0usize;
+    let mut hook_events = 0usize;
+    let mut net_sink_events = 0usize;
+    let mut sim_events = 0usize;
+    let mut plain_proc_starts = 0usize;
+    let mut parents: BTreeMap<&str, Option<&str>> = BTreeMap::new();
+
+    for ev in events {
+        if let Ok(dt) = time::OffsetDateTime::parse(
+            &ev.timestamp,
+            &time::format_description::well_known::Rfc3339,
+        ) {
+            timestamps.push(dt.unix_timestamp());
+        }
+        match ev.origin {
+            TelemetrySource::GuestEtw => etw_events += 1,
+            TelemetrySource::GuestAgent => agent_events += 1,
+            TelemetrySource::GuestHook => hook_events += 1,
+            TelemetrySource::HostNetworkSink => net_sink_events += 1,
+            TelemetrySource::Simulator => sim_events += 1,
+        }
+        if is_plain_process_start(ev) {
+            plain_proc_starts += 1;
+            if let Some(guid) = ev.process_guid.as_deref() {
+                parents.insert(guid, ev.parent_process_guid.as_deref());
+            }
+        }
+    }
+
+    timestamps.sort_unstable();
+    let observed_span_secs = match (timestamps.first(), timestamps.last()) {
+        (Some(first), Some(last)) if last > first => (last - first) as u64,
+        _ => 0,
+    };
+    let max_idle_gap_secs = timestamps
+        .windows(2)
+        .filter_map(|w| (w[1] > w[0]).then_some((w[1] - w[0]) as u64))
+        .max()
+        .unwrap_or(0);
+
+    let guid_child_count = parents
+        .values()
+        .filter(|p| p.is_some_and(|pg| parents.contains_key(pg)))
+        .count();
+    let child_process_count = guid_child_count.max(plain_proc_starts.saturating_sub(1));
+    let max_process_tree_depth = if !parents.is_empty() {
+        parents
+            .keys()
+            .map(|guid| compute_tree_depth(guid, &parents))
+            .max()
+            .unwrap_or(1)
+    } else if plain_proc_starts > 0 {
+        1
+    } else {
+        0
+    };
+
+    Some(DynamicProfile {
+        observed_span_secs,
+        max_idle_gap_secs,
+        child_process_count,
+        max_process_tree_depth,
+        etw_events,
+        agent_events,
+        hook_events,
+        net_sink_events,
+        sim_events,
+    })
+}
+
+fn extract_executable_basename(cmd: &str) -> String {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let exe_token = if let Some(rest) = trimmed.strip_prefix('"') {
+        rest.split('"').next().unwrap_or(rest)
+    } else {
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(pos) = lower.find(".exe") {
+            &trimmed[..pos + 4]
+        } else {
+            trimmed.split_whitespace().next().unwrap_or(trimmed)
+        }
+    };
+    exe_token
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(exe_token)
+        .trim_matches(['"', '\''])
+        .to_ascii_lowercase()
+}
+
+fn contains_path_token(haystack_lower: &str, needle_lower: &str) -> bool {
+    if needle_lower.len() < 6 {
+        return false;
+    }
+    let bytes = haystack_lower.as_bytes();
+    let n_bytes = needle_lower.as_bytes();
+    if bytes.len() < n_bytes.len() {
+        return false;
+    }
+    for (idx, w) in bytes.windows(n_bytes.len()).enumerate() {
+        if w != n_bytes {
+            continue;
+        }
+        let left_ok = idx == 0
+            || matches!(
+                bytes[idx - 1],
+                b'\\' | b'/' | b' ' | b'\t' | b'"' | b'\'' | b',' | b'='
+            );
+        let right_idx = idx + n_bytes.len();
+        let right_ok = right_idx == bytes.len()
+            || matches!(
+                bytes[right_idx],
+                b' ' | b'\t' | b'"' | b'\'' | b',' | b'|' | b';'
+            );
+        if left_ok && right_ok {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn correlate_dynamic_sequences(
+    events: &[TelemetryEvent],
+    profile: Option<&DynamicProfile>,
+) -> Vec<BehavioralFinding> {
+    const EXEC_EXTENSIONS: &[&str] = &[
+        "exe", "dll", "sys", "ps1", "bat", "cmd", "vbs", "js", "jse", "wsf", "hta", "lnk", "scr",
+        "msi", "cpl",
+    ];
+    const INITIAL_ACCESS_PARENTS: &[&str] = &[
+        "winword.exe",
+        "excel.exe",
+        "powerpnt.exe",
+        "outlook.exe",
+        "onenote.exe",
+        "msaccess.exe",
+        "acrord32.exe",
+        "acrobat.exe",
+        "foxitpdfreader.exe",
+        "msedge.exe",
+        "chrome.exe",
+        "firefox.exe",
+        "wscript.exe",
+        "cscript.exe",
+        "mshta.exe",
+        "hh.exe",
+    ];
+    const LOLBIN_OR_SHELL_CHILDREN: &[&str] = &[
+        "powershell.exe",
+        "pwsh.exe",
+        "cmd.exe",
+        "rundll32.exe",
+        "regsvr32.exe",
+        "mshta.exe",
+        "certutil.exe",
+        "bitsadmin.exe",
+        "wmic.exe",
+        "cscript.exe",
+        "wscript.exe",
+        "csc.exe",
+        "msbuild.exe",
+        "curl.exe",
+    ];
+    const RUNTIME_EVASION_PROBES: &[&str] = &[
+        "win32_bios",
+        "win32_computersystem",
+        "hardware\\acpi",
+        "hardware\\description\\system\\bios",
+        "vboxservice",
+        "vboxguest",
+        "sbiedll",
+        "vmtoolsd",
+        "qemu-ga",
+    ];
+
+    let mut findings = Vec::new();
+    let mut dropped: Vec<(usize, String, String)> = Vec::new();
+    let mut proc_by_guid: BTreeMap<&str, (String, &str)> = BTreeMap::new();
+
+    for (idx, ev) in events.iter().enumerate() {
+        if ev.kind == EventKind::FileWrite
+            && !ev.detail.starts_with("ransomware-burst:")
+            && !ev.detail.starts_with("named-pipe:")
+        {
+            let raw_path = ev
+                .detail
+                .split(" [sha256=")
+                .next()
+                .unwrap_or(&ev.detail)
+                .trim()
+                .trim_matches('"');
+            let lower = raw_path.to_ascii_lowercase();
+            let leaf = lower
+                .rsplit(['\\', '/'])
+                .next()
+                .unwrap_or(lower.as_str())
+                .to_string();
+            let ext = leaf.rsplit('.').next().unwrap_or("");
+            if EXEC_EXTENSIONS.contains(&ext) && !lower.is_empty() {
+                dropped.push((idx, lower, leaf));
+            }
+        } else if is_plain_process_start(ev)
+            && let Some(guid) = ev.process_guid.as_deref()
+        {
+            let base = extract_executable_basename(&ev.detail);
+            if !base.is_empty() {
+                proc_by_guid.insert(guid, (base, ev.detail.as_str()));
+            }
+        }
+    }
+
+    let mut drop_exec_evidence = Vec::new();
+    let mut escalation_evidence = Vec::new();
+    let mut evasion_evidence = Vec::new();
+    let mut ransomware_burst_hits = Vec::new();
+    let mut shadow_inhibit_hits = Vec::new();
+
+    if let Some(p) = profile
+        && p.max_idle_gap_secs >= 15
+    {
+        evasion_evidence.push(format!(
+            "Runtime telemetry stall gap: {}s idle between live events",
+            p.max_idle_gap_secs
+        ));
+    }
+
+    for (exec_idx, ev) in events.iter().enumerate() {
+        let lower = ev.detail.to_ascii_lowercase();
+        if ev.kind == EventKind::ProcessStart
+            && !ev.detail.starts_with("amsi-scan: ")
+            && !ev.detail.starts_with("ps-module: ")
+            && !ev.detail.starts_with("process-stop: ")
+        {
+            for (write_idx, full_path, leaf) in &dropped {
+                if exec_idx <= *write_idx {
+                    continue;
+                }
+                let matched = (full_path.len() >= 8 && lower.contains(full_path))
+                    || contains_path_token(&lower, leaf);
+                if matched {
+                    let item = format!("Dropped '{leaf}' -> executed in '{}'", ev.detail);
+                    if !drop_exec_evidence.contains(&item) {
+                        drop_exec_evidence.push(item);
+                    }
+                    break;
+                }
+            }
+        }
+
+        if is_plain_process_start(ev)
+            && let Some(parent_guid) = ev.parent_process_guid.as_deref()
+            && let Some((parent_base, _)) = proc_by_guid.get(parent_guid)
+        {
+            let child_base = extract_executable_basename(&ev.detail);
+            if *parent_base != child_base
+                && INITIAL_ACCESS_PARENTS.contains(&parent_base.as_str())
+                && LOLBIN_OR_SHELL_CHILDREN.contains(&child_base.as_str())
+            {
+                let item = format!("{parent_base} -> {child_base} ({})", ev.detail);
+                if !escalation_evidence.contains(&item) {
+                    escalation_evidence.push(item);
+                }
+            }
+        }
+
+        if RUNTIME_EVASION_PROBES.iter().any(|kw| lower.contains(kw))
+            && !evasion_evidence.contains(&ev.detail)
+        {
+            evasion_evidence.push(ev.detail.clone());
+        }
+
+        if ev.kind == EventKind::FileWrite && lower.starts_with("ransomware-burst:") {
+            ransomware_burst_hits.push(ev.detail.clone());
+        }
+        if ev.kind == EventKind::ProcessStart
+            && !ev.detail.starts_with("process-stop: ")
+            && ((lower.contains("vssadmin") && lower.contains("delete"))
+                || (lower.contains("wbadmin") && lower.contains("delete"))
+                || (lower.contains("bcdedit") && lower.contains("recoveryenabled"))
+                || lower.contains("win32_shadowcopy")
+                || (lower.contains("wmic") && lower.contains("shadowcopy")))
+            && !shadow_inhibit_hits.contains(&ev.detail)
+        {
+            shadow_inhibit_hits.push(ev.detail.clone());
+        }
+    }
+
+    if !drop_exec_evidence.is_empty() {
+        findings.push(BehavioralFinding {
+            rule_id: "KDX-DYN-062".to_string(),
+            title: "Drop-and-Execute Çalışma Zamanı Yürütme Zinciri".to_string(),
+            mitre_technique: "T1204.002 (Malicious File)".to_string(),
+            severity: Severity::Critical,
+            evidence: drop_exec_evidence,
+        });
+    }
+    if !escalation_evidence.is_empty() {
+        findings.push(BehavioralFinding {
+            rule_id: "KDX-DYN-063".to_string(),
+            title: "Süreç Soyu Tırmanması (Belge / Tarayıcı / Betik -> Kabuk / LOLBin)".to_string(),
+            mitre_technique: "T1204 (User Execution)".to_string(),
+            severity: Severity::High,
+            evidence: escalation_evidence,
+        });
+    }
+    if !evasion_evidence.is_empty() {
+        findings.push(BehavioralFinding {
+            rule_id: "KDX-DYN-064".to_string(),
+            title: "Çalışma Zamanı Uyku Geciktirme veya Anti-Sandbox Probu".to_string(),
+            mitre_technique: "T1497.003 (Time Based Evasion)".to_string(),
+            severity: Severity::Medium,
+            evidence: evasion_evidence,
+        });
+    }
+    if !ransomware_burst_hits.is_empty() && !shadow_inhibit_hits.is_empty() {
+        let mut combined_ev = ransomware_burst_hits;
+        combined_ev.extend(shadow_inhibit_hits);
+        findings.push(BehavioralFinding {
+            rule_id: "KDX-DYN-069".to_string(),
+            title:
+                "Fidye Yazılımı Patlaması + Gölge Kopya / Kurtarma Devre Dışı Bırakma Korelasyonu"
+                    .to_string(),
+            mitre_technique: "T1486 (Data Encrypted for Impact)".to_string(),
+            severity: Severity::Critical,
+            evidence: combined_ev,
+        });
+    }
+
+    findings
+}
+
+pub(crate) fn detect_network_correlations(
+    iocs: &ExtractedIocs,
+    events: &[TelemetryEvent],
+) -> Vec<BehavioralFinding> {
+    let mut findings = Vec::new();
+
+    let dga_hits: Vec<String> = iocs
+        .domains
+        .iter()
+        .filter(|d| is_likely_dga_domain(d))
+        .cloned()
+        .collect();
+    if !dga_hits.is_empty() {
+        findings.push(BehavioralFinding {
+            rule_id: "KDX-NET-002".to_string(),
+            title: "Algoritmik (DGA) Alan Adı İletişim Girişimi".to_string(),
+            mitre_technique: "T1568.002 (Domain Generation Algorithms)".to_string(),
+            severity: Severity::High,
+            evidence: dga_hits,
+        });
+    }
+
+    let mut net_total = 0usize;
+    let mut net_entries: BTreeMap<(bool, &str), Vec<Option<f64>>> = BTreeMap::new();
+    for ev in events {
+        if matches!(ev.kind, EventKind::DnsQuery | EventKind::NetworkConnection) {
+            net_total += 1;
+            let is_dns = ev.kind == EventKind::DnsQuery;
+            let secs = time::OffsetDateTime::parse(
+                &ev.timestamp,
+                &time::format_description::well_known::Rfc3339,
+            )
+            .ok()
+            .map(|dt| dt.unix_timestamp_nanos() as f64 / 1_000_000_000.0);
+            net_entries
+                .entry((is_dns, ev.detail.as_str()))
+                .or_default()
+                .push(secs);
+        }
+    }
+    if net_total >= 5 {
+        let mut repeated = Vec::new();
+        for ((is_dns, detail), raw_times) in net_entries {
+            let count = raw_times.len();
+            if count < 3 {
+                continue;
+            }
+            let prefix = if is_dns { "DNS" } else { "NET" };
+            let mut times: Vec<f64> = raw_times.into_iter().flatten().collect();
+            times.sort_by(|a, b| a.total_cmp(b));
+            let deltas: Vec<f64> = times
+                .windows(2)
+                .filter_map(|w| {
+                    let dt = w[1] - w[0];
+                    (dt > 0.05).then_some(dt)
+                })
+                .collect();
+            if deltas.len() >= 2 {
+                let mean = deltas.iter().sum::<f64>() / (deltas.len() as f64);
+                let variance = deltas.iter().map(|dt| (dt - mean).powi(2)).sum::<f64>()
+                    / (deltas.len() as f64);
+                let jitter_pct = if mean > 0.0 {
+                    (variance.sqrt() / mean) * 100.0
+                } else {
+                    0.0
+                };
+                if jitter_pct <= 35.0 {
+                    repeated.push(format!(
+                        "{prefix}: {detail} (x{count}, mean={mean:.1}s jitter={jitter_pct:.1}%)"
+                    ));
+                }
+            } else {
+                repeated.push(format!("{prefix}: {detail} (x{count})"));
+            }
+        }
+        if !repeated.is_empty() {
+            findings.push(BehavioralFinding {
+                rule_id: "KDX-NET-003".to_string(),
+                title: "Tekrarlayan C2 Beaconing / Periyodik Ağ İletişimi".to_string(),
+                mitre_technique: "T1071 (Application Layer Protocol)".to_string(),
+                severity: Severity::Medium,
+                evidence: repeated,
+            });
+        }
+    }
+
+    let mut exfil_hits = Vec::new();
+    for ev in events {
+        if ev.kind == EventKind::DnsQuery {
+            let left = ev.detail.trim().split('.').next().unwrap_or("");
+            if ev.detail.len() >= 48 && left.len() >= 28 && shannon_entropy(left.as_bytes()) >= 3.5
+            {
+                let item = format!("DNS Tunneling: {}", ev.detail);
+                if !exfil_hits.contains(&item) {
+                    exfil_hits.push(item);
+                }
+            }
+        } else if ev.kind == EventKind::NetworkConnection {
+            let is_txt = ev.detail.starts_with("dns-qtype:TXT:");
+            let is_post_body = ev.detail.starts_with("http POST ") && ev.detail.contains("; body=");
+            if (is_txt || is_post_body) && !exfil_hits.contains(&ev.detail) {
+                exfil_hits.push(ev.detail.clone());
+            }
+        }
+    }
+    if !exfil_hits.is_empty() {
+        findings.push(BehavioralFinding {
+            rule_id: "KDX-NET-004".to_string(),
+            title: "Şüpheli DNS Tüneli / HTTP Veri Sızdırma (Exfiltration)".to_string(),
+            mitre_technique: "T1048 (Exfiltration Over Alternative Protocol)".to_string(),
+            severity: Severity::High,
+            evidence: exfil_hits,
+        });
+    }
+
+    let mut proxy_or_raw_c2_hits = Vec::new();
+    for ev in events {
+        if ev.kind == EventKind::DnsQuery && ev.detail.to_ascii_lowercase().ends_with(".onion") {
+            let item = format!("Tor Onion DNS: {}", ev.detail);
+            if !proxy_or_raw_c2_hits.contains(&item) {
+                proxy_or_raw_c2_hits.push(item);
+            }
+        } else if ev.kind == EventKind::NetworkConnection {
+            let lower = ev.detail.to_ascii_lowercase();
+            let is_proxy_or_raw = ["socks4:", "socks5:", "smtp:", "ftp:", "irc:", "bin:"]
+                .iter()
+                .any(|p| lower.starts_with(p));
+            if is_proxy_or_raw && !proxy_or_raw_c2_hits.contains(&ev.detail) {
+                proxy_or_raw_c2_hits.push(ev.detail.clone());
+            }
+        }
+    }
+    if !proxy_or_raw_c2_hits.is_empty() {
+        findings.push(BehavioralFinding {
+            rule_id: "KDX-NET-006".to_string(),
+            title: "SOCKS Proxy / Ham C2 / Tor & SMTP Veri Kanalı Tespiti".to_string(),
+            mitre_technique: "T1090 (Proxy)".to_string(),
+            severity: Severity::High,
+            evidence: proxy_or_raw_c2_hits,
+        });
+    }
+
+    findings
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn net_event(ts: &str, detail: &str) -> TelemetryEvent {
+        TelemetryEvent {
+            timestamp: ts.to_string(),
+            kind: EventKind::NetworkConnection,
+            detail: detail.to_string(),
+            origin: TelemetrySource::HostNetworkSink,
+            process_guid: None,
+            parent_process_guid: None,
+            pid: None,
+            ppid: None,
+        }
+    }
+
+    #[test]
+    fn statistical_beacon_detector_flags_periodic_callbacks_with_mean_and_jitter() {
+        let events = vec![
+            net_event("2026-11-29T10:00:00Z", "http GET http://c2.invalid/ping"),
+            net_event("2026-11-29T10:00:10Z", "http GET http://c2.invalid/ping"),
+            net_event("2026-11-29T10:00:21Z", "http GET http://c2.invalid/ping"),
+            net_event("2026-11-29T10:00:30Z", "http GET http://c2.invalid/ping"),
+            net_event("2026-11-29T10:00:40Z", "http GET http://c2.invalid/ping"),
+        ];
+        let findings = detect_network_correlations(&ExtractedIocs::default(), &events);
+        let beacon = findings
+            .iter()
+            .find(|f| f.rule_id == "KDX-NET-003")
+            .expect("periodic beacon flagged");
+        assert!(
+            beacon.evidence[0].contains("mean=10.0s"),
+            "{:?}",
+            beacon.evidence
+        );
+        assert!(
+            beacon.evidence[0].contains("jitter="),
+            "{:?}",
+            beacon.evidence
+        );
+    }
+
+    #[test]
+    fn statistical_beacon_detector_ignores_high_jitter_irregular_traffic() {
+        let events = vec![
+            net_event("2026-11-29T10:00:00Z", "http GET http://cdn.invalid/asset"),
+            net_event("2026-11-29T10:00:01Z", "http GET http://cdn.invalid/asset"),
+            net_event("2026-11-29T10:01:40Z", "http GET http://cdn.invalid/asset"),
+            net_event("2026-11-29T10:01:41Z", "http GET http://cdn.invalid/asset"),
+            net_event("2026-11-29T10:05:00Z", "http GET http://cdn.invalid/asset"),
+        ];
+        let findings = detect_network_correlations(&ExtractedIocs::default(), &events);
+        assert!(
+            !findings.iter().any(|f| f.rule_id == "KDX-NET-003"),
+            "irregular traffic should not trigger beacon rule: {findings:?}"
+        );
+    }
+}

@@ -212,7 +212,7 @@ mod tests {
     #[test]
     fn embedded_rules_parse_and_detect_ransomware_lolbins() {
         let rules = load_rules(None);
-        assert!(rules.len() >= 71);
+        assert!(rules.len() >= 75);
         let unique_ids: std::collections::BTreeSet<&str> =
             rules.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(unique_ids.len(), rules.len());
@@ -438,6 +438,26 @@ mod tests {
                 "dns-exfil: 616263.evil.test -> decoded='abc'",
                 TelemetrySource::HostNetworkSink,
             ),
+            TelemetryEvent::new_now(
+                EventKind::ProcessStart,
+                "ps-module: CommandInvocation(Invoke-WebRequest): http://c2.invalid/stage.ps1",
+                TelemetrySource::GuestEtw,
+            ),
+            TelemetryEvent::new_now(
+                EventKind::RegistryWrite,
+                "service-create: EvilDropSvc",
+                TelemetrySource::GuestAgent,
+            ),
+            TelemetryEvent::new_now(
+                EventKind::NetworkConnection,
+                "raw-ip-socket: 203.0.113.50:4444 pid=1234",
+                TelemetrySource::GuestAgent,
+            ),
+            TelemetryEvent::new_now(
+                EventKind::NetworkConnection,
+                "ws-upgrade: ws.c2.invalid/channel (127.0.0.1:80)",
+                TelemetrySource::HostNetworkSink,
+            ),
         ];
 
         let findings = evaluate_dynamic_rules(&rules, &events);
@@ -485,6 +505,10 @@ mod tests {
         assert!(ids.contains(&"KDX-DYN-068"));
         assert!(ids.contains(&"KDX-NET-009"));
         assert!(ids.contains(&"KDX-NET-010"));
+        assert!(ids.contains(&"KDX-DYN-070"));
+        assert!(ids.contains(&"KDX-DYN-071"));
+        assert!(ids.contains(&"KDX-DYN-072"));
+        assert!(ids.contains(&"KDX-NET-011"));
         let vss = findings
             .iter()
             .find(|f| f.rule_id == "KDX-DYN-004")

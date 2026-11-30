@@ -5,7 +5,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/Rust-2024_Edition-000000?style=flat-square&logo=rust&logoColor=white" alt="Rust 2024">
   <img src="https://img.shields.io/badge/Platform-Windows_x64-0078D6?style=flat-square&logo=windows&logoColor=white" alt="Windows x64">
-  <img src="https://img.shields.io/badge/Version-1.9.0-28ff73?style=flat-square" alt="Version 1.9.0">
+  <img src="https://img.shields.io/badge/Version-2.0.0-28ff73?style=flat-square" alt="Version 2.0.0">
   <img src="https://img.shields.io/badge/License-ISC-blue?style=flat-square" alt="License: ISC">
 </p>
 
@@ -27,18 +27,23 @@
 crates/
 ├── kinedex-protocol     # Host <-> Guest IPC çerçeveleri, olay şemaları, BMP kare, DroppedArtifact ve ConsoleOutput aktarımı
 ├── kinedex-ecosystem    # VespDex v1 Capture doğrulama/özetleme (`--validate`, `VespDexBehaviorSummary`) ve Dex Ekosistemi (`AsphDex` / `Banshee`) köprüsü
-├── kinedex-analyzer     # Modüler saf Rust (`lnk.rs`, `pe.rs`, `report_html.rs`, `export.rs`, `rules.rs`) analizör, DynamicProfile, 71 JSON + 4 korelasyon MITRE kuralı, SARIF
+├── kinedex-analyzer     # Modüler saf Rust (`lnk.rs`, `pe.rs`, `scoring.rs`, `ioc.rs`, `correlation.rs`, `report_html.rs`, `export.rs`, `rules.rs`) analizör, DynamicProfile, 75 JSON + 4 korelasyon MITRE kuralı, SARIF
 ├── kinedex-vm           # VmBackend trait'i (Hyper-V, QEMU `guestfwd`/-snapshot/QMP, VirtualBox, DryRun), SandboxPreset profilleri ve ağ izolasyonu ön-kontrolü
-├── kinedex-network      # İzole VM Sinkhole (DNS/DoH :53/:80, HTTP/NCSI :80, TLS :443), PCAP, DNS exfil çözümü, Port Sweep, Cleartext Cred, TLS ALPN/JA3/SNI, SOCKS/RDP/SMB/SSH
-├── kinedex-orchestrator # Analiz yaşam döngüsü, otomatik VM Host IP sinkhole yönlendirmesi, karantina (`manifest.json`), `console-output.log` & iptal
-├── kinedex-guest-agent  # Windows VM içinde ETW (Process/ProcessStop/ImageLoad/AMSI/PowerShell ScriptBlock/File/Reg/Net/DNS), NamedPipeTracker, Win32 Job, stdout/stderr, persistence
-├── kinedex-cli          # Tehdit avı CLI (`triage`, `batch --sarif`, `rules --tactic`, `--dns-listen`/`--sinkhole-ip`, `search`, `diff`, `export --format sarif|all`, `doctor --json`)
-└── kinedex-gui          # Native DX12 masaüstü kontrol paneli (`eframe` + `wgpu`, TR/EN, 4 tema, YARA/Sigma/SARIF önizleme modalı, AsphDex --behavior korelasyonu)
+├── kinedex-network      # İzole VM Sinkhole (DNS/DoH/DoT :53/:80/:853, HTTP/h2c/WS/NCSI :80, TLS :443), PCAP, DNS exfil çözümü, Port Sweep, Cleartext Cred, TLS ALPN/JA3/JA4/SNI, SOCKS/RDP/SMB/SSH
+├── kinedex-orchestrator # Analiz yaşam döngüsü, `--smart-idle`, VM-siz `replay`, otomatik VM Host IP sinkhole yönlendirmesi, karantina (`manifest.json`), `console-output.log` & iptal
+├── kinedex-guest-agent  # Windows VM içinde ETW (Process/ProcessStop/ImageLoad/AMSI/PowerShell 4103 & 4104/File/Reg/Net/DNS), SocketTracker, ServiceTracker, NamedPipeTracker, Win32 Job, stdout/stderr
+├── kinedex-cli          # Tehdit avı CLI (`triage`, `analyze --smart-idle`, `replay`, `batch --sarif`, `rules --tactic`, `--dns-listen`/`--sinkhole-ip`, `search`, `diff`, `export --format sarif|all`, `doctor --json`)
+└── kinedex-gui          # Native DX12 masaüstü kontrol paneli (`eframe` + `wgpu`, TR/EN, 4 tema, `Smart Idle`, YARA/Sigma/SARIF önizleme modalı, AsphDex --behavior korelasyonu)
 ```
 
 ---
 
-## Öne Çıkan Özellikler (`v1.9.0`)
+## Öne Çıkan Özellikler (`v2.0.0`)
+
+- **Modüler Saf Rust Analizör, İstatistiksel C2 Beaconing & 75 + 4 MITRE Kuralı (`kinedex-analyzer`, `rules`):** `#![forbid(unsafe_code)]` altında `scoring.rs`, `ioc.rs` ve `correlation.rs` alt modüllerine ayrılan motor; `ExtractedIocs::ja4_hashes`, `mean_interval_secs`/`jitter_pct <= 35%` istatistiksel `KDX-NET-003` C2 beacon algılaması ve `KDX-DYN-070..072`, `KDX-NET-011` dahil **75 gömülü JSON + 4 korelasyon kuralı** sunar.
+- **FoxIO TLS JA4, DoT Sinkhole, HTTP/2 `h2c` & WebSocket (`kinedex-network`):** `sha2::Sha256` ile **FoxIO JA4** parmak izi, HTTP/2 ön söz (`http2-preface:`), `.xml`/`.ini` sentetik payload yanıtları, WebSocket `Upgrade` (`ws-upgrade:`) ve opsiyonel **DNS-over-TLS (`DoT`)** TCP dinleyicisi yakalanır.
+- **ETW PowerShell 4103 Modül Günlüğü, `SocketTracker` & `ServiceTracker` (`kinedex-guest-agent`):** Konuk VM üzerinde `GUID_POWERSHELL` Event ID `4103` (`ps-module:`), `GetExtendedTcpTable` tabanlı aktif ağ soketi takibi (`raw-ip-socket:`) ve `Services` kayıt defteri izleme (`service-create:`) eklenmiştir.
+- **VM-Siz Çevrimdışı `replay` & `--smart-idle` (`kinedex-orchestrator`, `kinedex-cli`, `kinedex-gui`):** Mevcut VespDex `capture.json` dosyaları `kinedex replay <capture.json> [--output <dir>] [--json]` ile VM başlatılmadan yeniden analiz edilebilir; `--smart-idle <SECS>` (ve GUI *Smart Idle* sürgüsü) dinamik oturum kapanışında ek gözlem penceresi sağlar.
 
 - **ETW PowerShell `ScriptBlock` / `ProcessStop`, `NamedPipeTracker` & Ağ Exfil/Sweep Derinliği (`kinedex-guest-agent`, `kinedex-network`):** `GUID_POWERSHELL` (`4104` -> `ps-scriptblock:`) ve `ProcessStop` (`2`) ETW yakalamaları; temel sistem kanallarını dışlayan konuk VM **`NamedPipeTracker`** (`named-pipe: \\.\pipe\...`); DNS hex/base64url alt alan exfiltration çözümü (`dns-exfil:`), çoklu hedef **`SweepTracker`** (`port-sweep:`) ve açık metin HTTP/FTP/SMTP kimlik yakalama (`net-cred-exfil:`).
 - **71 JSON + 4 Korelasyonlu MITRE Kuralı & Derin 4'lü Ekosistem Korelasyonu (`kinedex-analyzer`, `kinedex-ecosystem`, `kinedex-orchestrator`, `kinedex-cli`, `kinedex-gui`):** `KDX-DYN-066..069` (`ps-scriptblock:`, `named-pipe:`, ETW güvenlik süreci `process-stop:`, `ransomware-burst:` + gölge kopya silme korelasyonu) ve `KDX-NET-009..010` eklendi; `VespDex` (`--validate`, `VespDexBehaviorSummary`), `Banshee` (`behavior v1`) ve `AsphDex` (`--behavior` bağlı durum bilgisi) tüm rapor, HTML/Markdown çıktısı ve GUI/CLI özetlerine taşındı.
@@ -117,7 +122,10 @@ powershell -ExecutionPolicy Bypass -File .\scripts\setup-hyperv-sandbox.ps1 -Dry
 # Masaüstü GUI'yi başlat
 .\target\release\kinedex-gui.exe
 
-# Taşınabilir Windows x64 release arşivi üret (target/dist/KineDex-1.8.0-windows-x64.zip)
+# Mevcut bir capture.json dosyasını VM başlatmadan yeniden analiz et (offline replay)
+.\target\release\kinedex.exe replay .\runs\<case_id>\capture.json --json
+
+# Taşınabilir Windows x64 release arşivi üret (target/dist/KineDex-2.0.0-windows-x64.zip)
 powershell -ExecutionPolicy Bypass -File .\scripts\package-windows.ps1
 ```
 

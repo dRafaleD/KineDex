@@ -20,7 +20,7 @@ use tokio::process::Command;
 use tokio::sync::mpsc;
 use win_monitor::{
     DirectoryWriteTracker, JobContainment, NamedPipeTracker, ProcessTreeTracker,
-    RegistryRunTracker, default_watch_dirs, snapshot_processes,
+    RegistryRunTracker, ServiceTracker, SocketTracker, default_watch_dirs, snapshot_processes,
 };
 
 #[derive(Debug, Parser)]
@@ -191,10 +191,6 @@ async fn execute_staged_sample(
     frame_tx: mpsc::Sender<WireMessage>,
     reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
 ) -> (Option<i32>, bool, Option<String>) {
-    let mut dir_tracker = DirectoryWriteTracker::new(default_watch_dirs(staging_dir));
-    let mut reg_tracker = RegistryRunTracker::new();
-    let mut pipe_tracker = NamedPipeTracker::new();
-
     let (mut cmd, display_cmdline) = build_guest_sample_command(sample_path, &policy.args);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -222,7 +218,14 @@ async fn execute_staged_sample(
         None
     };
 
-    let mut proc_tracker = ProcessTreeTracker::new(root_pid, root_guid.to_string());
+    let mut monitors = GuestMonitors {
+        proc_tracker: ProcessTreeTracker::new(root_pid, root_guid.to_string()),
+        dir_tracker: DirectoryWriteTracker::new(default_watch_dirs(staging_dir)),
+        reg_tracker: RegistryRunTracker::new(),
+        pipe_tracker: NamedPipeTracker::new(),
+        socket_tracker: SocketTracker::new(),
+        service_tracker: ServiceTracker::new(),
+    };
     let tracked_pids = Arc::new(Mutex::new(if root_pid != 0 {
         HashSet::from([root_pid])
     } else {
@@ -255,7 +258,7 @@ async fn execute_staged_sample(
                 drain_console_tasks(stdout_task, stderr_task).await;
                 // Capture final flush of process/file/registry/pipe writes after exit.
                 let sink = policy.collect_artifacts.then_some((&frame_tx, &mut artifacts_sent));
-                flush_monitors(&mut proc_tracker, &mut dir_tracker, &mut reg_tracker, &mut pipe_tracker, &tracked_pids, &ev_tx, sink).await;
+                flush_monitors(&mut monitors, &tracked_pids, &ev_tx, sink).await;
                 if policy.capture_screenshots && screenshot_seq == 0 {
                     send_desktop_screenshot(&frame_tx, &mut screenshot_seq).await;
                 }
@@ -266,7 +269,7 @@ async fn execute_staged_sample(
             }
             _ = poll_tick.tick() => {
                 let sink = policy.collect_artifacts.then_some((&frame_tx, &mut artifacts_sent));
-                flush_monitors(&mut proc_tracker, &mut dir_tracker, &mut reg_tracker, &mut pipe_tracker, &tracked_pids, &ev_tx, sink).await;
+                flush_monitors(&mut monitors, &tracked_pids, &ev_tx, sink).await;
             }
             _ = screen_tick.tick(), if policy.capture_screenshots && screenshot_seq < 6 => {
                 send_desktop_screenshot(&frame_tx, &mut screenshot_seq).await;
@@ -278,7 +281,7 @@ async fn execute_staged_sample(
                 let _ = child.kill().await;
                 drain_console_tasks(stdout_task, stderr_task).await;
                 let sink = policy.collect_artifacts.then_some((&frame_tx, &mut artifacts_sent));
-                flush_monitors(&mut proc_tracker, &mut dir_tracker, &mut reg_tracker, &mut pipe_tracker, &tracked_pids, &ev_tx, sink).await;
+                flush_monitors(&mut monitors, &tracked_pids, &ev_tx, sink).await;
                 break (None, true, None);
             }
             frame = read_frame(reader) => {
@@ -393,17 +396,23 @@ async fn send_desktop_screenshot(frame_tx: &mpsc::Sender<WireMessage>, seq: &mut
     }
 }
 
+struct GuestMonitors {
+    proc_tracker: ProcessTreeTracker,
+    dir_tracker: DirectoryWriteTracker,
+    reg_tracker: RegistryRunTracker,
+    pipe_tracker: NamedPipeTracker,
+    socket_tracker: SocketTracker,
+    service_tracker: ServiceTracker,
+}
+
 async fn flush_monitors(
-    proc_tracker: &mut ProcessTreeTracker,
-    dir_tracker: &mut DirectoryWriteTracker,
-    reg_tracker: &mut RegistryRunTracker,
-    pipe_tracker: &mut NamedPipeTracker,
+    monitors: &mut GuestMonitors,
     tracked_pids: &Arc<Mutex<HashSet<u32>>>,
     ev_tx: &mpsc::Sender<TelemetryEvent>,
     artifact_tx: Option<(&mpsc::Sender<WireMessage>, &mut usize)>,
 ) {
     let procs = snapshot_processes();
-    for ev in proc_tracker.ingest_snapshot(&procs) {
+    for ev in monitors.proc_tracker.ingest_snapshot(&procs) {
         if let Some(pid) = ev.pid
             && let Ok(mut set) = tracked_pids.lock()
         {
@@ -414,8 +423,11 @@ async fn flush_monitors(
     let remaining = artifact_tx
         .as_ref()
         .map_or(0, |(_, sent)| MAX_ARTIFACTS_PER_RUN.saturating_sub(**sent));
-    let (dir_events, dropped_artifacts) =
-        dir_tracker.poll_changes_with_artifacts(remaining > 0, MAX_ARTIFACT_BYTES, remaining);
+    let (dir_events, dropped_artifacts) = monitors.dir_tracker.poll_changes_with_artifacts(
+        remaining > 0,
+        MAX_ARTIFACT_BYTES,
+        remaining,
+    );
     for ev in dir_events {
         let _ = ev_tx.send(ev).await;
     }
@@ -436,10 +448,16 @@ async fn flush_monitors(
             }
         }
     }
-    for ev in reg_tracker.poll_changes() {
+    for ev in monitors.reg_tracker.poll_changes() {
         let _ = ev_tx.send(ev).await;
     }
-    for ev in pipe_tracker.poll_changes() {
+    for ev in monitors.pipe_tracker.poll_changes() {
+        let _ = ev_tx.send(ev).await;
+    }
+    for ev in monitors.socket_tracker.poll_changes() {
+        let _ = ev_tx.send(ev).await;
+    }
+    for ev in monitors.service_tracker.poll_changes() {
         let _ = ev_tx.send(ev).await;
     }
 }

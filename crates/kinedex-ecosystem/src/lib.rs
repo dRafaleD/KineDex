@@ -167,6 +167,7 @@ pub fn build_vespdex_capture(
                 && (ev.detail.starts_with("image-load: ")
                     || ev.detail.starts_with("amsi-scan: ")
                     || ev.detail.starts_with("ps-scriptblock: ")
+                    || ev.detail.starts_with("ps-module: ")
                     || ev.detail.starts_with("process-stop: "));
             (
                 parsed_ns,

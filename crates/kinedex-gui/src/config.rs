@@ -16,6 +16,8 @@ pub struct AppConfig {
     pub vm_name: String,
     pub snapshot_name: String,
     pub timeout_secs: u64,
+    #[serde(default)]
+    pub smart_idle_secs: u64,
     pub network_isolated: bool,
     #[serde(default = "default_true")]
     pub capture_screenshots: bool,
@@ -43,6 +45,7 @@ impl Default for AppConfig {
             vm_name: "kinedex-win11-sandbox".to_string(),
             snapshot_name: "clean-base".to_string(),
             timeout_secs: 30,
+            smart_idle_secs: 0,
             network_isolated: true,
             capture_screenshots: true,
             run_vespdex: true,

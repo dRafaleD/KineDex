@@ -130,6 +130,10 @@ pub fn classify_etw_event(
             _ => return None,
         },
         GUID_POWERSHELL => match event_id {
+            // ModuleLogging (4103)
+            4103 if !strings.is_empty() => {
+                (EventKind::ProcessStart, format!("ps-module: {summary}"))
+            }
             // ScriptBlockLogging (4104)
             4104 if !strings.is_empty() => (
                 EventKind::ProcessStart,
@@ -526,6 +530,16 @@ mod tests {
         .unwrap();
         assert_eq!(amsi_ev.kind, EventKind::ProcessStart);
         assert!(amsi_ev.detail.starts_with("amsi-scan:"));
+
+        let ps_mod_ev = classify_etw_event(
+            GUID_POWERSHELL,
+            4103,
+            1234,
+            &utf16_bytes("CommandInvocation(Invoke-WebRequest): http://c2.invalid/stage"),
+        )
+        .unwrap();
+        assert_eq!(ps_mod_ev.kind, EventKind::ProcessStart);
+        assert!(ps_mod_ev.detail.starts_with("ps-module:"));
 
         let ps_ev = classify_etw_event(
             GUID_POWERSHELL,

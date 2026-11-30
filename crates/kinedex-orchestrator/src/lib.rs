@@ -7,7 +7,7 @@ use kinedex_ecosystem::{
     AsphDexStaticSummary, BansheeSummary, VespDexBehaviorSummary, VespDexCaptureV1,
     build_vespdex_capture, discover_ecosystem_tools, generate_vespdex_behavior_report,
     inspect_vespdex_behavior_summary, run_asphdex_static_with_behavior, run_banshee_behavior,
-    sanitize_case_id, serialize_vespdex_capture,
+    sanitize_case_id, serialize_vespdex_capture, validate_vespdex_capture,
 };
 use kinedex_network::{NetworkMode, SinkholeConfig, SinkholeHandle, start_sinkhole};
 use kinedex_protocol::{
@@ -186,6 +186,8 @@ pub struct AnalysisRequest {
     pub output_dir: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sinkhole_config: Option<SinkholeConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smart_idle_secs: Option<u64>,
     #[serde(default)]
     pub run_vespdex: bool,
     #[serde(default)]
@@ -212,6 +214,7 @@ impl AnalysisRequest {
             },
             output_dir,
             sinkhole_config: None,
+            smart_idle_secs: None,
             run_vespdex: false,
             run_banshee: false,
             run_asphdex_static: false,
@@ -241,6 +244,7 @@ pub fn resolve_sinkhole_config(
             dns_bind_addr: SocketAddr::from((v4, 53)),
             http_bind_addr: SocketAddr::from((v4, 80)),
             tls_bind_addr: Some(SocketAddr::from((v4, 443))),
+            dot_bind_addr: None,
             sinkhole_ip: v4,
             pcap_path,
         };
@@ -794,6 +798,48 @@ async fn prepare_clean_run_dir(run_dir: &Path) -> Result<(), OrchestratorError> 
     Ok(())
 }
 
+/// Replay and analyze a saved `capture.json` or VespDex v1 behavior report offline without starting a VM.
+pub fn replay_capture_file(
+    capture_path: &Path,
+    output_dir: Option<&Path>,
+    case_id_override: Option<&str>,
+) -> Result<AnalysisReport, OrchestratorError> {
+    let raw = std::fs::read_to_string(capture_path)
+        .map_err(|e| OrchestratorError::SampleRead(capture_path.to_path_buf(), e))?;
+    let capture: VespDexCaptureV1 =
+        serde_json::from_str(&raw).map_err(kinedex_ecosystem::EcosystemError::Serialization)?;
+    validate_vespdex_capture(&capture)?;
+
+    let case_id = case_id_override
+        .map(sanitize_case_id)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| sanitize_case_id(&capture.case_id));
+    let events: Vec<TelemetryEvent> = capture
+        .events
+        .iter()
+        .map(|ev| TelemetryEvent {
+            timestamp: ev.timestamp.clone(),
+            kind: ev.kind,
+            detail: ev.detail.clone(),
+            origin: TelemetrySource::GuestAgent,
+            process_guid: ev.process_guid.clone(),
+            parent_process_guid: ev.parent_process_guid.clone(),
+            pid: None,
+            ppid: None,
+        })
+        .collect();
+
+    let report = analyze_telemetry(&case_id, &capture.sample_sha256, &[], &events);
+    if let Some(dest) = output_dir {
+        std::fs::create_dir_all(dest).map_err(OrchestratorError::Output)?;
+        let json_path = dest.join("kinedex-report.json");
+        let html_path = dest.join("report.html");
+        persist_report_files(&report, &events, &json_path, &html_path)
+            .map_err(|e| OrchestratorError::Output(std::io::Error::other(e.to_string())))?;
+    }
+    Ok(report)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_session_with_cleanup(
     listener: &TcpListener,
@@ -874,8 +920,17 @@ async fn run_session_with_cleanup(
     let mut exit_code = None;
     let deadline = tokio::time::Instant::now()
         + std::time::Duration::from_secs(req.execution_policy.timeout_secs.saturating_add(5));
+    let smart_idle = req
+        .smart_idle_secs
+        .filter(|&s| s > 0)
+        .map(std::time::Duration::from_secs);
+    let mut last_activity = tokio::time::Instant::now();
+    let mut saw_runtime_telemetry = false;
 
     loop {
+        let idle_deadline = smart_idle
+            .filter(|_| saw_runtime_telemetry)
+            .map(|dur| last_activity + dur);
         tokio::select! {
             _ = wait_cancelled(cancel_rx) => {
                 let _ = write_frame(&mut write_half, &WireMessage::TerminateExecution).await;
@@ -886,8 +941,19 @@ async fn run_session_with_cleanup(
                 let _ = write_frame(&mut write_half, &WireMessage::TerminateExecution).await;
                 break;
             }
+            _ = async {
+                match idle_deadline {
+                    Some(ts) => tokio::time::sleep_until(ts).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                let _ = write_frame(&mut write_half, &WireMessage::TerminateExecution).await;
+                break;
+            }
             maybe_sink = sink_rx.recv() => {
                 if let Some(ev) = maybe_sink {
+                    saw_runtime_telemetry = true;
+                    last_activity = tokio::time::Instant::now();
                     emit_event(live_tx, OrchestratorEvent::TelemetryReceived(ev.clone()));
                     collected.push(ev);
                 }
@@ -895,6 +961,10 @@ async fn run_session_with_cleanup(
             frame_res = read_frame(&mut reader) => {
                 match frame_res {
                     Ok(WireMessage::TelemetryBatch { events }) => {
+                        if !events.is_empty() {
+                            saw_runtime_telemetry = true;
+                            last_activity = tokio::time::Instant::now();
+                        }
                         for ev in events.into_iter().take(MAX_BATCH_EVENTS) {
                             emit_event(live_tx, OrchestratorEvent::TelemetryReceived(ev.clone()));
                             collected.push(ev);
@@ -1747,5 +1817,34 @@ mod tests {
         let persisted_html = std::fs::read_to_string(&html_path).unwrap();
         assert!(persisted_html.contains("AsphDex --behavior: Bağlı"));
         assert!(persisted_html.contains("Test_Rule"));
+    }
+
+    #[test]
+    fn replay_capture_file_analyzes_offline_and_persists_outputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let cap_path = dir.path().join("capture.json");
+        let out_dir = dir.path().join("replay-out");
+        let sha = "b".repeat(64);
+        let cap = serde_json::json!({
+            "schemaVersion": 1,
+            "caseId": "offline-replay",
+            "sampleSha256": sha,
+            "source": "vespdex",
+            "events": [
+                { "timestamp": "2026-11-30T08:00:00Z", "kind": "process-start", "detail": "ps-module: CommandInvocation(Invoke-WebRequest): http://c2.invalid/p" },
+                { "timestamp": "2026-11-30T08:00:05Z", "kind": "registry-write", "detail": "service-create: EvilSvc" },
+                { "timestamp": "2026-11-30T08:00:10Z", "kind": "network-connection", "detail": "ws-upgrade: ws.c2.invalid/sock (127.0.0.1:80)" }
+            ]
+        });
+        std::fs::write(&cap_path, serde_json::to_vec(&cap).unwrap()).unwrap();
+
+        let report =
+            replay_capture_file(&cap_path, Some(&out_dir), Some("custom-replay-case")).unwrap();
+        assert_eq!(report.case_id, "custom-replay-case");
+        assert!(report.findings.iter().any(|f| f.rule_id == "KDX-DYN-070"));
+        assert!(report.findings.iter().any(|f| f.rule_id == "KDX-DYN-071"));
+        assert!(report.findings.iter().any(|f| f.rule_id == "KDX-NET-011"));
+        assert!(out_dir.join("kinedex-report.json").is_file());
+        assert!(out_dir.join("report.html").is_file());
     }
 }

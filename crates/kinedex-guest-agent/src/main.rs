@@ -20,7 +20,8 @@ use tokio::process::Command;
 use tokio::sync::mpsc;
 use win_monitor::{
     DirectoryWriteTracker, JobContainment, NamedPipeTracker, ProcessTreeTracker,
-    RegistryRunTracker, ServiceTracker, SocketTracker, default_watch_dirs, snapshot_processes,
+    RegistryRunTracker, ServiceTracker, SocketTracker, TaskTracker, default_watch_dirs,
+    snapshot_processes,
 };
 
 #[derive(Debug, Parser)]
@@ -225,6 +226,7 @@ async fn execute_staged_sample(
         pipe_tracker: NamedPipeTracker::new(),
         socket_tracker: SocketTracker::new(),
         service_tracker: ServiceTracker::new(),
+        task_tracker: TaskTracker::new(),
     };
     let tracked_pids = Arc::new(Mutex::new(if root_pid != 0 {
         HashSet::from([root_pid])
@@ -403,6 +405,7 @@ struct GuestMonitors {
     pipe_tracker: NamedPipeTracker,
     socket_tracker: SocketTracker,
     service_tracker: ServiceTracker,
+    task_tracker: TaskTracker,
 }
 
 async fn flush_monitors(
@@ -458,6 +461,9 @@ async fn flush_monitors(
         let _ = ev_tx.send(ev).await;
     }
     for ev in monitors.service_tracker.poll_changes() {
+        let _ = ev_tx.send(ev).await;
+    }
+    for ev in monitors.task_tracker.poll_changes() {
         let _ = ev_tx.send(ev).await;
     }
 }

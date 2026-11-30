@@ -266,6 +266,8 @@ pub(crate) fn correlate_dynamic_sequences(
     let mut evasion_evidence = Vec::new();
     let mut ransomware_burst_hits = Vec::new();
     let mut shadow_inhibit_hits = Vec::new();
+    let mut stage_hits = Vec::new();
+    let mut persistence_hits = Vec::new();
 
     if let Some(p) = profile
         && p.max_idle_gap_secs >= 15
@@ -335,6 +337,61 @@ pub(crate) fn correlate_dynamic_sequences(
         {
             shadow_inhibit_hits.push(ev.detail.clone());
         }
+
+        if ev.kind == EventKind::ProcessStart && !ev.detail.starts_with("process-stop: ") {
+            let is_staging = lower.starts_with("ps-scriptblock:")
+                || [
+                    " -enc ",
+                    " -encodedcommand ",
+                    "frombase64string",
+                    "downloadstring",
+                    "invoke-expression",
+                    "certutil -urlcache",
+                    "bitsadmin /transfer",
+                    "mshta ",
+                    "regsvr32 ",
+                    "rundll32 ",
+                ]
+                .iter()
+                .any(|kw| lower.contains(kw));
+            if is_staging && stage_hits.len() < 6 && !stage_hits.contains(&ev.detail) {
+                stage_hits.push(ev.detail.clone());
+            }
+
+            let is_rt_persist = lower.starts_with("task-scheduler:")
+                || (lower.starts_with("wmi-activity:")
+                    && (lower.contains("id=5861")
+                        || lower.contains("commandlineeventconsumer")
+                        || lower.contains("activescripteventconsumer")
+                        || lower.contains("filtertoconsumerbinding")))
+                || (lower.contains("schtasks") && lower.contains("/create"));
+            if is_rt_persist && persistence_hits.len() < 6 && !persistence_hits.contains(&ev.detail)
+            {
+                persistence_hits.push(ev.detail.clone());
+            }
+        } else if ev.kind == EventKind::RegistryWrite {
+            let is_reg_persist = lower.starts_with("service-create:")
+                || lower.starts_with("task-create:")
+                || lower.contains("\\currentversion\\run")
+                || lower.contains("\\image file execution options\\");
+            if is_reg_persist
+                && persistence_hits.len() < 6
+                && !persistence_hits.contains(&ev.detail)
+            {
+                persistence_hits.push(ev.detail.clone());
+            }
+        }
+    }
+
+    for item in &drop_exec_evidence {
+        if stage_hits.len() < 6 && !stage_hits.contains(item) {
+            stage_hits.push(item.clone());
+        }
+    }
+    for item in &escalation_evidence {
+        if stage_hits.len() < 6 && !stage_hits.contains(item) {
+            stage_hits.push(item.clone());
+        }
     }
 
     if !drop_exec_evidence.is_empty() {
@@ -374,6 +431,23 @@ pub(crate) fn correlate_dynamic_sequences(
                     .to_string(),
             mitre_technique: "T1486 (Data Encrypted for Impact)".to_string(),
             severity: Severity::Critical,
+            evidence: combined_ev,
+        });
+    }
+
+    if !stage_hits.is_empty() && !persistence_hits.is_empty() {
+        let mut combined_ev = stage_hits;
+        for item in persistence_hits {
+            if !combined_ev.contains(&item) {
+                combined_ev.push(item);
+            }
+        }
+        findings.push(BehavioralFinding {
+            rule_id: "KDX-DYN-075".to_string(),
+            title: "Çok Aşamalı Yürütme + Kalıcılık Korelasyonu (Drop/Betik + Servis/Görev/WMI)"
+                .to_string(),
+            mitre_technique: "T1547 (Boot or Logon Autostart Execution)".to_string(),
+            severity: Severity::High,
             evidence: combined_ev,
         });
     }
@@ -582,6 +656,46 @@ mod tests {
         assert!(
             !findings.iter().any(|f| f.rule_id == "KDX-NET-003"),
             "irregular traffic should not trigger beacon rule: {findings:?}"
+        );
+    }
+
+    #[test]
+    fn multi_stage_persistence_correlator_flags_script_plus_scheduled_task_or_service() {
+        let events = vec![
+            TelemetryEvent::new_now(
+                EventKind::ProcessStart,
+                "powershell.exe -NoP -enc SQBFAFgAIAAoAE4AZQB3AC0ATwBiAGoAZQBjAHQAKQA=",
+                TelemetrySource::GuestAgent,
+            ),
+            TelemetryEvent::new_now(
+                EventKind::RegistryWrite,
+                "task-create: KineDex/PersistJob",
+                TelemetrySource::GuestAgent,
+            ),
+        ];
+        let findings = correlate_dynamic_sequences(&events, None);
+        let persist = findings
+            .iter()
+            .find(|f| f.rule_id == "KDX-DYN-075")
+            .expect("expected KDX-DYN-075 persistence correlation");
+        assert!(
+            persist
+                .evidence
+                .iter()
+                .any(|e| e.contains("task-create: KineDex/PersistJob")),
+            "{:?}",
+            persist.evidence
+        );
+
+        let isolated = vec![TelemetryEvent::new_now(
+            EventKind::RegistryWrite,
+            "task-create: KineDex/PersistJob",
+            TelemetrySource::GuestAgent,
+        )];
+        let isolated_findings = correlate_dynamic_sequences(&isolated, None);
+        assert!(
+            !isolated_findings.iter().any(|f| f.rule_id == "KDX-DYN-075"),
+            "persistence without staging should not trigger KDX-DYN-075"
         );
     }
 }

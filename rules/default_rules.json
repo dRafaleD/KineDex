@@ -1250,14 +1250,14 @@
   },
   {
     "id": "KDX-DYN-073",
-    "title": "Zamanlanmış Görev Kaydı / Eylemi (ETW TaskScheduler Kalıcılığı)",
+    "title": "Zamanlanmış Görev Kaydı / Eylemi (ETW & Dosya Sistemi Kalıcılığı)",
     "mitreTechnique": "T1053.005 (Scheduled Task)",
     "severity": "high",
-    "eventKinds": ["process-start"],
+    "eventKinds": ["process-start", "registry-write"],
     "matchGroups": [
       {
-        "all": ["task-scheduler:"],
-        "any": []
+        "all": [],
+        "any": ["task-scheduler:", "task-create:"]
       }
     ]
   },

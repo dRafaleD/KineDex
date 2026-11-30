@@ -579,6 +579,88 @@ impl ServiceTracker {
     }
 }
 
+fn default_tasks_dir() -> PathBuf {
+    let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+    PathBuf::from(sys_root).join("System32").join("Tasks")
+}
+
+fn collect_relative_task_files(root: &Path) -> BTreeSet<String> {
+    const MAX_TASK_FILES: usize = 4096;
+    let mut out = BTreeSet::new();
+    if !root.is_dir() {
+        return out;
+    }
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if out.len() >= MAX_TASK_FILES {
+                return out;
+            }
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.is_file()
+                && let Ok(rel) = path.strip_prefix(root)
+            {
+                let norm = rel.to_string_lossy().replace('\\', "/");
+                if !norm.is_empty() {
+                    out.insert(norm);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Tracks newly written Windows Scheduled Task definitions under `%SystemRoot%\System32\Tasks`.
+pub struct TaskTracker {
+    root: PathBuf,
+    known: BTreeSet<String>,
+}
+
+impl Default for TaskTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TaskTracker {
+    pub fn new() -> Self {
+        Self::from_dir(default_tasks_dir())
+    }
+
+    pub fn from_dir(root: PathBuf) -> Self {
+        let known = collect_relative_task_files(&root);
+        Self { root, known }
+    }
+
+    pub fn poll_changes(&mut self) -> Vec<TelemetryEvent> {
+        let current = collect_relative_task_files(&self.root);
+        self.diff_tasks(&current)
+    }
+
+    pub fn diff_tasks(&mut self, current: &BTreeSet<String>) -> Vec<TelemetryEvent> {
+        const MAX_TASK_EVENTS_PER_POLL: usize = 24;
+        let mut events = Vec::new();
+        for rel_path in current {
+            if !self.known.insert(rel_path.clone()) {
+                continue;
+            }
+            if events.len() < MAX_TASK_EVENTS_PER_POLL {
+                events.push(TelemetryEvent::new_now(
+                    EventKind::RegistryWrite,
+                    format!("task-create: {rel_path}"),
+                    TelemetrySource::GuestAgent,
+                ));
+            }
+        }
+        events
+    }
+}
+
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod win32_impl {
@@ -1323,5 +1405,27 @@ mod tests {
         assert_eq!(svc_evs[0].kind, EventKind::RegistryWrite);
         assert_eq!(svc_evs[0].detail, "service-create: EvilDropSvc");
         assert!(svc_tracker.diff_services(&svc_next).is_empty());
+    }
+
+    #[test]
+    fn task_tracker_emits_new_scheduled_task_files_only_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ms_dir = tmp.path().join("Microsoft");
+        std::fs::create_dir_all(&ms_dir).unwrap();
+        std::fs::write(ms_dir.join("ExistingTask"), b"<Task/>").unwrap();
+
+        let mut tracker = TaskTracker::from_dir(tmp.path().to_path_buf());
+        assert!(tracker.poll_changes().is_empty());
+
+        let custom_dir = tmp.path().join("KineDex");
+        std::fs::create_dir_all(&custom_dir).unwrap();
+        std::fs::write(custom_dir.join("PersistJob"), b"<Task/>").unwrap();
+
+        let first = tracker.poll_changes();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].kind, EventKind::RegistryWrite);
+        assert_eq!(first[0].detail, "task-create: KineDex/PersistJob");
+
+        assert!(tracker.poll_changes().is_empty());
     }
 }

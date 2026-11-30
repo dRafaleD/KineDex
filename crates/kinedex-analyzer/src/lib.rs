@@ -932,7 +932,8 @@ mod tests {
 
         let report = analyze_telemetry("case-1", &"a".repeat(64), b"MZ-test", &events);
         assert!(report.risk_score >= 80);
-        assert_eq!(report.findings.len(), 4);
+        assert_eq!(report.findings.len(), 5);
+        assert!(report.findings.iter().any(|f| f.rule_id == "KDX-DYN-075"));
         assert_eq!(report.iocs.domains, vec!["c2.bad.example".to_string()]);
         let html = render_html_report(&report, &events);
         assert!(html.contains("T1059.001"));

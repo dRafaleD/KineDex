@@ -781,6 +781,12 @@ pub(crate) fn collect_telemetry_iocs(
                 if ev.detail.starts_with("http ") {
                     http_requests.insert(ev.detail.clone());
                 }
+                if let Some(rest) = ev.detail.strip_prefix("doh-query:") {
+                    let qname = rest.split([' ', '[']).next().unwrap_or("").trim();
+                    if !qname.is_empty() && qname != "-" {
+                        domains.insert(qname.to_string());
+                    }
+                }
                 if let Some(ja3) = extract_ja3_hash(&ev.detail) {
                     ja3_hashes.insert(ja3);
                 }
@@ -846,5 +852,17 @@ mod tests {
             vec!["t13d1516h2_8daaf6152771_e5627efa2ab1".to_string()]
         );
         assert_eq!(extract_ja4_hash("invalid ja4_hash=bad"), None);
+    }
+
+    #[test]
+    fn collects_doh_query_domain_into_iocs() {
+        let ev = TelemetryEvent::new_now(
+            EventKind::NetworkConnection,
+            "doh-query:beacon.c2.invalid [type=TXT ua=curl/8.0] (127.0.0.1:50000)",
+            TelemetrySource::HostNetworkSink,
+        );
+        let iocs = collect_telemetry_iocs(&[ev], &[]);
+        assert!(iocs.domains.contains(&"beacon.c2.invalid".to_string()));
+        assert_eq!(iocs.network_endpoints.len(), 1);
     }
 }

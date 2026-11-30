@@ -482,7 +482,7 @@ pub(crate) fn correlate_dynamic_sequences(
     }
     if !ransomware_burst_hits.is_empty() && !shadow_inhibit_hits.is_empty() {
         let mut combined_ev = ransomware_burst_hits;
-        combined_ev.extend(shadow_inhibit_hits);
+        combined_ev.extend(shadow_inhibit_hits.iter().cloned());
         findings.push(BehavioralFinding {
             rule_id: "KDX-DYN-069".to_string(),
             title:
@@ -575,6 +575,33 @@ pub(crate) fn correlate_dynamic_sequences(
             title: "Bellek İçi .NET / AMSI / ScriptBlock + Harici C2 / Named Pipe Korelasyonu"
                 .to_string(),
             mitre_technique: "T1620 / T1562.001 (Reflective Loading & Defense Evasion)".to_string(),
+            severity: Severity::Critical,
+            evidence: combined_ev,
+        });
+    }
+
+    let proc_stop_hits: Vec<String> = events
+        .iter()
+        .filter(|ev| {
+            ev.kind == EventKind::ProcessStart
+                && ev.detail.to_ascii_lowercase().starts_with("process-stop:")
+        })
+        .map(|ev| ev.detail.clone())
+        .take(4)
+        .collect();
+    if !proc_stop_hits.is_empty() && !shadow_inhibit_hits.is_empty() {
+        let mut combined_ev = proc_stop_hits;
+        for item in shadow_inhibit_hits {
+            if !combined_ev.contains(&item) {
+                combined_ev.push(item);
+            }
+        }
+        findings.push(BehavioralFinding {
+            rule_id: "KDX-DYN-080".to_string(),
+            title: "Süreç Durdurma (ProcessStop) + Gölge Kopya / Kurtarma Devre Dışı Korelasyonu"
+                .to_string(),
+            mitre_technique: "T1562.001 / T1490 (Defense Evasion & Inhibit System Recovery)"
+                .to_string(),
             severity: Severity::Critical,
             evidence: combined_ev,
         });
@@ -983,5 +1010,29 @@ mod tests {
         assert_eq!(hit.severity, Severity::Critical);
         assert!(hit.evidence.iter().any(|e| e.contains("MemoryAssembly")));
         assert!(hit.evidence.iter().any(|e| e.contains("mojo.c2")));
+    }
+
+    #[test]
+    fn process_stop_plus_shadow_inhibit_triggers_kdx_dyn_080() {
+        let chain = vec![
+            TelemetryEvent::new_now(
+                EventKind::ProcessStart,
+                "process-stop: MsMpEng.exe guid=abcd pid=444",
+                TelemetrySource::GuestEtw,
+            ),
+            TelemetryEvent::new_now(
+                EventKind::ProcessStart,
+                "vssadmin.exe delete shadows /all /quiet",
+                TelemetrySource::GuestAgent,
+            ),
+        ];
+        let findings = correlate_dynamic_sequences(&chain, None);
+        let hit = findings
+            .iter()
+            .find(|f| f.rule_id == "KDX-DYN-080")
+            .expect("expected KDX-DYN-080");
+        assert_eq!(hit.severity, Severity::Critical);
+        assert!(hit.evidence.iter().any(|e| e.contains("MsMpEng.exe")));
+        assert!(hit.evidence.iter().any(|e| e.contains("vssadmin.exe")));
     }
 }

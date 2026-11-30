@@ -404,15 +404,24 @@ pub fn render_html_report(report: &AnalysisReport, events: &[TelemetryEvent]) ->
                     escape_html(lnk.show_command.as_deref().unwrap_or("-"))
                 )
             } else if let Some(bin) = &report.non_pe_binary {
+                let notes_html = if bin.notes.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        " | Notes: <code>{}</code>",
+                        escape_html(&bin.notes.join(", "))
+                    )
+                };
                 format!(
-                    "{} {} ({}-bit {}) | Entry: <code>{}</code> | Sections/Cmds: {} | Entropy: {:.2}",
+                    "{} {} ({}-bit {}) | Entry: <code>{}</code> | Sections/Cmds: {} | Entropy: {:.2}{}",
                     escape_html(&bin.format),
                     escape_html(&bin.arch),
                     bin.bits,
                     escape_html(&bin.kind),
                     escape_html(bin.entry_point.as_deref().unwrap_or("-")),
                     bin.section_count,
-                    pe.file_entropy
+                    pe.file_entropy,
+                    notes_html
                 )
             } else {
                 format!("Non-PE | Entropy: {:.2}", pe.file_entropy)

@@ -134,6 +134,7 @@ fn collect_elf_notes(bytes: &[u8], bits: u8, le: bool, shnum: usize) -> Vec<Stri
     if phoff > 0 && phentsize >= min_phent && phnum > 0 {
         let mut saw_relro = false;
         let mut saw_interp = false;
+        let mut saw_rwx = false;
         for idx in 0..phnum.min(64) {
             let Some(off) = phoff.checked_add(idx * phentsize) else {
                 break;
@@ -144,7 +145,15 @@ fn collect_elf_notes(bytes: &[u8], bits: u8, le: bool, shnum: usize) -> Vec<Stri
             let Some(p_type) = read_u32_endian(bytes, off, le) else {
                 break;
             };
-            if p_type == 3 {
+            if p_type == 1 {
+                // PT_LOAD
+                let flags_off = if bits == 64 { off + 4 } else { off + 24 };
+                if let Some(p_flags) = read_u32_endian(bytes, flags_off, le)
+                    && (p_flags & 6) == 6
+                {
+                    saw_rwx = true;
+                }
+            } else if p_type == 3 {
                 // PT_INTERP
                 saw_interp = true;
                 let (p_offset, p_filesz) = if bits == 64 {
@@ -183,6 +192,9 @@ fn collect_elf_notes(bytes: &[u8], bits: u8, le: bool, shnum: usize) -> Vec<Stri
                 saw_relro = true;
             }
         }
+        if saw_rwx {
+            notes.push("RWX PT_LOAD segment".to_string());
+        }
         if !saw_interp {
             notes.push("Static binary (no PT_INTERP)".to_string());
         }
@@ -218,6 +230,9 @@ fn collect_macho_notes(bytes: &[u8], bits: u8, le: bool, ncmds: usize, flags: u3
         if cmd == 0x1d {
             // LC_CODE_SIGNATURE
             has_code_sig = true;
+        } else if cmd == 0x8000_001c {
+            // LC_RPATH
+            notes.push("LC_RPATH".to_string());
         } else if (cmd == 0x21 || cmd == 0x2c)
             && cmdsize >= 20
             && read_u32_endian(bytes, cursor + 16, le).unwrap_or(0) != 0

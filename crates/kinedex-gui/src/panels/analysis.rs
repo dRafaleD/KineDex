@@ -13,9 +13,12 @@ use kinedex_analyzer::{
 struct ProtocolBreakdown {
     dns: usize,
     doh: usize,
+    dot: usize,
     tls_ja3: usize,
+    tls_ja4: usize,
     http: usize,
     http_auth_cookie: usize,
+    ws_h2c: usize,
     rdp_smb_ssh: usize,
     socks_raw: usize,
 }
@@ -24,6 +27,7 @@ fn summarize_network_protocols(iocs: &ExtractedIocs) -> ProtocolBreakdown {
     let mut pb = ProtocolBreakdown {
         dns: iocs.domains.len(),
         tls_ja3: iocs.ja3_hashes.len(),
+        tls_ja4: iocs.ja4_hashes.len(),
         http: iocs.http_requests.len(),
         ..Default::default()
     };
@@ -32,11 +36,18 @@ fn summarize_network_protocols(iocs: &ExtractedIocs) -> ProtocolBreakdown {
         if lower.contains("; auth=") || lower.contains("; cookie=") || lower.contains("; hdr=") {
             pb.http_auth_cookie += 1;
         }
+        if lower.contains("ws-upgrade:") || lower.contains("http2-preface:") {
+            pb.ws_h2c += 1;
+        }
     }
     for ep in &iocs.network_endpoints {
         let lower = ep.to_ascii_lowercase();
         if lower.starts_with("doh-query:") {
             pb.doh += 1;
+        } else if lower.starts_with("dot-query:") {
+            pb.dot += 1;
+        } else if lower.starts_with("ws-upgrade:") || lower.starts_with("http2-preface:") {
+            pb.ws_h2c += 1;
         } else if lower.starts_with("rdp:")
             || lower.starts_with("smb:")
             || lower.starts_with("ssh:")
@@ -480,8 +491,11 @@ pub fn render_iocs(app: &mut KineDexApp, ui: &mut egui::Ui) {
     let pb = summarize_network_protocols(iocs);
     if pb.dns > 0
         || pb.doh > 0
+        || pb.dot > 0
         || pb.tls_ja3 > 0
+        || pb.tls_ja4 > 0
         || pb.http > 0
+        || pb.ws_h2c > 0
         || pb.rdp_smb_ssh > 0
         || pb.socks_raw > 0
     {
@@ -496,9 +510,12 @@ pub fn render_iocs(app: &mut KineDexApp, ui: &mut egui::Ui) {
                 for (lbl, count, col) in [
                     ("DNS", pb.dns, pal.info),
                     ("DoH", pb.doh, pal.warn),
+                    ("DoT", pb.dot, pal.warn),
                     ("TLS JA3", pb.tls_ja3, pal.accent_soft),
+                    ("TLS JA4", pb.tls_ja4, pal.accent),
                     ("HTTP", pb.http, pal.info),
                     ("HTTP Auth/Cookie", pb.http_auth_cookie, pal.error),
+                    ("WS/h2c", pb.ws_h2c, pal.warn),
                     ("RDP/SMB/SSH", pb.rdp_smb_ssh, pal.warn),
                     ("SOCKS/Raw", pb.socks_raw, pal.error),
                 ] {
@@ -527,6 +544,10 @@ pub fn render_iocs(app: &mut KineDexApp, ui: &mut egui::Ui) {
         (
             t(lang, "TLS JA3 Parmak İzleri", "TLS JA3 Fingerprints"),
             &iocs.ja3_hashes,
+        ),
+        (
+            t(lang, "TLS JA4 Parmak İzleri", "TLS JA4 Fingerprints"),
+            &iocs.ja4_hashes,
         ),
         (
             t(lang, "Mutex & Named Pipes", "Mutexes & Named Pipes"),
@@ -1140,6 +1161,7 @@ mod tests {
         let iocs = ExtractedIocs {
             domains: vec!["c2.example.invalid".to_string()],
             ja3_hashes: vec!["4d7a28d6f2263ed61de88ca66eb011e3".to_string()],
+            ja4_hashes: vec!["t13d1516h2_8daaf6152771_e5627efa2ab1".to_string()],
             http_requests: vec![
                 "http POST http://c2.example.invalid/checkin ; auth=Bearer; cookie=sid=1"
                     .to_string(),
@@ -1147,6 +1169,8 @@ mod tests {
             ],
             network_endpoints: vec![
                 "doh-query:dns.evil.test [type=16]".to_string(),
+                "dot-query:dot.evil.test [type=1]".to_string(),
+                "ws-upgrade: GET /ws HTTP/1.1 host=c2.example.invalid".to_string(),
                 "rdp:connect user=admin".to_string(),
                 "socks5:connect target=10.0.0.5:4444".to_string(),
             ],
@@ -1155,9 +1179,12 @@ mod tests {
         let pb = summarize_network_protocols(&iocs);
         assert_eq!(pb.dns, 1);
         assert_eq!(pb.doh, 1);
+        assert_eq!(pb.dot, 1);
         assert_eq!(pb.tls_ja3, 1);
+        assert_eq!(pb.tls_ja4, 1);
         assert_eq!(pb.http, 2);
         assert_eq!(pb.http_auth_cookie, 1);
+        assert_eq!(pb.ws_h2c, 1);
         assert_eq!(pb.rdp_smb_ssh, 1);
         assert_eq!(pb.socks_raw, 1);
     }

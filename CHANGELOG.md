@@ -2,6 +2,16 @@
 
 Tüm önemli KineDex değişiklikleri bu dosyada belgelenir.
 
+## [2.1.0] - 2026-11-30
+### Added & Changed
+- **Uçtan Uca TLS JA4, DoT Sinkhole (`--dot-listen`), MISP & Diff Entegrasyonu (`kinedex-analyzer`, `kinedex-orchestrator`, `kinedex-cli`):**
+  - `render_misp_event` içine `ja4_hashes` (`category: Network activity`, `type: other`, `comment: TLS JA4 fingerprint`), `format_run_diff` içine `New JA4 Hashes in B` satırı ve `Analysis` / `Batch` CLI komutlarına **`--dot-listen <ADDR>`** bayrağı eklendi.
+  - `resolve_sinkhole_config` gerçek VM (`HyperV`/`VirtualBox`) `HostOnlySinkhole` oturumlarında `host_ip:853` DoT dinleyicisini otomatik türetir (`DryRun` üzerinde yalnızca açık override ile etkinleşir).
+- **GUI Çevrimdışı `capture.json` Replay & JA4/DoT/WS-h2c Görünürlüğü (`kinedex-gui`):**
+  - **Başlangıç (Intake)** sekmesine VM başlatmadan mevcut `capture.json` dosyalarını arka planda analiz eden **"Capture.json Replay (VM-siz) ↻"** eylemi (`replay_capture_file_async`) eklendi.
+  - **Ağ & IOC'ler** sekmesine **TLS JA4 Parmak İzleri** kartı ile **Ağ Protokol Kırılımı** çubuğuna `DoT`, `TLS JA4` ve `WS/h2c` sayaçları eklendi.
+- **DryRun v2.1 Telemetri Zenginleştirmesi (`kinedex-orchestrator`):** Şüpheli demo örnekleri çevrimdışı simülasyonda `ps-module:`, `service-create:`, `raw-ip-socket:` ve `ws-upgrade:` olaylarını da üreterek `KDX-DYN-070..072` ve `KDX-NET-011` kurallarını çalıştırır (temiz örneklerde `risk = 0` korunur).
+
 ## [2.0.0] - 2026-11-30
 ### Added & Changed
 - **Modüler `kinedex-analyzer` Mimarisi (`#![forbid(unsafe_code)]`):**

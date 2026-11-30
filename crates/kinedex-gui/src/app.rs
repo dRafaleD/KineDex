@@ -19,7 +19,7 @@ use kinedex_network::{NetworkMode, SinkholeConfig};
 use kinedex_orchestrator::{
     AnalysisOutcome, AnalysisRequest, AnalysisStage, CancellationHandle, Orchestrator,
     OrchestratorEvent, apply_suite_correlation_with_context, cancellation_pair,
-    persist_report_files,
+    persist_report_files, replay_capture_file,
 };
 use kinedex_protocol::{EventKind, ExecutionPolicy, TelemetryEvent, TelemetrySource};
 use kinedex_vm::{
@@ -103,6 +103,8 @@ enum ManualSuiteTaskOutput {
     },
 }
 
+type ReplayTaskResult = Result<(PathBuf, AnalysisReport, VespDexCaptureV1), String>;
+
 pub struct KineDexApp {
     pub runtime: Arc<Runtime>,
     pub lang: Lang,
@@ -163,6 +165,7 @@ pub struct KineDexApp {
     rx: Option<broadcast::Receiver<OrchestratorEvent>>,
     hypervisor_rx: Option<tokio::sync::oneshot::Receiver<(Vec<VmHealth>, EcosystemTools)>>,
     suite_task_rx: Option<tokio::sync::oneshot::Receiver<Result<ManualSuiteTaskOutput, String>>>,
+    replay_task_rx: Option<tokio::sync::oneshot::Receiver<ReplayTaskResult>>,
     pub hypervisors: Vec<VmHealth>,
     pub history: Vec<HistoryEntry>,
     pub sample_queue: VecDeque<PathBuf>,
@@ -265,6 +268,7 @@ impl KineDexApp {
             rx: None,
             hypervisor_rx: Some(hv_rx),
             suite_task_rx: None,
+            replay_task_rx: None,
             hypervisors: Vec::new(),
             history,
             sample_queue: VecDeque::new(),
@@ -828,6 +832,118 @@ impl KineDexApp {
         self.suite_task_rx.is_some()
     }
 
+    pub fn is_replay_running(&self) -> bool {
+        self.replay_task_rx.is_some()
+    }
+
+    pub fn replay_capture_file_async(&mut self, path: PathBuf, ctx: &egui::Context) {
+        if self.replay_task_rx.is_some() || self.running {
+            return;
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.replay_task_rx = Some(rx);
+        self.last_error = None;
+        self.status_toast = Some(
+            t(
+                self.lang,
+                "capture.json VM-siz yeniden analiz ediliyor...",
+                "Replaying capture.json without starting a VM...",
+            )
+            .to_string(),
+        );
+        let ctx_clone = ctx.clone();
+        self.runtime.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || -> ReplayTaskResult {
+                let raw = std::fs::read_to_string(&path)
+                    .map_err(|e| format!("capture.json okunamadı: {e}"))?;
+                let capture: VespDexCaptureV1 = serde_json::from_str(&raw)
+                    .map_err(|e| format!("capture.json geçersiz: {e}"))?;
+                let report = replay_capture_file(&path, None, None)
+                    .map_err(|e| format!("Replay hatası: {e}"))?;
+                Ok((path, report, capture))
+            })
+            .await
+            .map_err(|e| format!("Task join error: {e}"))
+            .and_then(|inner| inner);
+            let _ = tx.send(res);
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn apply_replay_result(
+        &mut self,
+        capture_path: PathBuf,
+        report: AnalysisReport,
+        capture: VespDexCaptureV1,
+    ) {
+        let run_dir = capture_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| self.output_dir.join(&report.case_id));
+        self.events = capture
+            .events
+            .iter()
+            .map(|e| TelemetryEvent {
+                timestamp: e.timestamp.clone(),
+                kind: e.kind,
+                detail: e.detail.clone(),
+                process_guid: e.process_guid.clone(),
+                parent_process_guid: e.parent_process_guid.clone(),
+                pid: None,
+                ppid: None,
+                origin: TelemetrySource::GuestAgent,
+            })
+            .collect();
+        self.selected_event = None;
+        self.filter_origin = None;
+        self.filter_process_guid = None;
+        self.sample_sha256 = Some(report.sample_sha256.clone());
+        self.sample_size = Some(report.sample_size_bytes);
+        self.static_pe = report.static_pe.clone();
+        self.static_indicators = None;
+        self.static_triage = None;
+        self.sample_path = None;
+        self.screenshot_textures.clear();
+        self.lightbox_screenshot_idx = None;
+        self.findings_severity_filter = None;
+        self.findings_tactic_filter = None;
+        self.analyst_notes = String::new();
+        let score = report.risk_score;
+        let case_id = report.case_id.clone();
+        self.outcome = Some(AnalysisOutcome {
+            case_id: case_id.clone(),
+            sample_sha256: report.sample_sha256.clone(),
+            sample_size_bytes: report.sample_size_bytes,
+            event_count: self.events.len(),
+            capture_path,
+            html_report_path: run_dir.join("report.html"),
+            report_json_path: run_dir.join("kinedex-report.json"),
+            vespdex_behavior_path: None,
+            vespdex_summary: None,
+            banshee_iocs_path: None,
+            banshee_summary: None,
+            asphdex_static_path: None,
+            asphdex_summary: None,
+            pcap_path: None,
+            screenshots: Vec::new(),
+            quarantined_artifacts: report.quarantined_artifacts.clone(),
+            console_log_path: None,
+            capture,
+            report,
+            timed_out: false,
+            exit_code: None,
+        });
+        self.active_panel = NavPanel::Dashboard;
+        self.status_toast = Some(format!(
+            "{}: {case_id} ({score}/100)",
+            t(
+                self.lang,
+                "VM-siz capture.json replay tamamlandı",
+                "Offline capture.json replay completed"
+            )
+        ));
+    }
+
     pub fn active_lnk(&self) -> Option<&kinedex_analyzer::LnkMetadata> {
         self.outcome
             .as_ref()
@@ -1046,8 +1162,25 @@ impl KineDexApp {
                 }
             }
         }
+        if let Some(rp_rx) = &mut self.replay_task_rx {
+            match rp_rx.try_recv() {
+                Ok(Ok((path, report, capture))) => {
+                    self.replay_task_rx = None;
+                    self.apply_replay_result(path, report, capture);
+                }
+                Ok(Err(err)) => {
+                    self.replay_task_rx = None;
+                    self.last_error = Some(err);
+                }
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                    self.replay_task_rx = None;
+                }
+            }
+        }
         let Some(rx) = &mut self.rx else {
             if self.suite_task_rx.is_some()
+                || self.replay_task_rx.is_some()
                 || self.hypervisor_rx.is_some()
                 || self.preflight_rx.is_some()
             {

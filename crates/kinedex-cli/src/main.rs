@@ -132,6 +132,8 @@ enum Commands {
         #[arg(long)]
         tls_listen: Option<SocketAddr>,
         #[arg(long)]
+        dot_listen: Option<SocketAddr>,
+        #[arg(long)]
         sinkhole_ip: Option<Ipv4Addr>,
         #[arg(long)]
         no_network: bool,
@@ -220,6 +222,8 @@ enum Commands {
         http_listen: Option<SocketAddr>,
         #[arg(long)]
         tls_listen: Option<SocketAddr>,
+        #[arg(long)]
+        dot_listen: Option<SocketAddr>,
         #[arg(long)]
         sinkhole_ip: Option<Ipv4Addr>,
         #[arg(long)]
@@ -348,6 +352,7 @@ async fn main() -> Result<()> {
             dns_listen,
             http_listen,
             tls_listen,
+            dot_listen,
             sinkhole_ip,
             no_network,
             vespdex,
@@ -362,6 +367,7 @@ async fn main() -> Result<()> {
                 dns_listen,
                 http_listen,
                 tls_listen,
+                dot_listen,
                 sinkhole_ip,
             );
             let req = AnalysisRequest {
@@ -663,6 +669,7 @@ async fn main() -> Result<()> {
             dns_listen,
             http_listen,
             tls_listen,
+            dot_listen,
             sinkhole_ip,
             no_network,
             suite,
@@ -685,6 +692,7 @@ async fn main() -> Result<()> {
                 dns_listen,
                 http_listen,
                 tls_listen,
+                dot_listen,
                 sinkhole_ip,
             );
             println!(
@@ -983,11 +991,13 @@ fn build_sinkhole_override(
     dns_listen: Option<SocketAddr>,
     http_listen: Option<SocketAddr>,
     tls_listen: Option<SocketAddr>,
+    dot_listen: Option<SocketAddr>,
     sinkhole_ip: Option<Ipv4Addr>,
 ) -> Option<SinkholeConfig> {
     if dns_listen.is_none()
         && http_listen.is_none()
         && tls_listen.is_none()
+        && dot_listen.is_none()
         && sinkhole_ip.is_none()
     {
         return None;
@@ -1018,7 +1028,8 @@ fn build_sinkhole_override(
         }),
         tls_bind_addr: tls_listen
             .or_else(|| (!default_ip.is_loopback()).then(|| SocketAddr::from((default_ip, 443)))),
-        dot_bind_addr: None,
+        dot_bind_addr: dot_listen
+            .or_else(|| (!default_ip.is_loopback()).then(|| SocketAddr::from((default_ip, 853)))),
         sinkhole_ip: resolved_sink_ip,
         pcap_path: None,
     })
@@ -1414,6 +1425,10 @@ fn format_run_diff(rep_a: &AnalysisReport, rep_b: &AnalysisReport) -> String {
         (
             "New JA3 Hashes in B",
             added_strings(&rep_a.iocs.ja3_hashes, &rep_b.iocs.ja3_hashes),
+        ),
+        (
+            "New JA4 Hashes in B",
+            added_strings(&rep_a.iocs.ja4_hashes, &rep_b.iocs.ja4_hashes),
         ),
         (
             "New HTTP Requests in B",
@@ -2012,11 +2027,16 @@ mod tests {
             None,
             None,
             None,
+            None,
             Some(Ipv4Addr::new(192, 168, 56, 55)),
         )
         .expect("explicit sinkhole override");
         assert_eq!(ov.sinkhole_ip, Ipv4Addr::new(192, 168, 56, 55));
         assert_eq!(ov.dns_bind_addr, SocketAddr::from(([192, 168, 56, 1], 53)));
+        assert_eq!(
+            ov.dot_bind_addr,
+            Some(SocketAddr::from(([192, 168, 56, 1], 853)))
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

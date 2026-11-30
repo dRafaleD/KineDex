@@ -93,6 +93,29 @@ pub fn render(app: &mut KineDexApp, ui: &mut egui::Ui, ctx: &egui::Context, hove
                 {
                     app.start_analysis(ctx);
                 }
+
+                if ui
+                    .add_enabled(
+                        !app.running && !app.is_replay_running(),
+                        egui::Button::new(t(
+                            lang,
+                            "CAPTURE.JSON REPLAY (VM-SİZ) ↻",
+                            "REPLAY CAPTURE.JSON (NO VM) ↻",
+                        ))
+                        .min_size(egui::Vec2::new(210.0, 38.0)),
+                    )
+                    .on_hover_text(t(
+                        lang,
+                        "VM başlatmadan kayıtlı bir capture.json dosyasını analiz edip görüntüle",
+                        "Analyze and inspect a saved capture.json file without starting a VM",
+                    ))
+                    .clicked()
+                    && let Some(cap_path) = rfd::FileDialog::new()
+                        .add_filter("VespDex capture.json", &["json"])
+                        .pick_file()
+                {
+                    app.replay_capture_file_async(cap_path, ctx);
+                }
             });
             if !app.sample_queue.is_empty() {
                 ui.add_space(8.0);

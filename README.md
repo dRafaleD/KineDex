@@ -5,7 +5,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/Rust-2024_Edition-000000?style=flat-square&logo=rust&logoColor=white" alt="Rust 2024">
   <img src="https://img.shields.io/badge/Platform-Windows_x64-0078D6?style=flat-square&logo=windows&logoColor=white" alt="Windows x64">
-  <img src="https://img.shields.io/badge/Version-2.0.0-28ff73?style=flat-square" alt="Version 2.0.0">
+  <img src="https://img.shields.io/badge/Version-2.1.0-28ff73?style=flat-square" alt="Version 2.1.0">
   <img src="https://img.shields.io/badge/License-ISC-blue?style=flat-square" alt="License: ISC">
 </p>
 
@@ -38,7 +38,7 @@ crates/
 
 ---
 
-## Öne Çıkan Özellikler (`v2.0.0`)
+## Öne Çıkan Özellikler (`v2.1.0`)
 
 - **Modüler Saf Rust Analizör, İstatistiksel C2 Beaconing & 75 + 4 MITRE Kuralı (`kinedex-analyzer`, `rules`):** `#![forbid(unsafe_code)]` altında `scoring.rs`, `ioc.rs` ve `correlation.rs` alt modüllerine ayrılan motor; `ExtractedIocs::ja4_hashes`, `mean_interval_secs`/`jitter_pct <= 35%` istatistiksel `KDX-NET-003` C2 beacon algılaması ve `KDX-DYN-070..072`, `KDX-NET-011` dahil **75 gömülü JSON + 4 korelasyon kuralı** sunar.
 - **FoxIO TLS JA4, DoT Sinkhole, HTTP/2 `h2c` & WebSocket (`kinedex-network`):** `sha2::Sha256` ile **FoxIO JA4** parmak izi, HTTP/2 ön söz (`http2-preface:`), `.xml`/`.ini` sentetik payload yanıtları, WebSocket `Upgrade` (`ws-upgrade:`) ve opsiyonel **DNS-over-TLS (`DoT`)** TCP dinleyicisi yakalanır.
@@ -125,7 +125,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\setup-hyperv-sandbox.ps1 -Dry
 # Mevcut bir capture.json dosyasını VM başlatmadan yeniden analiz et (offline replay)
 .\target\release\kinedex.exe replay .\runs\<case_id>\capture.json --json
 
-# Taşınabilir Windows x64 release arşivi üret (target/dist/KineDex-2.0.0-windows-x64.zip)
+# Taşınabilir Windows x64 release arşivi üret (target/dist/KineDex-2.1.0-windows-x64.zip)
 powershell -ExecutionPolicy Bypass -File .\scripts\package-windows.ps1
 ```
 

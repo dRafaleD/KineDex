@@ -1108,6 +1108,15 @@ pub fn render_misp_event(report: &AnalysisReport) -> String {
             true,
         );
     }
+    for ja4 in &report.iocs.ja4_hashes {
+        push_attr(
+            "Network activity",
+            "other",
+            ja4,
+            "TLS JA4 fingerprint",
+            true,
+        );
+    }
     for req in &report.iocs.http_requests {
         push_attr(
             "Network activity",
@@ -1640,6 +1649,24 @@ mod tests {
         assert_eq!(
             ioc_lnk["staticLnk"]["targetPath"],
             r"C:\Windows\System32\cmd.exe"
+        );
+
+        let mut iocs_ja4 = sample_report();
+        iocs_ja4.iocs.ja4_hashes = vec!["t13d1516h2_8daaf6152771_e5627efa2ab1".to_string()];
+        let misp_ja4: Value =
+            serde_json::from_str(&render_misp_event(&iocs_ja4)).expect("misp ja4");
+        assert!(
+            misp_ja4["Event"]["Attribute"]
+                .as_array()
+                .expect("attrs")
+                .iter()
+                .any(|a| a["value"] == "t13d1516h2_8daaf6152771_e5627efa2ab1"
+                    && a["comment"] == "TLS JA4 fingerprint")
+        );
+        let ioc_ja4: Value = serde_json::from_str(&render_iocs_json(&iocs_ja4)).expect("iocs ja4");
+        assert_eq!(
+            ioc_ja4["iocs"]["ja4Hashes"][0],
+            "t13d1516h2_8daaf6152771_e5627efa2ab1"
         );
     }
 }

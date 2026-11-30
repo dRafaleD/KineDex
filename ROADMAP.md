@@ -124,3 +124,7 @@ KineDex, **Dex Ekosistemi** (AsphDex · KineDex · VespDex · Banshee) içinde d
 - [x] `kinedex-analyzer` & `rules`: `#![forbid(unsafe_code)]` altında `scoring.rs`, `ioc.rs` ve `correlation.rs` modülerleştirmesi, `ExtractedIocs::ja4_hashes`, istatistiksel C2 Beaconing (`mean_interval_secs` + `jitter_pct <= 35%`) ve **75 gömülü JSON + 4 korelasyon kuralı** (`KDX-DYN-070..072`, `KDX-NET-011`)
 - [x] `kinedex-network` & `kinedex-guest-agent`: FoxIO TLS **JA4** parmak izi, HTTP/2 `h2c` (`http2-preface:`), `.xml`/`.ini` sentetik yanıtlar, WebSocket `ws-upgrade:`, opsiyonel **DoT (`SinkholeConfig::dot_bind_addr`)**, ETW PowerShell Modül Günlüğü `4103` (`ps-module:`), `SocketTracker` (`GetExtendedTcpTable`) ve `ServiceTracker` (`service-create:`)
 - [x] `kinedex-orchestrator`, `kinedex-cli`, `kinedex-gui`: Bağımsız VM-siz `kinedex replay <capture.json>` (`replay_capture_file`) komutu ve `--smart-idle <SECS>` / GUI `Smart Idle` yapılandırması
+
+## v2.1.0 — Uçtan Uca JA4 / DoT (`--dot-listen`), GUI Offline Replay & DryRun v2.1 (Tamamlandı)
+- [x] `kinedex-analyzer`, `kinedex-cli`, `kinedex-orchestrator`: MISP `ja4_hashes` (`TLS JA4 fingerprint`), `diff` `New JA4 Hashes in B`, `--dot-listen` CLI bayrağı, gerçek VM `HostOnlySinkhole` `host_ip:853` DoT türetimi ve şüpheli demo `DryRun` `ps-module:`/`service-create:`/`raw-ip-socket:`/`ws-upgrade:` telemetrisi
+- [x] `kinedex-gui`: **TLS JA4 Parmak İzleri** kartı, `DoT` / `TLS JA4` / `WS/h2c` protokol kırılım rozetleri ve VM-siz arka plan **"Capture.json Replay (VM-siz) ↻"** akışı

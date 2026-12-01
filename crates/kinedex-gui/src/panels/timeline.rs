@@ -87,10 +87,7 @@ pub fn render(app: &mut KineDexApp, ui: &mut egui::Ui) {
                 }
                 (None, None) => {}
             }
-            if !query.is_empty() && !ev.detail.to_ascii_lowercase().contains(&query) {
-                return false;
-            }
-            true
+            query.is_empty() || ev.detail.to_ascii_lowercase().contains(&query)
         })
         .map(|(i, _)| i)
         .collect();

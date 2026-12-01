@@ -16,6 +16,7 @@
 [![MITRE Rules](https://img.shields.io/badge/MITRE_ATT%26CK-79_rules-f59e0b?style=flat-square)](rules/default_rules.json)
 [![License: ISC](https://img.shields.io/badge/license-ISC-blue?style=flat-square)](LICENSE)
 
+[Download v2.14.0 (Windows x64)](https://github.com/dRafaleD/KineDex/releases/tag/v2.14.0) ·
 [Türkçe](README.tr.md) ·
 [Architecture](docs/ARCHITECTURE.md) ·
 [Isolated VM Setup](docs/VM_SETUP.md) ·

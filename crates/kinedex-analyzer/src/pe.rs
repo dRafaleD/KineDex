@@ -230,7 +230,10 @@ fn collect_macho_notes(bytes: &[u8], bits: u8, le: bool, ncmds: usize, flags: u3
         if cmd == 0x1d {
             // LC_CODE_SIGNATURE
             has_code_sig = true;
-        } else if cmd == 0x1b && cmdsize >= 24 && let Some(raw) = bytes.get(cursor + 8..cursor + 24) {
+        } else if cmd == 0x1b
+            && cmdsize >= 24
+            && let Some(raw) = bytes.get(cursor + 8..cursor + 24)
+        {
             // LC_UUID
             let hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
             if hex.len() == 32 {

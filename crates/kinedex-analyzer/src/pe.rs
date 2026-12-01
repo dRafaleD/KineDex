@@ -230,6 +230,19 @@ fn collect_macho_notes(bytes: &[u8], bits: u8, le: bool, ncmds: usize, flags: u3
         if cmd == 0x1d {
             // LC_CODE_SIGNATURE
             has_code_sig = true;
+        } else if cmd == 0x1b && cmdsize >= 24 && let Some(raw) = bytes.get(cursor + 8..cursor + 24) {
+            // LC_UUID
+            let hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+            if hex.len() == 32 {
+                notes.push(format!(
+                    "UUID: {}-{}-{}-{}-{}",
+                    &hex[0..8],
+                    &hex[8..12],
+                    &hex[12..16],
+                    &hex[16..20],
+                    &hex[20..32]
+                ));
+            }
         } else if cmd == 0x8000_001c {
             // LC_RPATH
             notes.push("LC_RPATH".to_string());
@@ -2152,11 +2165,11 @@ mod tests {
                 .any(|n| n == "Static binary (no PT_INTERP)")
         );
 
-        let mut macho = vec![0u8; 72];
+        let mut macho = vec![0u8; 96];
         macho[..4].copy_from_slice(&0xfeed_facfu32.to_le_bytes());
         macho[4..8].copy_from_slice(&0x0100_000cu32.to_le_bytes()); // arm64
         macho[12..16].copy_from_slice(&2u32.to_le_bytes()); // EXECUTE
-        macho[16..20].copy_from_slice(&2u32.to_le_bytes()); // ncmds = 2
+        macho[16..20].copy_from_slice(&3u32.to_le_bytes()); // ncmds = 3
         // LC_ENCRYPTION_INFO_64 (cmd=0x2c, cmdsize=24, cryptid=1 at +16)
         macho[32..36].copy_from_slice(&0x2cu32.to_le_bytes());
         macho[36..40].copy_from_slice(&24u32.to_le_bytes());
@@ -2164,6 +2177,13 @@ mod tests {
         // LC_CODE_SIGNATURE (cmd=0x1d, cmdsize=16)
         macho[56..60].copy_from_slice(&0x1du32.to_le_bytes());
         macho[60..64].copy_from_slice(&16u32.to_le_bytes());
+        // LC_UUID (cmd=0x1b, cmdsize=24)
+        macho[72..76].copy_from_slice(&0x1bu32.to_le_bytes());
+        macho[76..80].copy_from_slice(&24u32.to_le_bytes());
+        macho[80..96].copy_from_slice(&[
+            0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
+            0xee, 0xff,
+        ]);
 
         let macho_meta = inspect_non_pe_binary_header(&macho).expect("macho load cmds");
         assert!(
@@ -2173,5 +2193,11 @@ mod tests {
                 .any(|n| n == "Encrypted FairPlay segment")
         );
         assert!(macho_meta.notes.iter().any(|n| n == "LC_CODE_SIGNATURE"));
+        assert!(
+            macho_meta
+                .notes
+                .iter()
+                .any(|n| n == "UUID: 00112233-4455-6677-8899-aabbccddeeff")
+        );
     }
 }

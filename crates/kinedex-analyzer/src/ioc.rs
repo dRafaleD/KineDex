@@ -133,6 +133,11 @@ pub fn is_benign_toolchain_url(url: &str) -> bool {
         "microsoft.com",
         "digicert.com",
         "verisign.com",
+        "schemas.openxmlformats.org",
+        "schemas.microsoft.com",
+        "w3.org",
+        "purl.org",
+        "ns.adobe.com",
     ];
     if benign_hosts
         .iter()

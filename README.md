@@ -55,6 +55,13 @@ KineDex runs completely **standalone** (`dry-run` simulation, host-safe static `
 - **VespDex**: Optional neutral Sysmon/v1 capture timeline & process-tree analyzer (`vespdex --validate`).
 - **Banshee**: Optional offline forensics & IOC extractor (`behavior v1` network indicators).
 
+## Live Preview
+
+<p align="center">
+  <img src="assets/kinedex-gui.png" alt="KineDex DX12 desktop workbench with dry-run engine and ecosystem readiness status" width="49%">
+  <img src="assets/kinedex-report-html.png" alt="KineDex standalone interactive HTML triage report showing risk gauge, kill-chain stages, and PE/ETW breakdown" width="49%">
+</p>
+
 ---
 
 ## Workspace Architecture

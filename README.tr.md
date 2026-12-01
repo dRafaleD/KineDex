@@ -55,6 +55,13 @@ KineDex **tamamen bağımsız** çalışır (`dry-run`, statik `triage`, çevrim
 - **VespDex**: İsteğe bağlı nötr Sysmon/v1 telemetri zaman çizelgesi & süreç ağacı analizörü (`vespdex --validate`).
 - **Banshee**: İsteğe bağlı çevrimdışı adli inceleme & IOC çıkarım aracı (`behavior v1` ağ göstergeleri).
 
+## Canlı Arayüz & Rapor Önizleme
+
+<p align="center">
+  <img src="assets/kinedex-gui.png" alt="KineDex DX12 masaüstü analiz arayüzü ve ekosistem durum göstergesi" width="49%">
+  <img src="assets/kinedex-report-html.png" alt="KineDex bağımsız etkileşimli HTML raporu: risk göstergesi, kill-chain aşamaları ve PE/ETW dağılımı" width="49%">
+</p>
+
 ---
 
 ## Workspace Mimarisi

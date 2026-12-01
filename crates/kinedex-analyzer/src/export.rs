@@ -84,16 +84,20 @@ pub fn render_defanged_iocs(report: &AnalysisReport) -> String {
         report.risk_score, report.verdict
     );
     if let Some(corr) = &report.suite_correlation {
+        let asph_str = corr
+            .asphdex_score
+            .map_or_else(|| "N/A".to_string(), |s| format!("{s}/100"));
+        let vesp_str = corr
+            .vespdex_event_count
+            .map_or_else(|| "N/A".to_string(), |n| n.to_string());
         let _ = writeln!(
             out,
-            "Suite Score: {}/100 ({}) | AsphDex={:?} (behaviorAttached={}) | Banshee IOC={} (behaviorMode={}) | VespDex={:?}",
+            "Suite Score: {}/100 ({}) | AsphDex={asph_str} (behaviorAttached={}) | Banshee IOC={} (behaviorMode={}) | VespDex={vesp_str}",
             corr.combined_score,
             corr.combined_verdict,
-            corr.asphdex_score,
             corr.asphdex_behavior_attached,
             corr.banshee_ioc_count,
             corr.banshee_behavior_mode,
-            corr.vespdex_event_count
         );
     }
     if let Some(imph) = report
@@ -183,12 +187,14 @@ pub fn render_markdown_summary(report: &AnalysisReport) -> String {
                 )
             })
             .unwrap_or_default();
+        let asph_str = corr
+            .asphdex_score
+            .map_or_else(|| "N/A".to_string(), |s| format!("{s}/100"));
         let _ = writeln!(
             out,
-            "- **Birleşik Dex Suite Skoru:** `{}/100` ({}) · AsphDex=`{:?}` (yaraCoverage=`{cov}`, behavior=`{}`, mitre=`{mitre}`) · Banshee IOC=`{}` (behaviorMode=`{}`){vesp}",
+            "- **Birleşik Dex Suite Skoru:** `{}/100` ({}) · AsphDex=`{asph_str}` (yaraCoverage=`{cov}`, behavior=`{}`, mitre=`{mitre}`) · Banshee IOC=`{}` (behaviorMode=`{}`){vesp}",
             corr.combined_score,
             corr.combined_verdict,
-            corr.asphdex_score,
             corr.asphdex_behavior_attached,
             corr.banshee_ioc_count,
             corr.banshee_behavior_mode
@@ -1778,5 +1784,28 @@ mod tests {
         assert!(rows.iter().any(|r| r["kind"] == "finding"));
         assert!(rows.iter().any(|r| r["kind"] == "non-pe-binary"));
         assert!(rows.iter().any(|r| r["kind"] == "lnk-target"));
+
+        iocs_ja4.suite_correlation = Some(crate::SuiteCorrelation {
+            asphdex_score: Some(26),
+            asphdex_verdict: Some("low".to_string()),
+            asphdex_yara_hits: vec!["RuleA".to_string()],
+            asphdex_yara_coverage: Some("native-complete".to_string()),
+            asphdex_behavior_attached: true,
+            asphdex_mitre_techniques: vec!["T1055".to_string()],
+            banshee_ioc_count: 1,
+            banshee_behavior_mode: true,
+            vespdex_event_count: Some(3),
+            vespdex_unattributed_events: Some(1),
+            sha256_verified: true,
+            combined_score: 100,
+            combined_verdict: "Yüksek Riskli / Şüpheli Davranış".to_string(),
+        });
+        let md_suite = render_markdown_summary(&iocs_ja4);
+        assert!(md_suite.contains("AsphDex=`26/100`"));
+        assert!(!md_suite.contains("Some("));
+        let def_suite = render_defanged_iocs(&iocs_ja4);
+        assert!(def_suite.contains("AsphDex=26/100"));
+        assert!(def_suite.contains("VespDex=3"));
+        assert!(!def_suite.contains("Some("));
     }
 }

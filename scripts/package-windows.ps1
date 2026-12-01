@@ -1,13 +1,25 @@
 [CmdletBinding()]
 param(
     [string] $ReleaseDir = 'target/release',
-    [string] $OutputDirectory = 'target/dist'
+    [string] $OutputDirectory = 'target/dist',
+    [switch] $SkipBuild
 )
 
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
 $root = Split-Path -Parent $PSScriptRoot
+if (-not $SkipBuild) {
+    Push-Location -LiteralPath $root
+    try {
+        cargo build --release --workspace --locked
+        if ($LASTEXITCODE -ne 0) {
+            throw "cargo build --release --workspace --locked failed with exit code $LASTEXITCODE"
+        }
+    } finally {
+        Pop-Location
+    }
+}
 $relDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath((Join-Path $root $ReleaseDir))
 $distDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath((Join-Path $root $OutputDirectory))
 
@@ -52,6 +64,11 @@ try {
     Pop-Location
 }
 
+$cliVersionOutput = (& $cliExe --version) -join ' '
+if ($cliVersionOutput -notmatch [regex]::Escape($version)) {
+    throw "Release binary version mismatch: expected '$version', got '$cliVersionOutput'"
+}
+
 $packageName = "KineDex-$version-windows-x64"
 $bundleDir = Join-Path $distDir $packageName
 if (Test-Path -LiteralPath $bundleDir) {
@@ -79,6 +96,8 @@ $files = [ordered]@{
     'scripts/setup-hyperv-sandbox.ps1' = Join-Path $root 'scripts/setup-hyperv-sandbox.ps1'
     'Start-KineDex.cmd'                = Join-Path $root 'packaging/windows/Start-KineDex.cmd'
     'README.md'                        = Join-Path $root 'README.md'
+    'README.tr.md'                     = Join-Path $root 'README.tr.md'
+    'SECURITY.md'                      = Join-Path $root 'SECURITY.md'
     'LICENSE'                          = Join-Path $root 'LICENSE'
     'docs/ARCHITECTURE.md'             = Join-Path $root 'docs/ARCHITECTURE.md'
     'docs/VM_SETUP.md'                 = Join-Path $root 'docs/VM_SETUP.md'

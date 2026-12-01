@@ -267,7 +267,7 @@ enum Commands {
         /// Path to an existing capture.json file
         capture_file: PathBuf,
         /// Optional output directory for updated reports (defaults to capture parent dir)
-        #[arg(long, short)]
+        #[arg(long, short, alias = "out")]
         output: Option<PathBuf>,
         /// Optional case identifier override
         #[arg(long)]
@@ -505,10 +505,12 @@ async fn main() -> Result<()> {
                 );
             }
             if let Some(asum) = &outcome.asphdex_summary {
+                let skor_str = asum
+                    .score
+                    .map_or_else(|| "n/a".to_string(), |s| format!("{s}/100"));
+                let verdict_str = asum.verdict.as_deref().unwrap_or("n/a");
                 println!(
-                    "AsphDex Statik Özeti   : skor={:?} verdict={:?} yara={} coverage={} behavior={} mitre={} ({})",
-                    asum.score,
-                    asum.verdict,
+                    "AsphDex Statik Özeti   : skor={skor_str} verdict={verdict_str} yara={} coverage={} behavior={} mitre={} ({})",
                     asum.yara_hits.len(),
                     asum.yara_coverage.as_deref().unwrap_or("-"),
                     asum.behavior_attached,
